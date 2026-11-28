@@ -32,12 +32,22 @@
     "@graph": [
       {
         "@type": "Organization",
-        "@id": "https://kindid.in/#organization",
+        "@id": "https://solvarionx.in/#organization",
         "name": "SolvarionX",
+        "url": "https://solvarionx.in/",
+        "logo": "https://solvarionx.in/assets/logo-full.png"
+      },
+      {
+        "@type": "Organization",
+        "@id": "https://kindid.in/#organization",
+        "name": "Kindid",
         "url": "https://kindid.in/",
         "logo": "https://kindid.in/icon-512.png",
         "brand": {
           "@id": "https://kindid.in/#brand"
+        },
+        "parentOrganization": {
+          "@id": "https://solvarionx.in/#organization"
         }
       },
       {
@@ -54,11 +64,15 @@
         "@id": "https://kindid.in/#app",
         "name": "Kindid",
         "applicationCategory": "SocialNetworkingApplication",
-        "operatingSystem": "Web, Android, iOS",
+        "operatingSystem": "Web",
+        "browserRequirements": "Requires JavaScript. Modern web browser.",
         "url": "https://kindid.in/",
         "image": "https://kindid.in/og-image.png",
         "screenshot": "https://kindid.in/og-image.png",
         "description": "Authentic dual-camera moments, 3-second ambient audio captures, campus circles, and real-time community pulse without vanity metrics.",
+        "creator": {
+          "@id": "https://solvarionx.in/#organization"
+        },
         "publisher": {
           "@id": "https://kindid.in/#organization"
         },
