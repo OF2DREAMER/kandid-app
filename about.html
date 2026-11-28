@@ -3,26 +3,26 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>About Kindid — Authentic Moments &amp; Campus Communities</title>
-  <meta name="description" content="Learn about Kindid (kindid.in), India's authentic social platform for real-world moments, college campuses, and local communities. Developed by SolvarionX.">
+  <title>About Kindid | Our Story, Mission and Vision</title>
+  <meta name="description" content="Discover Kindid, an authentic social platform built around real moments, people, places and communities. Explore our story and vision for a more human social experience.">
   <link rel="canonical" href="https://kindid.in/about">
   <meta name="robots" content="index, follow, max-image-preview:large">
 
   <!-- Open Graph / Facebook / WhatsApp -->
   <meta property="og:site_name" content="Kindid">
-  <meta property="og:title" content="About Kindid — Authentic Moments &amp; Campus Communities">
-  <meta property="og:description" content="Kindid is the authentic social platform for dual-camera moments, college campuses, and real-world communities. Developed by SolvarionX at kindid.in.">
+  <meta property="og:title" content="About Kindid — A More Human Way to Experience Social Media">
+  <meta property="og:description" content="Discover the story behind Kindid and our vision for a social platform built around real life, shared moments and communities.">
   <meta property="og:url" content="https://kindid.in/about">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://kindid.in/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Kindid — Your world. Your moments.">
+  <meta property="og:image:alt" content="Kindid — The Authentic Social Platform for Real Life">
 
   <!-- Twitter / X -->
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="About Kindid — Authentic Moments &amp; Campus Communities">
-  <meta name="twitter:description" content="Kindid is the authentic social platform for dual-camera moments, college campuses, and real-world communities.">
+  <meta name="twitter:title" content="About Kindid — A More Human Way to Experience Social Media">
+  <meta name="twitter:description" content="Discover the story behind Kindid and our vision for a social platform built around real life, shared moments and communities.">
   <meta name="twitter:image" content="https://kindid.in/og-image.png">
 
   <!-- Structured Data (JSON-LD) -->
@@ -32,10 +32,23 @@
     "@graph": [
       {
         "@type": "Organization",
-        "@id": "https://kindid.in/#organization",
+        "@id": "https://solvarionx.in/#organization",
         "name": "SolvarionX",
+        "url": "https://solvarionx.in/",
+        "logo": "https://solvarionx.in/assets/logo-full.png"
+      },
+      {
+        "@type": "Organization",
+        "@id": "https://kindid.in/#organization",
+        "name": "Kindid",
         "url": "https://kindid.in/",
-        "logo": "https://kindid.in/icon-512.png"
+        "logo": "https://kindid.in/icon-512.png",
+        "brand": {
+          "@id": "https://kindid.in/#brand"
+        },
+        "parentOrganization": {
+          "@id": "https://solvarionx.in/#organization"
+        }
       },
       {
         "@type": "Brand",
@@ -44,17 +57,22 @@
         "alternateName": "Kandid",
         "url": "https://kindid.in/",
         "logo": "https://kindid.in/icon-512.png",
-        "description": "Authentic dual-camera social moments and campus communities platform at kindid.in."
+        "slogan": "Real people. Real places. Real moments. Shared together.",
+        "description": "The authentic social platform for real life — connecting people, everyday moments, local places, and campus communities."
       },
       {
         "@type": "SoftwareApplication",
         "@id": "https://kindid.in/#app",
         "name": "Kindid",
         "applicationCategory": "SocialNetworkingApplication",
-        "operatingSystem": "Web, Android, iOS",
+        "operatingSystem": "Web",
+        "browserRequirements": "Requires JavaScript. Modern web browser.",
         "url": "https://kindid.in/",
         "image": "https://kindid.in/og-image.png",
-        "description": "Authentic dual-camera moments, 3-second ambient audio captures, campus circles, and real-time community pulse without vanity metrics.",
+        "description": "An authentic web social and community platform featuring back-to-back front and rear dual-camera photo capture, 3-second ambient audio, campus and local community hubs, multi-perspective moment clusters, KindMoji reactions, and direct messaging.",
+        "creator": {
+          "@id": "https://solvarionx.in/#organization"
+        },
         "publisher": {
           "@id": "https://kindid.in/#organization"
         },
@@ -68,15 +86,21 @@
         "@type": "AboutPage",
         "@id": "https://kindid.in/about#webpage",
         "url": "https://kindid.in/about",
-        "name": "About Kindid — Authentic Moments & Campus Communities",
-        "description": "Learn about Kindid, the authentic social platform for real-world moments, college campuses, and communities developed by SolvarionX.",
+        "name": "About Kindid | Our Story, Mission and Vision",
+        "description": "Discover Kindid, an authentic social platform built around real moments, people, places and communities. Explore our story and vision for a more human social experience.",
         "isPartOf": {
           "@type": "WebSite",
           "@id": "https://kindid.in/#website",
           "url": "https://kindid.in/",
-          "name": "Kindid"
+          "name": "Kindid",
+          "publisher": {
+            "@id": "https://kindid.in/#organization"
+          }
         },
         "about": {
+          "@id": "https://kindid.in/#brand"
+        },
+        "mainEntity": {
           "@id": "https://kindid.in/#brand"
         }
       }
@@ -94,8 +118,562 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #000000; color: #F4F4F5; margin: 0; padding: 0; }
-    .font-mono-tag { font-family: 'JetBrains Mono', monospace; }
+    :root {
+      --bg-black: #000000;
+      --bg-elevated: #09090b;
+      --bg-surface: #111114;
+      --border-hairline: rgba(255, 255, 255, 0.09);
+      --border-amber: rgba(245, 158, 11, 0.32);
+      --text-primary: #f4f4f5;
+      --text-body: #d4d4d8;
+      --text-muted: #a1a1aa;
+      --amber: #f59e0b;
+      --amber-soft: #fcd34d;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      background-color: var(--bg-black);
+    }
+
+    body {
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--bg-black);
+      color: var(--text-primary);
+      margin: 0;
+      padding: 0;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    .font-mono-tag {
+      font-family: 'JetBrains Mono', monospace;
+    }
+
+    .kd-container {
+      width: 100%;
+      max-width: 1120px;
+      margin-left: auto;
+      margin-right: auto;
+      padding-left: clamp(1.25rem, 4vw, 2.5rem);
+      padding-right: clamp(1.25rem, 4vw, 2.5rem);
+    }
+
+    .kd-header {
+      background-color: rgba(9, 9, 11, 0.86);
+      border-bottom: 1px solid rgba(39, 39, 42, 0.85);
+    }
+
+    .kd-brand-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.65rem;
+      text-decoration: none;
+    }
+
+    .kd-nav {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 0.75rem 1.35rem;
+    }
+
+    .kd-nav-active {
+      color: #fbbf24;
+      font-weight: 700;
+      border-bottom: 1.5px solid var(--amber);
+      padding-bottom: 0.15rem;
+    }
+
+    .kd-brand-quote {
+      margin-top: 1.75rem;
+      padding-left: 1.1rem;
+      border-left: 2px solid var(--amber);
+    }
+
+    .kd-actions-row {
+      margin-top: 2rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.875rem;
+    }
+
+    .kd-actions-centered {
+      justify-content: center;
+    }
+
+    .kd-micro-tag {
+      font-size: 0.6875rem;
+    }
+
+    .kd-feature-heading {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+    }
+
+    .kd-campus-callout {
+      margin-top: 1.75rem;
+      padding: 1.25rem 1.4rem;
+      border-radius: 1rem;
+      background-color: #09090b;
+      border: 1px solid rgba(245, 158, 11, 0.28);
+    }
+
+    .kd-vision-divider {
+      margin-top: 1.75rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid rgba(255, 255, 255, 0.16);
+    }
+
+    .kd-principles-list {
+      list-style: none;
+      padding: 0;
+      margin-bottom: 0;
+    }
+
+    .kd-principle-title {
+      font-size: 1.125rem;
+      font-weight: 700;
+      color: #ffffff;
+      margin: 0 0 0.45rem 0;
+    }
+
+    .kd-footer-links {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.75rem 1.25rem;
+    }
+
+    .kd-eyebrow {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      font-weight: 600;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--amber);
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .kd-h2 {
+      font-size: clamp(1.75rem, 3.4vw, 2.75rem);
+      font-weight: 800;
+      line-height: 1.14;
+      letter-spacing: -0.025em;
+      color: #ffffff;
+      margin: 0;
+    }
+
+    .kd-prose {
+      font-size: 1.03rem;
+      line-height: 1.78;
+      color: var(--text-body);
+    }
+
+    .kd-prose p {
+      margin: 0 0 1.25rem 0;
+    }
+
+    .kd-prose p:last-child {
+      margin-bottom: 0;
+    }
+
+    .kd-section {
+      padding-top: clamp(3.75rem, 8vw, 6.25rem);
+      padding-bottom: clamp(3.75rem, 8vw, 6.25rem);
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .kd-btn-primary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      padding: 0.875rem 1.65rem;
+      border-radius: 9999px;
+      background-color: var(--amber);
+      color: #000000;
+      font-weight: 700;
+      font-size: 0.9rem;
+      letter-spacing: -0.01em;
+      text-decoration: none;
+      transition: background-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+      box-shadow: 0 10px 30px rgba(245, 158, 11, 0.22);
+    }
+
+    .kd-btn-primary:hover {
+      background-color: #fbbf24;
+      transform: translateY(-1px);
+      box-shadow: 0 14px 36px rgba(245, 158, 11, 0.3);
+    }
+
+    .kd-btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      padding: 0.875rem 1.5rem;
+      border-radius: 9999px;
+      background-color: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #ffffff;
+      font-weight: 600;
+      font-size: 0.9rem;
+      text-decoration: none;
+      transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
+    }
+
+    .kd-btn-secondary:hover {
+      background-color: rgba(255, 255, 255, 0.09);
+      border-color: rgba(245, 158, 11, 0.45);
+      transform: translateY(-1px);
+    }
+
+    /* Section 01: Hero */
+    .kd-hero {
+      position: relative;
+      padding-top: clamp(3rem, 7vw, 5.5rem);
+      padding-bottom: clamp(4rem, 8vw, 6.5rem);
+      background:
+        radial-gradient(ellipse 65% 55% at 75% 15%, rgba(245, 158, 11, 0.11), transparent 72%),
+        radial-gradient(ellipse 45% 45% at 15% 80%, rgba(245, 158, 11, 0.05), transparent 70%),
+        #000000;
+    }
+
+    .kd-hero-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: clamp(2.5rem, 5vw, 4rem);
+      align-items: center;
+    }
+
+    @media (min-width: 900px) {
+      .kd-hero-grid {
+        grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+      }
+    }
+
+    .kd-hero-title {
+      font-size: clamp(2.5rem, 5.4vw, 4.2rem);
+      font-weight: 800;
+      line-height: 1.06;
+      letter-spacing: -0.032em;
+      color: #ffffff;
+      margin: 0.85rem 0 1.5rem 0;
+    }
+
+    .kd-hero-photo-wrap {
+      position: relative;
+      border-radius: 1.5rem;
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background-color: var(--bg-elevated);
+      aspect-ratio: 8 / 9;
+      max-height: 540px;
+      width: 100%;
+    }
+
+    .kd-hero-photo-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      display: block;
+    }
+
+    .kd-hero-photo-scrim {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(to top, rgba(0, 0, 0, 0.88) 0%, rgba(0, 0, 0, 0.25) 45%, rgba(0, 0, 0, 0.1) 100%);
+      pointer-events: none;
+    }
+
+    .kd-hero-caption {
+      position: absolute;
+      left: 1.25rem;
+      right: 1.25rem;
+      bottom: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+    }
+
+    /* Section 02: Story Split & Statement */
+    .kd-split-story {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 2.25rem;
+      align-items: start;
+    }
+
+    @media (min-width: 860px) {
+      .kd-split-story {
+        grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+        gap: 4.5rem;
+      }
+    }
+
+    .kd-statement-band {
+      margin-top: clamp(3rem, 6vw, 4.5rem);
+      padding-top: clamp(2rem, 4vw, 3rem);
+      padding-bottom: clamp(2rem, 4vw, 3rem);
+      border-top: 1px solid rgba(245, 158, 11, 0.26);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .kd-statement-text {
+      font-size: clamp(1.5rem, 3.1vw, 2.35rem);
+      font-weight: 700;
+      line-height: 1.24;
+      letter-spacing: -0.022em;
+      color: #ffffff;
+      max-width: 30ch;
+      margin: 0;
+    }
+
+    /* Section 03: Connected 4-Node Ecosystem + Diptych */
+    .kd-ecosystem-track {
+      position: relative;
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 2rem;
+      margin-top: 3rem;
+      padding-top: 1.5rem;
+    }
+
+    @media (min-width: 760px) {
+      .kd-ecosystem-track {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1.75rem;
+      }
+      .kd-ecosystem-track::before {
+        content: "";
+        position: absolute;
+        top: 2.35rem;
+        left: 1.25rem;
+        right: 1.25rem;
+        height: 1px;
+        background: linear-gradient(90deg, rgba(245, 158, 11, 0.5), rgba(255, 255, 255, 0.16), rgba(245, 158, 11, 0.5));
+        z-index: 0;
+      }
+    }
+
+    .kd-eco-node {
+      position: relative;
+      z-index: 1;
+    }
+
+    .kd-eco-dot {
+      width: 1.85rem;
+      height: 1.85rem;
+      border-radius: 9999px;
+      background-color: #09090b;
+      border: 1px solid var(--amber);
+      color: var(--amber);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.7rem;
+      font-weight: 700;
+      margin-bottom: 1rem;
+      box-shadow: 0 0 0 5px #000000;
+    }
+
+    .kd-diptych {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 1.5rem;
+      margin-top: clamp(3rem, 6vw, 4.5rem);
+    }
+
+    @media (min-width: 780px) {
+      .kd-diptych {
+        grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+        gap: 1.75rem;
+      }
+    }
+
+    .kd-photo-frame {
+      position: relative;
+      border-radius: 1.25rem;
+      overflow: hidden;
+      border: 1px solid var(--border-hairline);
+      background-color: var(--bg-elevated);
+    }
+
+    .kd-photo-frame img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      transition: transform 0.6s ease;
+    }
+
+    .kd-photo-frame:hover img {
+      transform: scale(1.02);
+    }
+
+    /* Section 04: Feature Architectural Ledger */
+    .kd-feature-list {
+      margin-top: 2.75rem;
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .kd-feature-row {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.9rem 2rem;
+      padding: 1.85rem 0;
+      border-bottom: 1px solid var(--border-hairline);
+      align-items: baseline;
+      transition: border-color 0.25s ease;
+    }
+
+    .kd-feature-row:hover {
+      border-bottom-color: var(--border-amber);
+    }
+
+    @media (min-width: 820px) {
+      .kd-feature-row {
+        grid-template-columns: 15rem minmax(0, 1fr) auto;
+      }
+    }
+
+    .kd-capability-tag {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.7rem;
+      color: var(--amber-soft);
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.24);
+      padding: 0.35rem 0.75rem;
+      border-radius: 9999px;
+      white-space: nowrap;
+      justify-self: start;
+    }
+
+    /* Section 05: Difference Manifesto */
+    .kd-difference-band {
+      background-color: #070709;
+    }
+
+    .kd-belief-list {
+      border-top: 1px solid var(--border-hairline);
+    }
+
+    .kd-belief-item {
+      padding: 1.5rem 0;
+      border-bottom: 1px solid var(--border-hairline);
+      display: grid;
+      grid-template-columns: 2.75rem minmax(0, 1fr);
+      gap: 0.75rem;
+      align-items: start;
+    }
+
+    /* Section 07: Vision Full-Width Banner */
+    .kd-vision-canvas {
+      position: relative;
+      border-radius: 1.75rem;
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      min-height: 460px;
+      display: flex;
+      align-items: flex-end;
+    }
+
+    .kd-vision-bg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center 40%;
+    }
+
+    .kd-vision-scrim {
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        180deg,
+        rgba(0, 0, 0, 0.62) 0%,
+        rgba(9, 9, 11, 0.8) 48%,
+        rgba(0, 0, 0, 0.96) 100%
+      );
+    }
+
+    .kd-vision-content {
+      position: relative;
+      z-index: 2;
+      padding: clamp(1.75rem, 5vw, 4rem);
+      width: 100%;
+    }
+
+    /* Section 08: Principles 2-Col Ledger */
+    .kd-principles-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 2rem 3.5rem;
+      margin-top: 2.75rem;
+    }
+
+    @media (min-width: 720px) {
+      .kd-principles-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .kd-principle-item {
+      padding-top: 1.35rem;
+      border-top: 1px solid rgba(255, 255, 255, 0.13);
+      transition: border-color 0.25s ease;
+    }
+
+    .kd-principle-item:hover {
+      border-top-color: var(--amber);
+    }
+
+    /* Section 09: Closing */
+    .kd-closing {
+      position: relative;
+      padding-top: clamp(4.5rem, 9vw, 7rem);
+      padding-bottom: clamp(4.5rem, 9vw, 7rem);
+      border-top: 1px solid var(--border-hairline);
+      background:
+        radial-gradient(ellipse 60% 70% at 50% 60%, rgba(245, 158, 11, 0.1), transparent 72%),
+        #000000;
+      text-align: center;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+
+      .kd-btn-primary,
+      .kd-btn-secondary,
+      .kd-photo-frame img,
+      .kd-feature-row,
+      .kd-principle-item,
+      a {
+        transition: none !important;
+      }
+
+      .kd-btn-primary:hover,
+      .kd-btn-secondary:hover,
+      .kd-photo-frame:hover img {
+        transform: none !important;
+      }
+    }
+
     @media print {
       body { background-color: #ffffff !important; color: #000000 !important; }
       .no-print { display: none !important; }
@@ -103,165 +681,547 @@
   </style>
 </head>
 <body class="bg-black text-zinc-100 min-h-screen flex flex-col selection:bg-amber-500 selection:text-black">
-  <!-- Header / Nav -->
-  <header class="border-b border-zinc-800/80 bg-zinc-950/80 backdrop-blur-md sticky top-0 z-50 no-print">
-    <div class="max-w-4xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between gap-4">
-      <a href="/" class="flex items-center gap-2.5 group shrink-0">
-        <img src="/favicon.svg" alt="Kindid Logo" class="w-7 h-7 rounded-lg">
+  <!-- Shared Navigation Header -->
+  <header class="kd-header backdrop-blur-md sticky top-0 z-50 no-print">
+    <div class="kd-container py-4 flex items-center justify-between gap-4">
+      <a href="/" class="kd-brand-link group shrink-0">
+        <img src="/favicon.svg" alt="Kindid Logo" width="28" height="28" decoding="async" class="w-7 h-7 rounded-lg">
         <span class="font-extrabold text-base text-white tracking-tight group-hover:text-amber-400 transition">Kindid</span>
       </a>
-      <nav aria-label="Primary navigation" class="flex items-center gap-4 text-xs font-semibold text-zinc-400 flex-wrap justify-end">
-        <a href="/about" class="text-amber-400 font-bold border-b border-amber-400 pb-0.5">About</a>
-        <a href="/campuses" class="hover:text-white transition">Campuses</a>
-        <a href="/terms" class="hover:text-white transition">Terms of Service</a>
-        <a href="/privacy" class="hover:text-white transition">Privacy Policy</a>
+      <nav aria-label="Primary navigation" class="kd-nav text-xs sm:text-sm font-semibold text-zinc-400">
+        <a href="/about" class="kd-nav-active" style="text-decoration:none;">About</a>
+        <a href="/campuses" class="hover:text-white transition" style="text-decoration:none;">Campuses</a>
+        <a href="/terms" class="hover:text-white transition" style="text-decoration:none;">Terms of Service</a>
+        <a href="/privacy" class="hover:text-white transition" style="text-decoration:none;">Privacy Policy</a>
       </nav>
     </div>
   </header>
 
-  <!-- Main Content Container -->
-  <main class="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-10 sm:py-14">
-    <div class="mb-10 pb-6 border-b border-zinc-800">
-      <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-amber-400 text-xs font-mono-tag font-semibold mb-3">
-        PRODUCT &amp; MISSION
+  <main class="flex-1">
+    <!-- SECTION 01 — HERO -->
+    <section class="kd-hero" aria-labelledby="hero-title">
+      <div class="kd-container">
+        <div class="kd-hero-grid">
+          <div>
+            <span class="kd-eyebrow">THE STORY BEHIND KINDID</span>
+            <h1 id="hero-title" class="kd-hero-title">
+              Life Is Happening.<br>Be Part of It.
+            </h1>
+
+            <div class="kd-prose" style="max-width: 56ch;">
+              <p>We believe social media can be more connected to the world we actually live in.</p>
+              <p>
+                Kindid is an authentic social platform where people share everyday moments, discover experiences around them and connect through the places and communities they are part of.
+              </p>
+              <p>From campus life to the world beyond it, Kindid brings real experiences into a shared space.</p>
+            </div>
+
+            <div class="kd-brand-quote">
+              <p class="text-base sm:text-lg font-bold text-white tracking-tight m-0">
+                Real people. Real places. Real moments. Shared together.
+              </p>
+            </div>
+
+            <div class="kd-actions-row no-print">
+              <a href="/" class="kd-btn-primary">
+                <span>Explore Kindid</span>
+                <span aria-hidden="true">&rarr;</span>
+              </a>
+              <a href="#our-story" class="kd-btn-secondary">
+                <span>Discover Our Story</span>
+              </a>
+            </div>
+          </div>
+
+          <div>
+            <figure class="kd-hero-photo-wrap m-0">
+              <img
+                src="https://images.unsplash.com/photo-1506869640319-fe1a24fd76dc?auto=format&fit=crop&crop=focalpoint&fp-x=0.40&fp-y=0.55&w=800&h=900&q=78"
+                srcset="https://images.unsplash.com/photo-1506869640319-fe1a24fd76dc?auto=format&fit=crop&crop=focalpoint&fp-x=0.40&fp-y=0.55&w=500&h=563&q=75 500w, https://images.unsplash.com/photo-1506869640319-fe1a24fd76dc?auto=format&fit=crop&crop=focalpoint&fp-x=0.40&fp-y=0.55&w=800&h=900&q=78 800w"
+                sizes="(max-width: 899px) calc(100vw - 2.5rem), 432px"
+                alt="Silhouettes of friends standing together overlooking misty hills at golden hour"
+                width="800"
+                height="900"
+                loading="eager"
+                fetchpriority="high"
+                decoding="async"
+              >
+              <div class="kd-hero-photo-scrim" aria-hidden="true"></div>
+              <figcaption class="kd-hero-caption">
+                <span class="font-mono-tag kd-micro-tag uppercase tracking-widest text-amber-400 font-semibold">The Authentic Social Platform for Real Life</span>
+                <span class="text-xs sm:text-sm text-zinc-300 leading-snug">A more human internet, built around the life we actually live.</span>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
       </div>
-      <h1 class="text-3xl sm:text-4xl font-extrabold text-white tracking-tight mb-2">About Kindid</h1>
-      <p class="text-xs sm:text-sm text-zinc-400 font-mono-tag">Kindid is developed by SolvarionX &middot; Official Domain: kindid.in</p>
-    </div>
+    </section>
 
-    <article class="max-w-none space-y-10 text-sm sm:text-base text-zinc-300 leading-relaxed">
-      <!-- Section 1: Overview -->
-      <section class="space-y-3">
-        <h2 class="text-lg sm:text-xl font-bold text-white tracking-tight flex items-center gap-2">
-          <span class="text-amber-400 font-mono-tag text-base">01.</span> What is Kindid?
-        </h2>
-        <p>
-          <strong>Kindid</strong> (<a href="https://kindid.in/" class="text-amber-400 hover:underline">kindid.in</a>) is an authentic social and community platform built around real-world places, university campuses, and genuine everyday moments. Rather than curating an idealized online persona, Kindid provides a grounded space where students, creators, and local communities capture their surroundings honestly and stay connected with the spaces they belong to.
-        </p>
-      </section>
+    <!-- SECTION 02 — OUR STORY -->
+    <section id="our-story" class="kd-section" aria-labelledby="our-story-heading">
+      <div class="kd-container">
+        <div class="kd-split-story">
+          <div>
+            <span class="kd-eyebrow">01 / WHY WE STARTED</span>
+            <h2 id="our-story-heading" class="kd-h2 mt-3">
+              Social Media Should Connect Us to Life, Not Take Us Away From It.
+            </h2>
+          </div>
 
-      <!-- Section 2: Why Kindid Exists -->
-      <section class="space-y-4">
-        <h2 class="text-lg sm:text-xl font-bold text-white tracking-tight flex items-center gap-2">
-          <span class="text-amber-400 font-mono-tag text-base">02.</span> Why Kindid Exists
-        </h2>
-        <p>
-          Modern social networks frequently incentivize performance over presence. Algorithms prioritize outrage, vanity metrics dictate self-worth, and feeds become saturated with staged content disconnected from physical reality.
-        </p>
-        <p>
-          Kindid was built on a different premise: <strong>real people, real places, real moments.</strong>
-        </p>
-        <div class="p-4 sm:p-5 rounded-2xl bg-zinc-950 border border-amber-500/20 shadow-lg">
-          <p class="text-xs sm:text-sm text-amber-300/90 font-medium leading-relaxed italic">
-            &ldquo;Kindid isn't about making your life look interesting. It's about noticing the life you're already living.&rdquo;
+          <div class="kd-prose" style="max-width: 60ch;">
+            <p>Social media has changed how people communicate, discover and share.</p>
+            <p>Yet, somewhere along the way, sharing life can start feeling like performing it.</p>
+            <p>
+              People often focus on how a moment looks instead of what it means. Online spaces can become crowded with comparisons, popularity metrics and carefully presented versions of everyday life.
+            </p>
+            <p class="text-white font-semibold">We believe there is another way.</p>
+            <p>
+              What if social media helped people notice their surroundings, share experiences honestly and discover the lives happening around them?
+            </p>
+            <p>
+              What if a campus, a neighbourhood, a gathering or an ordinary day could become part of a shared experience?
+            </p>
+            <p>That question is at the heart of Kindid.</p>
+          </div>
+        </div>
+
+        <div class="kd-statement-band">
+          <p class="kd-statement-text">
+            You do not need to create a life for social media.
+            <span style="color: #f59e0b;">Your real life is already worth sharing.</span>
           </p>
         </div>
-        <p>
-          By removing public popularity contests and focusing on shared spatial and campus contexts, Kindid helps communities stay anchored in real-world shared experiences.
-        </p>
-      </section>
+      </div>
+    </section>
 
-      <!-- Section 3: Core Features (How It Works) -->
-      <section class="space-y-4">
-        <h2 class="text-lg sm:text-xl font-bold text-white tracking-tight flex items-center gap-2">
-          <span class="text-amber-400 font-mono-tag text-base">03.</span> How Kindid Works
-        </h2>
-        <p>Kindid provides focused, intentional features designed for authentic connection:</p>
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-          <div class="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800/80 space-y-2">
-            <h3 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
-              <span class="text-amber-400 font-mono-tag text-xs">📷</span> Dual-Camera Moment Capture
-            </h3>
-            <p class="text-xs sm:text-sm text-zinc-400 leading-relaxed">
-              Capture simultaneous front and rear perspectives with optional 3-second ambient audio, showcasing both what you see and your genuine presence in that moment.
+    <!-- SECTION 03 — WHAT IS KINDID? -->
+    <section id="the-platform" class="kd-section" aria-labelledby="platform-heading">
+      <div class="kd-container">
+        <div style="max-width: 44rem;">
+          <span class="kd-eyebrow">02 / THE PLATFORM</span>
+          <h2 id="platform-heading" class="kd-h2 mt-3">A Social Space Built Around Real Life.</h2>
+          <div class="kd-prose mt-6">
+            <p>Kindid brings together people, moments, places and communities.</p>
+            <p>
+              It gives people a way to share experiences, explore what is happening around them and connect with others through shared spaces and interests.
+            </p>
+            <p>
+              Instead of treating every post as an isolated piece of content, Kindid wants to make the context around experiences matter too.
+            </p>
+            <p class="text-white font-medium">
+              Who was there? What happened? What did different people experience? What makes that place or moment meaningful?
+            </p>
+            <p>Kindid is being built around these connections.</p>
+          </div>
+        </div>
+
+        <!-- Connected 4-Concept Ecosystem -->
+        <div class="kd-ecosystem-track" aria-label="Connected platform ecosystem">
+          <div class="kd-eco-node">
+            <span class="kd-eco-dot" aria-hidden="true">01</span>
+            <h3 class="text-lg font-bold text-white mb-2">People</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              The individuals who make every place and experience meaningful.
             </p>
           </div>
-          <div class="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800/80 space-y-2">
-            <h3 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
-              <span class="text-amber-400 font-mono-tag text-xs">🏛️</span> Campus &amp; Place Hubs
-            </h3>
-            <p class="text-xs sm:text-sm text-zinc-400 leading-relaxed">
-              Explore and participate in <a href="/campuses" class="text-amber-400 hover:underline">dedicated campus circles</a> anchored to real universities, colleges, and local creator spaces.
+
+          <div class="kd-eco-node">
+            <span class="kd-eco-dot" aria-hidden="true">02</span>
+            <h3 class="text-lg font-bold text-white mb-2">Places</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              The campuses, neighbourhoods and locations where everyday life happens.
             </p>
           </div>
-          <div class="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800/80 space-y-2">
-            <h3 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
-              <span class="text-amber-400 font-mono-tag text-xs">🤝</span> KindMoji Reactions
-            </h3>
-            <p class="text-xs sm:text-sm text-zinc-400 leading-relaxed">
-              React to friends and shared community posts using authentic emoji expressions and personal photo reactions rather than passive like counts.
+
+          <div class="kd-eco-node">
+            <span class="kd-eco-dot" aria-hidden="true">03</span>
+            <h3 class="text-lg font-bold text-white mb-2">Moments</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              The ordinary and extraordinary experiences worth remembering.
             </p>
           </div>
-          <div class="p-4 rounded-xl bg-zinc-900/60 border border-zinc-800/80 space-y-2">
-            <h3 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
-              <span class="text-amber-400 font-mono-tag text-xs">💬</span> Focused Direct Messaging
-            </h3>
-            <p class="text-xs sm:text-sm text-zinc-400 leading-relaxed">
-              Communicate directly with friends and campus connections in private conversation channels without public broadcast pressures.
+
+          <div class="kd-eco-node">
+            <span class="kd-eco-dot" aria-hidden="true">04</span>
+            <h3 class="text-lg font-bold text-white mb-2">Communities</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              The people connected by shared spaces, interests and experiences.
             </p>
           </div>
         </div>
-      </section>
 
-      <!-- Section 4: What Kindid Is NOT -->
-      <section class="space-y-3">
-        <h2 class="text-lg sm:text-xl font-bold text-white tracking-tight flex items-center gap-2">
-          <span class="text-amber-400 font-mono-tag text-base">04.</span> What Kindid is NOT
-        </h2>
-        <ul class="list-disc pl-5 space-y-2 text-zinc-300">
-          <li><strong>Not an influencer platform:</strong> We do not offer public follower rankings, viral scoreboards, or engagement-maximizing algorithmic feeds designed to induce endless scrolling.</li>
-          <li><strong>Not a broadcast megaphone:</strong> Content is rooted in shared community spaces, campuses, and direct friend circles rather than global sensationalism.</li>
-          <li><strong>Not an ad-tracking apparatus:</strong> We do not sell user data to advertising brokers or build behavioral profiling dossiers.</li>
-        </ul>
-      </section>
+        <!-- Visual Diptych: Places & Ordinary Moments -->
+        <div class="kd-diptych">
+          <figure class="m-0">
+            <div class="kd-photo-frame" style="aspect-ratio: 16 / 10;">
+              <img
+                src="https://images.unsplash.com/photo-1514933651103-005eec06c04b?auto=format&fit=crop&w=960&h=600&q=76"
+                srcset="https://images.unsplash.com/photo-1514933651103-005eec06c04b?auto=format&fit=crop&w=560&h=350&q=74 560w, https://images.unsplash.com/photo-1514933651103-005eec06c04b?auto=format&fit=crop&w=960&h=600&q=76 960w"
+                sizes="(max-width: 779px) calc(100vw - 2.5rem), 600px"
+                alt="Warmly lit neighborhood cafe counter and evening gathering corner"
+                width="960"
+                height="600"
+                loading="lazy"
+                decoding="async"
+              >
+            </div>
+            <figcaption class="mt-3 text-xs font-mono-tag text-zinc-400">
+              <span class="text-amber-400 font-semibold">PLACES</span> &middot; Local hangouts, campuses, and shared tables where everyday stories unfold.
+            </figcaption>
+          </figure>
 
-      <!-- Section 5: Privacy Principles -->
-      <section class="space-y-3">
-        <h2 class="text-lg sm:text-xl font-bold text-white tracking-tight flex items-center gap-2">
-          <span class="text-amber-400 font-mono-tag text-base">05.</span> Privacy &amp; Data Principles
-        </h2>
-        <p>
-          As detailed in our <a href="/privacy" class="text-amber-400 hover:underline">Privacy Policy</a>, our engineering practices are designed to respect personal boundaries:
-        </p>
-        <ul class="list-disc pl-5 space-y-1.5 text-xs sm:text-sm text-zinc-300">
-          <li><strong>Coarse Context:</strong> Moments use campus and city tags rather than continuous background GPS harvesting.</li>
-          <li><strong>No Address Book Syncing:</strong> We do not upload or store your device contact book.</li>
-          <li><strong>Account Control:</strong> Users retain ownership of their posts and can manage their profile visibility, connections, and data.</li>
-        </ul>
-      </section>
-
-      <!-- Section 6: Company & Origin -->
-      <section class="space-y-3 pt-4 border-t border-zinc-800">
-        <h2 class="text-lg sm:text-xl font-bold text-white tracking-tight flex items-center gap-2">
-          <span class="text-amber-400 font-mono-tag text-base">06.</span> Developer &amp; Corporate Relationship
-        </h2>
-        <p>
-          <strong>Kindid is developed by SolvarionX.</strong> SolvarionX is the technology company responsible for the design, architecture, infrastructure, and legal governance of the Kindid social platform at <a href="https://kindid.in/" class="text-amber-400 hover:underline">kindid.in</a>.
-        </p>
-        <p class="text-sm text-zinc-400">
-          Platform inquiries and technical support: <a href="mailto:support@kindid.in" class="text-amber-400 hover:underline font-mono-tag">support@kindid.in</a><br>
-          Company &amp; corporate inquiries: <a href="mailto:contact@solvarionx.com" class="text-amber-400 hover:underline font-mono-tag">contact@solvarionx.com</a>
-        </p>
-        <div class="pt-3 flex flex-wrap gap-3">
-          <a href="/" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs uppercase font-mono-tag tracking-wider transition">Open Kindid &rarr;</a>
-          <a href="/campuses" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-white font-bold text-xs uppercase font-mono-tag tracking-wider transition">Explore Campuses</a>
+          <figure class="m-0">
+            <div class="kd-photo-frame" style="aspect-ratio: 4 / 3;">
+              <img
+                src="https://images.unsplash.com/photo-1534778101976-62847782c213?auto=format&fit=crop&crop=focalpoint&fp-x=0.5&fp-y=0.72&w=800&h=600&q=76"
+                srcset="https://images.unsplash.com/photo-1534778101976-62847782c213?auto=format&fit=crop&crop=focalpoint&fp-x=0.5&fp-y=0.72&w=480&h=360&q=74 480w, https://images.unsplash.com/photo-1534778101976-62847782c213?auto=format&fit=crop&crop=focalpoint&fp-x=0.5&fp-y=0.72&w=800&h=600&q=76 800w"
+                sizes="(max-width: 779px) calc(100vw - 2.5rem), 430px"
+                alt="Coffee cup on a wooden table during a casual everyday catch-up"
+                width="800"
+                height="600"
+                loading="lazy"
+                decoding="async"
+              >
+            </div>
+            <figcaption class="mt-3 text-xs font-mono-tag text-zinc-400">
+              <span class="text-amber-400 font-semibold">ORDINARY MOMENTS</span> &middot; Calm everyday memories without needing studio polish.
+            </figcaption>
+          </figure>
         </div>
-      </section>
-    </article>
+      </div>
+    </section>
+
+    <!-- SECTION 04 — THE KINDID EXPERIENCE (Strictly Implemented Features Only) -->
+    <section class="kd-section" aria-labelledby="experience-heading">
+      <div class="kd-container">
+        <div class="flex flex-col md:flex-row md:items-end justify-between" style="gap: 1.5rem;">
+          <div style="max-width: 40rem;">
+            <span class="kd-eyebrow">03 / HOW IT COMES TOGETHER</span>
+            <h2 id="experience-heading" class="kd-h2 mt-3">More Than Individual Posts. A Shared Experience.</h2>
+          </div>
+          <p class="text-sm text-zinc-400 m-0" style="max-width: 34ch;">
+            What you can use on Kindid today — honest tools built around real presence, communities, and conversation.
+          </p>
+        </div>
+
+        <div class="kd-feature-list">
+          <div class="kd-feature-row">
+            <div class="kd-feature-heading">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold">01</span>
+              <h3 class="text-lg font-bold text-white m-0">Share</h3>
+            </div>
+            <p class="text-sm sm:text-base text-zinc-300 leading-relaxed m-0">
+              Capture back-to-back front and rear dual-camera photos from your everyday life, with an optional 3-second ambient audio clip, and keep a personal Memories archive alongside what you share with your circle.
+            </p>
+            <span class="kd-capability-tag">Dual Camera &middot; 3s Ambient Audio &middot; Memories</span>
+          </div>
+
+          <div class="kd-feature-row">
+            <div class="kd-feature-heading">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold">02</span>
+              <h3 class="text-lg font-bold text-white m-0">Discover</h3>
+            </div>
+            <p class="text-sm sm:text-base text-zinc-300 leading-relaxed m-0">
+              Move between your <strong>For You</strong> feed, opt-in <strong>Nearby</strong> moments using coarse campus or city context (never continuous background GPS tracking), a community&apos;s <strong>Happening Now</strong> pulse, and Search across people, moments, places, and communities.
+            </p>
+            <span class="kd-capability-tag">For You &middot; Nearby &middot; Community Pulse &middot; Search</span>
+          </div>
+
+          <div class="kd-feature-row">
+            <div class="kd-feature-heading">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold">03</span>
+              <h3 class="text-lg font-bold text-white m-0">Communities</h3>
+            </div>
+            <p class="text-sm sm:text-base text-zinc-300 leading-relaxed m-0">
+              Join or create spaces on <a href="/campuses" class="text-amber-400 hover:underline font-medium">Campuses &amp; Local Communities</a> around your university, neighbourhood, or shared interest — with community memory archives and no public follower counts.
+            </p>
+            <span class="kd-capability-tag">Campus Hubs &middot; Local Circles &middot; Archives</span>
+          </div>
+
+          <div class="kd-feature-row">
+            <div class="kd-feature-heading">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold">04</span>
+              <h3 class="text-lg font-bold text-white m-0">Perspectives</h3>
+            </div>
+            <p class="text-sm sm:text-base text-zinc-300 leading-relaxed m-0">
+              Understand a shared gathering through different people&apos;s points of view using <strong>I Was There</strong> and multi-perspective moment clusters, react naturally with <strong>KindMoji</strong> expressions, or continue one-on-one in <strong>Direct Messaging</strong>.
+            </p>
+            <span class="kd-capability-tag">I Was There &middot; KindMoji &middot; Direct Chat</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 05 — OUR DIFFERENCE -->
+    <section class="kd-section kd-difference-band" aria-labelledby="difference-heading">
+      <div class="kd-container">
+        <div class="kd-split-story">
+          <div>
+            <span class="kd-eyebrow">04 / WHAT WE BELIEVE</span>
+            <h2 id="difference-heading" class="kd-h2 mt-3">A Different Way to Think About Social Media.</h2>
+            <div class="kd-prose mt-6" style="max-width: 44ch;">
+              <p>
+                Kindid is built on the belief that the value of social interaction should not be defined only by attention or popularity.
+              </p>
+              <p>
+                We want to create a space where experiences matter, communities have a place and people can discover more than what appears on an individual profile.
+              </p>
+              <p class="text-sm text-zinc-400">
+                These ideas guide how we design and evolve Kindid — as ongoing principles that shape our product decisions rather than finished promises about every corner of the internet.
+              </p>
+            </div>
+          </div>
+
+          <div class="kd-belief-list">
+            <div class="kd-belief-item">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold pt-1">01</span>
+              <div>
+                <h3 class="text-base sm:text-lg font-bold text-white mb-1">Authenticity over appearance</h3>
+                <p class="text-sm text-zinc-400 m-0">Life does not need to look perfect to be meaningful.</p>
+              </div>
+            </div>
+
+            <div class="kd-belief-item">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold pt-1">02</span>
+              <div>
+                <h3 class="text-base sm:text-lg font-bold text-white mb-1">Connection over comparison</h3>
+                <p class="text-sm text-zinc-400 m-0">Social experiences should bring people closer rather than create unnecessary competition.</p>
+              </div>
+            </div>
+
+            <div class="kd-belief-item">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold pt-1">03</span>
+              <div>
+                <h3 class="text-base sm:text-lg font-bold text-white mb-1">Community over isolation</h3>
+                <p class="text-sm text-zinc-400 m-0">The places and people around us are part of our shared lives.</p>
+              </div>
+            </div>
+
+            <div class="kd-belief-item">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold pt-1">04</span>
+              <div>
+                <h3 class="text-base sm:text-lg font-bold text-white mb-1">Perspective over one-sided stories</h3>
+                <p class="text-sm text-zinc-400 m-0">Different people can experience the same moment differently. Those perspectives add meaning.</p>
+              </div>
+            </div>
+
+            <div class="kd-belief-item">
+              <span class="font-mono-tag text-xs text-amber-400 font-bold pt-1">05</span>
+              <div>
+                <h3 class="text-base sm:text-lg font-bold text-white mb-1">Memories over temporary attention</h3>
+                <p class="text-sm text-zinc-400 m-0">Some experiences deserve to be remembered beyond the moment they were shared.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 06 — CAMPUS FIRST, OPEN TO THE WORLD -->
+    <section class="kd-section" aria-labelledby="campus-first-heading">
+      <div class="kd-container">
+        <div class="kd-split-story" style="align-items: center;">
+          <figure class="m-0">
+            <div class="kd-photo-frame" style="aspect-ratio: 4 / 3;">
+              <img
+                src="https://images.unsplash.com/photo-1760917094679-d33f2ec13110?auto=format&fit=crop&w=800&h=600&q=75"
+                srcset="https://images.unsplash.com/photo-1760917094679-d33f2ec13110?auto=format&fit=crop&w=520&h=390&q=72 520w, https://images.unsplash.com/photo-1760917094679-d33f2ec13110?auto=format&fit=crop&w=800&h=600&q=75 800w"
+                sizes="(max-width: 859px) calc(100vw - 2.5rem), 435px"
+                alt="Wide aerial sunset view of brick university campus buildings, trees, and crisscrossing quad pathways"
+                width="800"
+                height="600"
+                loading="lazy"
+                decoding="async"
+              >
+            </div>
+            <figcaption class="mt-3 text-xs font-mono-tag text-zinc-400">
+              <span class="text-amber-400 font-semibold">SHARED SPACES</span> &middot; Where campuses, neighbourhoods, and local life cross paths.
+            </figcaption>
+          </figure>
+
+          <div>
+            <span class="kd-eyebrow">05 / WHERE WE BEGIN</span>
+            <h2 id="campus-first-heading" class="kd-h2 mt-3">Every Community Has a Story.</h2>
+            <div class="kd-prose mt-6" style="max-width: 56ch;">
+              <p>A university campus is more than classrooms and buildings.</p>
+              <p>
+                It is friendships, conversations, events, shared experiences and everyday moments that become part of people&apos;s lives.
+              </p>
+              <p>That makes campuses a natural starting point for Kindid.</p>
+              <p class="text-white font-semibold">But life does not stop at campus boundaries.</p>
+              <p>
+                Neighbourhoods, local communities, familiar places and shared interests create meaningful connections everywhere. Kindid is campus-first, not campus-only — we are starting with communities where real-world connections already exist, while building a platform that grows beyond them.
+              </p>
+            </div>
+
+            <div class="kd-campus-callout">
+              <p class="text-base sm:text-lg font-bold text-amber-300 m-0">
+                Start with a community. Grow through real connections.
+              </p>
+            </div>
+
+            <div class="mt-6 no-print">
+              <a href="/campuses" class="inline-flex items-center gap-2 text-sm font-semibold text-amber-400 hover:text-amber-300 transition" style="text-decoration:none;">
+                <span>Explore campus circles &amp; local communities</span>
+                <span aria-hidden="true">&rarr;</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 07 — OUR VISION (Explicitly Framed as Long-Term Direction) -->
+    <section class="kd-section" aria-labelledby="vision-heading">
+      <div class="kd-container">
+        <div class="kd-vision-canvas">
+          <img
+            src="https://images.unsplash.com/photo-1533174072545-7a4b6ad7a6c3?auto=format&fit=crop&w=1120&h=630&q=75"
+            srcset="https://images.unsplash.com/photo-1533174072545-7a4b6ad7a6c3?auto=format&fit=crop&w=640&h=480&q=72 640w, https://images.unsplash.com/photo-1533174072545-7a4b6ad7a6c3?auto=format&fit=crop&w=1120&h=630&q=75 1120w"
+            sizes="(max-width: 767px) calc(100vw - 2.5rem), 1040px"
+            alt="Community gathering at night seen from among the crowd as lights shine overhead"
+            width="1120"
+            height="630"
+            class="kd-vision-bg"
+            loading="lazy"
+            decoding="async"
+          >
+          <div class="kd-vision-scrim" aria-hidden="true"></div>
+          <div class="kd-vision-content">
+            <div style="max-width: 48rem;">
+              <span class="kd-eyebrow">06 / THE BIGGER PICTURE &middot; LONG-TERM VISION</span>
+              <h2 id="vision-heading" class="kd-h2 mt-3 mb-6">A Living Record of Real Life.</h2>
+
+              <div class="kd-prose" style="color: #e4e4e7;">
+                <p>
+                  Imagine being able to look back at the story of a place, not just through one person&apos;s memories, but through the experiences of everyone who was part of it.
+                </p>
+                <p class="text-zinc-300">
+                  A campus event seen from different perspectives. A neighbourhood growing through the years. A gathering remembered by the people who experienced it. An ordinary place becoming meaningful because of the stories connected to it.
+                </p>
+                <p>
+                  We believe the future of social platforms can go beyond individual profiles and isolated posts. Our long-term vision is to build a connected space where real experiences, people, places and communities can become part of a collective memory.
+                </p>
+              </div>
+
+              <div class="kd-vision-divider">
+                <p class="text-xl sm:text-2xl font-extrabold text-amber-400 tracking-tight m-0">
+                  Not just a record of what people posted. A reflection of the life people shared.
+                </p>
+                <p class="text-xs sm:text-sm text-zinc-400 mt-3 m-0">
+                  We share this transparently as Kindid&apos;s long-term vision — what we are working toward over time, beyond the community hubs and moment clusters available today.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 08 — OUR PRINCIPLES -->
+    <section class="kd-section" aria-labelledby="principles-heading">
+      <div class="kd-container">
+        <div style="max-width: 38rem;">
+          <span class="kd-eyebrow">07 / WHAT GUIDES US</span>
+          <h2 id="principles-heading" class="kd-h2 mt-3">The Kind of Internet We Want to Build.</h2>
+        </div>
+
+        <ol class="kd-principles-grid kd-principles-list">
+          <li class="kd-principle-item">
+            <span class="font-mono-tag text-xs font-bold text-amber-400 block mb-2">01.</span>
+            <h3 class="kd-principle-title">Be authentic.</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              Encourage honest everyday moments rather than polished performances made for approval.
+            </p>
+          </li>
+
+          <li class="kd-principle-item">
+            <span class="font-mono-tag text-xs font-bold text-amber-400 block mb-2">02.</span>
+            <h3 class="kd-principle-title">Respect people and their privacy.</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              No address-book uploading, no continuous background GPS tracking, and clear controls covered in our <a href="/privacy" class="text-amber-400 hover:underline">Privacy Policy</a>.
+            </p>
+          </li>
+
+          <li class="kd-principle-item">
+            <span class="font-mono-tag text-xs font-bold text-amber-400 block mb-2">03.</span>
+            <h3 class="kd-principle-title">Value meaningful experiences.</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              Measure our design by how well it serves real conversations and shared context, not passive scroll time.
+            </p>
+          </li>
+
+          <li class="kd-principle-item">
+            <span class="font-mono-tag text-xs font-bold text-amber-400 block mb-2">04.</span>
+            <h3 class="kd-principle-title">Give communities room to grow.</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              Start with campus circles and leave space for neighbourhoods, clubs, and local groups to take root naturally.
+            </p>
+          </li>
+
+          <li class="kd-principle-item">
+            <span class="font-mono-tag text-xs font-bold text-amber-400 block mb-2">05.</span>
+            <h3 class="kd-principle-title">Make different perspectives matter.</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              Leave space for multiple voices around a shared place or gathering instead of centering only the loudest account.
+            </p>
+          </li>
+
+          <li class="kd-principle-item">
+            <span class="font-mono-tag text-xs font-bold text-amber-400 block mb-2">06.</span>
+            <h3 class="kd-principle-title">Build technology around human needs.</h3>
+            <p class="text-sm text-zinc-400 leading-relaxed m-0">
+              Keep software clear, calm, and accountable — developed carefully by SolvarionX at <a href="https://kindid.in/" class="text-amber-400 hover:underline">kindid.in</a>.
+            </p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- SECTION 09 — CLOSING -->
+    <section class="kd-closing" aria-labelledby="closing-heading">
+      <div class="kd-container">
+        <div class="mx-auto" style="max-width: 40rem;">
+          <h2 id="closing-heading" class="kd-h2">Your Life Is Already a Story.</h2>
+          <div class="kd-prose mt-5">
+            <p>
+              The people you meet, the places you visit and the moments you experience make up a story worth sharing.
+            </p>
+            <p>
+              Kindid is being built to bring those stories closer together. Discover a more human way to experience social media.
+            </p>
+          </div>
+
+          <div class="kd-actions-row kd-actions-centered no-print">
+            <a href="/" class="kd-btn-primary">
+              <span>Explore Kindid</span>
+              <span aria-hidden="true">&rarr;</span>
+            </a>
+            <a href="#the-platform" class="kd-btn-secondary">
+              <span>Learn About Kindid</span>
+            </a>
+          </div>
+
+          <p class="mt-8 text-xs text-zinc-400 font-mono-tag m-0">
+            Kindid is developed by <a href="https://solvarionx.in/" target="_blank" rel="noopener noreferrer" class="text-zinc-300 hover:text-amber-400 transition">SolvarionX</a> &middot; Support: <a href="mailto:support@kindid.in" class="text-amber-400 hover:underline">support@kindid.in</a>
+          </p>
+        </div>
+      </div>
+    </section>
   </main>
 
-  <!-- Footer -->
+  <!-- Shared Footer -->
   <footer class="border-t border-zinc-800 bg-zinc-950 py-8 no-print">
-    <div class="max-w-4xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500">
+    <div class="kd-container flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-400">
       <div class="flex items-center gap-2">
         <span class="font-extrabold text-white">Kindid</span>
         <span>&copy; 2026 SolvarionX. All rights reserved.</span>
       </div>
-      <div class="flex items-center gap-4 font-mono-tag flex-wrap justify-center">
-        <a href="/about" class="text-amber-400">About</a>
-        <a href="/campuses" class="hover:text-zinc-300 transition">Campuses</a>
-        <a href="/terms" class="hover:text-zinc-300 transition">Terms of Service</a>
-        <a href="/privacy" class="hover:text-zinc-300 transition">Privacy Policy</a>
+      <div class="kd-footer-links font-mono-tag">
+        <a href="/about" class="text-amber-400" style="text-decoration:none;">About</a>
+        <a href="/campuses" class="hover:text-zinc-300 transition" style="text-decoration:none;">Campuses</a>
+        <a href="/terms" class="hover:text-zinc-300 transition" style="text-decoration:none;">Terms of Service</a>
+        <a href="/privacy" class="hover:text-zinc-300 transition" style="text-decoration:none;">Privacy Policy</a>
       </div>
     </div>
   </footer>
