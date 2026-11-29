@@ -6765,8 +6765,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
         is_admin = req_path in ("/admin", "/admin/", "/admin.html", "/admin.js") or req_path.startswith("/admin/")
         is_invite = req_path.startswith(("/invite/", "/i/"))
         is_cacheable_status = status in (200, 304)
+        # One-response override, set by send_json(headers=...); cleared so it
+        # cannot leak into a later response handled by this connection.
+        cache_override = getattr(self, "_cache_control_override", None)
+        self._cache_control_override = None
 
-        if is_cacheable_status and not is_api and not is_admin and req_path.startswith("/uploads/"):
+        if cache_override:
+            cache_control = cache_override
+        elif is_cacheable_status and not is_api and not is_admin and req_path.startswith("/uploads/"):
             cache_control = "public, max-age=31536000, immutable"
         elif is_cacheable_status and not is_api and not is_admin and req_path == "/" and not parsed_url.query:
             cache_control = "public, max-age=300, must-revalidate"
@@ -6929,11 +6935,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
 
-    def send_json(self, status: int, data: dict):
+    def send_json(self, status: int, data: dict, headers: dict = None):
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        for header_name, header_value in (headers or {}).items():
+            # Cache-Control is emitted once by end_headers(), which already owns
+            # the API cache policy. An explicit per-response value overrides that
+            # default for this response only (used by private moment retrieval).
+            if str(header_name).lower() == "cache-control":
+                self._cache_control_override = str(header_value)
+                continue
+            self.send_header(str(header_name), str(header_value))
         self.end_headers()
         self.wfile.write(body)
 
@@ -8041,6 +8055,219 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "next_cursor": next_cursor,
                 "has_more": has_more
             })
+
+        # Single-moment retrieval for notification deep links.
+        # Visibility mirrors /api/feed (moderation, drops, private moments,
+        # blocks in both directions, perspective exclusion) and the community
+        # feed rules (public communities are visible to signed-in users;
+        # private/secret communities require active membership or creator
+        # access; community moderation and suspensions are enforced; community
+        # clusters resolve their community through moment_clusters). Community
+        # access is decided only by explicit primary/context/cluster community
+        # associations - posts.campus is never an authorization input, so a
+        # personal campus moment stays readable when its campus string equals a
+        # private or secret community name.
+        # Unauthorized and missing moments return the same 404 so private
+        # existence is not revealed.
+        if (path.startswith("/api/moment/") and len(path) > len("/api/moment/")
+                and not path.endswith("/eligibility")):
+            moment_id = unquote(path[len("/api/moment/"):]).strip().strip("/")
+            user = get_current_user(self.headers)
+            no_store = {"Cache-Control": "private, no-store"}
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
+            user_id = user["id"]
+            if not moment_id or len(moment_id) > 200:
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM posts WHERE id = ?", (moment_id,))
+            row = cursor.fetchone()
+            if not row:
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            post = dict(row)
+            if (post.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            # /api/feed excludes Drop moments from every feed, so a deep link
+            # must not become an alternate retrieval path for them.
+            if (post.get("drop_id") or "").strip():
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            # Explicit community associations only: primary_community_id,
+            # context_community_id and moment_clusters.community_id. Every
+            # association is resolved and authorized on its own and all of them
+            # must pass, so a public association can never mask a private or
+            # secret one. posts.campus, users.campus, display names and string
+            # similarity are never authorization inputs: a personal campus
+            # moment stays readable even when its campus string equals a
+            # private or secret community name, and a legacy circle='community'
+            # row without an explicit association is treated as orphaned (404
+            # for non-owners) rather than matched by campus name.
+            primary_comm_ref = (post.get("primary_community_id") or "").strip()
+            context_comm_ref = (post.get("context_community_id") or "").strip()
+            cluster_row = None
+            cluster_comm_ref = ""
+            cluster_id = (post.get("cluster_id") or "").strip()
+            if cluster_id:
+                cursor.execute(
+                    "SELECT community_id, visibility FROM moment_clusters WHERE id = ?",
+                    (cluster_id,),
+                )
+                cluster_fetch = cursor.fetchone()
+                if cluster_fetch:
+                    cluster_row = dict(cluster_fetch)
+                    cluster_comm_ref = (cluster_row.get("community_id") or "").strip()
+
+            # One authorization check per distinct association: the same
+            # community referenced by primary, context and cluster is checked
+            # once, and no check depends on resolution order.
+            assoc_refs = []
+            for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
+                if ref and ref not in assoc_refs:
+                    assoc_refs.append(ref)
+
+            # An explicit reference may hold a community id or - legacy capture
+            # data - the community's exact name. Resolution comes from the
+            # explicit reference itself, never from the post's campus string.
+            comm_rows = {}
+            missing_assoc = False
+            for ref in assoc_refs:
+                cursor.execute(
+                    "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
+                    (ref,),
+                )
+                crow = cursor.fetchone()
+                if not crow:
+                    cursor.execute(
+                        "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
+                        (ref.lower(),),
+                    )
+                    crow = cursor.fetchone()
+                if crow:
+                    comm_rows[ref] = dict(crow)
+                else:
+                    missing_assoc = True
+
+            # Community surfaced in the response (primary, else context, else
+            # the cluster's community). Presentation only - never access.
+            comm_row = None
+            for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
+                if ref and ref in comm_rows:
+                    comm_row = comm_rows[ref]
+                    break
+
+            is_owner = post.get("user_id") == user_id
+            if not is_owner:
+                # Bidirectional block policy, matching /api/feed and /api/react.
+                cursor.execute("""
+                    SELECT 1 FROM blocks
+                    WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
+                    LIMIT 1
+                """, (user_id, post.get("user_id", ""), post.get("user_id", ""), user_id))
+                if cursor.fetchone():
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                if str(post.get("is_private") or "0").lower() in ("1", "true"):
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                # Perspective moments are deliberately excluded from feeds.
+                cursor.execute(
+                    "SELECT 1 FROM moment_cluster_members WHERE moment_id = ? AND participation_type = 'perspective' LIMIT 1",
+                    (moment_id,),
+                )
+                if cursor.fetchone():
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                # An explicitly referenced community that no longer exists is
+                # inaccessible rather than silently falling back to public.
+                if missing_assoc:
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                # Every explicit community association must pass its own
+                # moderation and visibility/membership rules. A public
+                # association is not a licence for a private/secret one.
+                for ref in assoc_refs:
+                    assoc_row = comm_rows[ref]
+                    if (assoc_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                    if (assoc_row.get("visibility") or "").lower() in ("private", "secret"):
+                        cursor.execute(
+                            "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
+                            (assoc_row["id"], user_id),
+                        )
+                        is_member = bool(cursor.fetchone())
+                        cursor.execute(
+                            "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
+                            (user_id, assoc_row["id"]),
+                        )
+                        is_suspended = bool(cursor.fetchone())
+                        if (not is_member and assoc_row.get("creator_id") != user_id) or is_suspended:
+                            conn.close()
+                            return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                if not assoc_refs:
+                    if cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
+                        # Private/secret context cluster with no community row:
+                        # restrict to actual cluster participants.
+                        cursor.execute(
+                            "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? LIMIT 1",
+                            (cluster_id, user_id),
+                        )
+                        if not cursor.fetchone():
+                            conn.close()
+                            return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                    elif (post.get("circle") or "").lower() == "community":
+                        # Orphaned community post without a resolvable
+                        # community association.
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            cursor.execute("SELECT emoji, COUNT(*) AS cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (moment_id,))
+            realmojis = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
+            conn.close()
+
+            # Whitelist only what openMomentDetail() renders; never expose
+            # internal fields (drop/event/cluster ids, location, moderation
+            # metadata) or user account data.
+            return self.send_json(200, {
+                "success": True,
+                "moment": {
+                    "id": post.get("id", ""),
+                    "user_id": post.get("user_id", ""),
+                    "author_name": post.get("author_name", ""),
+                    "author_handle": post.get("author_handle", ""),
+                    "avatar_url": post.get("avatar_url", ""),
+                    "avatar_letter": post.get("avatar_letter", "K"),
+                    "campus": post.get("campus", ""),
+                    "caption": post.get("caption", ""),
+                    "main_img": post.get("main_img", ""),
+                    "pip_img": post.get("pip_img", ""),
+                    "audio_url": post.get("audio_url", ""),
+                    "audio_vibe": post.get("audio_vibe", ""),
+                    "audio_duration": post.get("audio_duration", ""),
+                    "exif_iso": post.get("exif_iso", ""),
+                    "exif_aperture": post.get("exif_aperture", ""),
+                    "exif_shutter": post.get("exif_shutter", ""),
+                    "circle": post.get("circle", ""),
+                    "created_at": post.get("created_at", ""),
+                    "timeAgo": format_time_ago(post.get("created_at", "")),
+                    "realmojis": realmojis,
+                    "primary_community_id": post.get("primary_community_id", ""),
+                    "context_community_id": post.get("context_community_id", ""),
+                    "community_name": comm_row.get("name", "") if comm_row else "",
+                },
+            }, headers=no_store)
 
         if path == "/api/community/discover":
             user = get_current_user(self.headers)
