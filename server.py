@@ -131,6 +131,21 @@ else:
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
+# Transaction-scoped PostgreSQL advisory lock guarding *all* schema
+# initialisation. PostgreSQL only; SQLite never executes it. The lock is taken
+# at the top of init_db() - before the first CREATE TABLE / ALTER TABLE - and is
+# held until init_db() commits, so two processes booting together serialize
+# every schema statement, not just the reaction-notification index build.
+#
+# Mixed-version deployment: builds that predate this lock do not acquire it, so
+# the lock only serializes instances that all run this code. Their notification
+# writers can still insert a duplicate between the cleanup DELETE and the
+# CREATE UNIQUE INDEX, which would make the index build fail. Deploy in this
+# order: (1) stop or drain every old instance, (2) start one instance of this
+# build and let init_db() finish, (3) verify idx_notifications_reaction_unique
+# exists and is valid (pg_index.indisvalid), (4) start the remaining instances.
+NOTIFICATION_MIGRATION_LOCK_KEY = 5423936711
+
 def parse_cloudinary_url(url_str):
     if not url_str or not isinstance(url_str, str):
         return None, None, None
@@ -3685,9 +3700,49 @@ def award_xp(conn, user_id, amount, reason):
     conn.commit()
 
 def init_db():
+    """Initialise the schema inside one guarded transaction.
+
+    On PostgreSQL the advisory lock is acquired *before* the first DDL
+    statement and held until the commit at the end of this function, so every
+    schema statement (CREATE TABLE, ALTER TABLE, the reaction-notification
+    cleanup and the unique-index build) is serialized between processes. The
+    commit releases the transaction-scoped lock; any failure rolls back, which
+    also releases it, and the exception is re-raised so the process never
+    serves on a half-initialised schema.
+
+    On SQLite nothing PostgreSQL-specific is executed and the original
+    behaviour is preserved (executescript + a single init transaction).
+    """
     conn = get_db()
     cursor = conn.cursor()
+    is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        if is_pg:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(?)",
+                (NOTIFICATION_MIGRATION_LOCK_KEY,),
+            )
+        _init_db_schema(conn, cursor, is_pg)
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    conn.close()
 
+    # Start automated Drop lifecycle processor daemon
+    try:
+        start_drop_lifecycle_scheduler()
+    except Exception:
+        pass
+
+def _init_db_schema(conn, cursor, is_pg):
     cursor.executescript("""
     CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
@@ -3980,7 +4035,12 @@ def init_db():
         if "connections_from" not in users_columns:
             cursor.execute("ALTER TABLE users ADD COLUMN connections_from TEXT DEFAULT 'everyone'")
         cursor.execute("UPDATE users SET profile_visibility = 'private' WHERE LOWER(handle) IN ('aman', 'ceo')")
-        conn.commit()
+        # PostgreSQL: committing here would release the schema advisory lock
+        # held by init_db() while DDL is still to come, so the update stays in
+        # the single init transaction and is committed with it. SQLite keeps
+        # its established behaviour.
+        if not is_pg:
+            conn.commit()
     except Exception:
         pass
 
@@ -4006,6 +4066,63 @@ def init_db():
                 cursor.execute(f"ALTER TABLE notifications ADD COLUMN {col} {col_type}")
             except:
                 pass
+
+    # Reaction notification idempotency (database-enforced).
+    # One notification per moment owner + authenticated actor + moment. Older
+    # builds could create duplicates through concurrent SELECT-then-INSERT;
+    # collapse them to one canonical row per group before the unique index is
+    # created, so the migration also succeeds on existing databases. The
+    # canonical row is the earliest created_at, with id as a deterministic
+    # tie-breaker; missing/empty timestamps sort last. Legacy reaction
+    # notifications with an empty target_id are left untouched: they cannot be
+    # attributed to a specific moment, so they are excluded from the index and
+    # preserved as history.
+    #
+    # PostgreSQL: init_db() already holds pg_advisory_xact_lock across this
+    # cleanup + index build (and every other schema statement), so concurrent
+    # processes cannot race the index creation. Nothing is committed here: the
+    # single commit at the end of init_db() releases the lock. On failure the
+    # rollback in init_db() ends the transaction, which also releases it, and
+    # the exception is re-raised so the process never serves without the unique
+    # index. SQLite keeps the original single init_db transaction and never
+    # runs the PostgreSQL-only statement.
+    try:
+        cursor.execute("""
+            DELETE FROM notifications
+            WHERE type = 'reaction' AND target_id IS NOT NULL AND target_id <> ''
+              AND id NOT IN (
+                  SELECT keep_id FROM (
+                      SELECT id AS keep_id FROM (
+                          SELECT id,
+                                 ROW_NUMBER() OVER (
+                                     PARTITION BY user_id, sender_id, target_id
+                                     ORDER BY CASE
+                                                  WHEN created_at IS NULL OR created_at = '' THEN 1
+                                                  ELSE 0
+                                              END,
+                                              COALESCE(created_at, '') ASC,
+                                              id ASC
+                                 ) AS rn
+                          FROM notifications
+                          WHERE type = 'reaction'
+                            AND target_id IS NOT NULL AND target_id <> ''
+                      ) ranked
+                      WHERE rn = 1
+                  ) canonical
+              )
+        """)
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_reaction_unique
+            ON notifications(user_id, sender_id, target_id)
+            WHERE type = 'reaction' AND target_id IS NOT NULL AND target_id <> ''
+        """)
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+
     if "audio_url" not in posts_columns:
         cursor.execute("ALTER TABLE posts ADD COLUMN audio_url TEXT DEFAULT ''")
 
@@ -4716,14 +4833,8 @@ def init_db():
                 if "duplicate column name" not in str(err).lower():
                     raise err
 
-    conn.commit()
-    conn.close()
-
-    # Start automated Drop lifecycle processor daemon
-    try:
-        start_drop_lifecycle_scheduler()
-    except Exception:
-        pass
+    # init_db() commits this transaction and closes the connection, which also
+    # releases the PostgreSQL schema lock.
 
 def generate_invite_code(length=8) -> str:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -16438,22 +16549,47 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         conn.close()
                         return self.send_json(403, {"success": False, "error": "Community membership required to react", "code": "COMMUNITY_RESTRICTED"})
 
+            # Persist the reaction first so a notification failure can never
+            # roll back or fail a successful reaction.
+            reaction_persisted = False
             try:
                 conn.execute("INSERT OR REPLACE INTO reactions (id, post_id, user_id, emoji) VALUES (?, ?, ?, ?)",
                              ("react_" + secrets.token_hex(6), post_id, user_id, emoji))
-                
-                if post_dict["user_id"] != user_id:
+                conn.commit()
+                reaction_persisted = True
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("Reaction persist error:", e)
+
+            # One notification per (moment owner, actor, moment), so repeated or
+            # duplicate reaction requests and reaction-type changes never duplicate
+            # notifications. Self-reactions never notify. Correctness comes from
+            # the partial unique index created in init_db(); INSERT OR IGNORE (and
+            # its PostgreSQL ON CONFLICT DO NOTHING translation) makes a concurrent
+            # duplicate insert a harmless no-op instead of a SELECT-then-INSERT
+            # race. A failed insert is isolated and never rolls back the reaction.
+            if reaction_persisted and post_dict["user_id"] != user_id:
+                try:
                     actor_name = user.get("name", "Student") if user else "A student"
                     actor_handle = user.get("handle", "user") if user else "user"
-                    actor_avatar = photo_url or user.get("avatar_url", "") if user else ""
-                    action_msg = "sent a selfie KindMoji reaction 🤳" if photo_url else f"reacted {emoji} to your moment"
+                    actor_avatar = (photo_url or user.get("avatar_url", "")) if user else ""
                     conn.execute("""
-                        INSERT INTO notifications (id, user_id, title, body, type, is_read, sender_id, actor_name, actor_handle, actor_avatar)
-                        VALUES (?, ?, ?, ?, 'reaction', 0, ?, ?, ?, ?)
-                    """, ("notif_" + secrets.token_hex(6), post_dict["user_id"], f"Reaction from @{actor_handle}", action_msg, user_id, actor_name, actor_handle, actor_avatar))
-                conn.commit()
-            except Exception as e:
-                print("Reaction notification error:", e)
+                        INSERT OR IGNORE INTO notifications (id, user_id, title, body, type, is_read, sender_id, actor_name, actor_handle, actor_avatar, target_id)
+                        VALUES (?, ?, ?, ?, 'reaction', 0, ?, ?, ?, ?, ?)
+                    """, ("notif_" + secrets.token_hex(6), post_dict["user_id"],
+                          f"{actor_name} reacted to your moment.",
+                          f"@{actor_handle} reacted to your moment.",
+                          user_id, actor_name, actor_handle, actor_avatar, post_id))
+                    conn.commit()
+                except Exception as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    print("Reaction notification error:", e)
 
             cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (post_id,))
             tallies = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
