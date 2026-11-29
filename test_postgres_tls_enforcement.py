@@ -6,8 +6,12 @@ local exemptions work as intended, percent-encoding and parameters are preserved
 and server.py get_db() / migrate_sqlite_to_postgres.py control flows fail closed.
 """
 
+import importlib.util
 import os
+import shutil
+import sqlite3
 import sys
+import tempfile
 import unittest
 import urllib.parse
 import ssl
@@ -15,6 +19,33 @@ from unittest.mock import patch, MagicMock
 
 import server
 import migrate_sqlite_to_postgres as mig
+
+
+def _driver_importable(module_name):
+    """True only when the optional driver can really be imported.
+
+    These tests patch the driver modules themselves (``psycopg2.connect``,
+    ``pg8000.dbapi.connect``); patching a module that is not installed would
+    raise ModuleNotFoundError from the mock instead of exercising the code
+    under test, and pretending it exists would silently change the behaviour.
+    """
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+PSYCOPG2_AVAILABLE = _driver_importable("psycopg2")
+PG8000_AVAILABLE = _driver_importable("pg8000.dbapi")
+
+PSYCOPG2_SKIP_REASON = (
+    "psycopg2 is not installed: this test patches psycopg2.connect and would "
+    "otherwise error inside the mock (install psycopg2-binary)"
+)
+PG8000_SKIP_REASON = (
+    "pg8000 is not installed: this test exercises the pg8000 fallback by patching "
+    "pg8000.dbapi.connect (install pg8000)"
+)
 
 
 class TestEnsureSecureSslmodeRemoteUrl(unittest.TestCase):
@@ -384,6 +415,15 @@ class TestServerGetDbControlFlow(unittest.TestCase):
     def setUp(self):
         self.orig_db_url = server.DATABASE_URL
         self.orig_env = server.ENVIRONMENT
+        # get_db()'s SQLite branch must not read or create the gitignored
+        # development database (data/kandid.db); give it a disposable file.
+        self._tmpdir = tempfile.mkdtemp(prefix="kandid_tls_getdb_")
+        self.addCleanup(shutil.rmtree, self._tmpdir, True)
+        db_patcher = patch.object(
+            server, "DB_FILE", os.path.join(self._tmpdir, "kandid.db")
+        )
+        db_patcher.start()
+        self.addCleanup(db_patcher.stop)
 
     def tearDown(self):
         server.DATABASE_URL = self.orig_db_url
@@ -401,6 +441,7 @@ class TestServerGetDbControlFlow(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.get_db()
 
+    @unittest.skipUnless(PG8000_AVAILABLE, PG8000_SKIP_REASON)
     def test_driver_failure_in_development_falls_back_to_sqlite(self):
         server.ENVIRONMENT = "development"
         server.DATABASE_URL = "postgresql://invalid_user:invalid_pass@ep-fake-123456.neon.tech/db"
@@ -417,6 +458,7 @@ class TestServerGetDbControlFlow(unittest.TestCase):
                     self.assertIsInstance(conn, sqlite3.Connection)
                     conn.close()
 
+    @unittest.skipUnless(PG8000_AVAILABLE, PG8000_SKIP_REASON)
     def test_driver_failure_in_production_raises_runtime_error(self):
         server.ENVIRONMENT = "production"
         server.DATABASE_URL = "postgresql://user:pass@ep-fake.neon.tech/db"
@@ -436,12 +478,43 @@ class TestServerGetDbControlFlow(unittest.TestCase):
 
 
 class TestMigrateScriptControlFlow(unittest.TestCase):
-    """Test control flow in migrate_sqlite_to_postgres.py."""
+    """Test control flow in migrate_sqlite_to_postgres.py.
+
+    migrate_database() returns False *before* any URL handling when its SQLite
+    source file is missing, so these tests must supply their own disposable
+    database instead of relying on the gitignored development file
+    (data/kandid.db) happening to exist in the working tree. The default is
+    bound when migrate_database() is defined, so both the module constant and
+    __defaults__ are pointed at the temporary file.
+    """
+
+    def setUp(self):
+        self._tmpdir = tempfile.mkdtemp(prefix="kandid_tls_migrate_")
+        self.addCleanup(shutil.rmtree, self._tmpdir, True)
+
+        self._sqlite_path = os.path.join(self._tmpdir, "migrate_source.db")
+        conn = sqlite3.connect(self._sqlite_path)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY)")
+            conn.commit()
+        finally:
+            conn.close()
+
+        original_defaults = mig.migrate_database.__defaults__
+        mig.migrate_database.__defaults__ = (self._sqlite_path, None, False)
+        self.addCleanup(
+            setattr, mig.migrate_database, "__defaults__", original_defaults
+        )
+
+        path_patcher = patch.object(mig, "DEFAULT_SQLITE_PATH", self._sqlite_path)
+        path_patcher.start()
+        self.addCleanup(path_patcher.stop)
 
     def test_migration_normalization_failure_fails_closed(self):
         with self.assertRaises(ValueError):
             mig.migrate_database(target_pg_url="service=only")
 
+    @unittest.skipUnless(PSYCOPG2_AVAILABLE, PSYCOPG2_SKIP_REASON)
     def test_migration_normalizes_remote_url(self):
         mock_conn = MagicMock()
         mock_conn.cursor.return_value.fetchone.return_value = (0,)

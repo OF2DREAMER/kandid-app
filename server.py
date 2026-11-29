@@ -131,6 +131,12 @@ else:
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
+# Transaction-scoped PostgreSQL advisory lock for the reaction-notification
+# duplicate cleanup + unique-index migration. PostgreSQL only; SQLite never
+# executes it. Two application processes starting together serialize here so
+# neither can race CREATE INDEX IF NOT EXISTS or interleave cleanup.
+NOTIFICATION_MIGRATION_LOCK_KEY = 5423936711
+
 def parse_cloudinary_url(url_str):
     if not url_str or not isinstance(url_str, str):
         return None, None, None
@@ -1285,7 +1291,13 @@ def validate_environment():
         print("🛠️  [DEV MODE] Using local SQLite database & local media storage.")
     print(f"=======================================================\n")
 
-def upload_to_cloudinary(data_str, resource_type="image", folder="kandid/moments"):
+def upload_to_cloudinary(data_str, resource_type="image", folder="kandid/moments", meta_out=None):
+    """Upload one asset and return its delivery URL (None on failure).
+
+    meta_out, when a dict is passed, is filled with the EXACT identifiers the
+    Cloudinary response returned (public_id, resource_type, format, bytes,
+    asset_id, version). Callers that only want the URL are unaffected.
+    """
     cloud_name = CLOUDINARY_CLOUD_NAME
     api_key = CLOUDINARY_API_KEY
     api_secret = CLOUDINARY_API_SECRET
@@ -1319,10 +1331,143 @@ def upload_to_cloudinary(data_str, resource_type="image", folder="kandid/moments
         ctx = ssl.create_default_context()
         with urllib.request.urlopen(req, context=ctx, timeout=15) as response:
             res_json = json.loads(response.read().decode("utf-8"))
-            return res_json.get("secure_url") or res_json.get("url")
+            delivery_url = res_json.get("secure_url") or res_json.get("url")
+            if meta_out is not None:
+                meta_out["public_id"] = res_json.get("public_id") or ""
+                meta_out["resource_type"] = res_json.get("resource_type") or resource_type
+                meta_out["format"] = res_json.get("format") or ""
+                try:
+                    meta_out["bytes"] = int(res_json.get("bytes") or 0)
+                except (TypeError, ValueError):
+                    meta_out["bytes"] = 0
+                meta_out["asset_id"] = res_json.get("asset_id") or ""
+                meta_out["version"] = str(res_json.get("version") or "")
+            return delivery_url
     except Exception as e:
         print(f"❌ [CLOUDINARY UPLOAD ERROR] {e}")
         return None
+
+# ---------------------------------------------------------------------------
+# Publish asset ledger
+#
+# One row per Cloudinary asset uploaded by one publish attempt. Each row is
+# written and committed on its OWN connection at upload time -- before the
+# capture transaction can lose the unique-index race -- so rolling that
+# transaction back never destroys the only record of an uploaded asset.
+#
+# Deliberately additive: no deletion, no scheduler. `status`/`post_id` exist so
+# a future cleanup can tell a winning attempt's attached assets from a losing
+# attempt's unassociated uploads. Only assets Cloudinary actually returned a
+# public_id for are recorded; local /uploads/ fallbacks and pass-through URLs
+# have nothing Cloudinary-side to identify.
+# ---------------------------------------------------------------------------
+ASSET_LEDGER_FAILURES = 0
+
+_ASSET_TYPE_BY_PREFIX = {
+    "main": "image",
+    "pip": "image",
+    "ambient": "audio",
+    "motion": "video",
+    "avatar": "avatar",
+    "cover": "cover",
+    "realmoji": "realmoji",
+}
+
+
+def _ledger_now():
+    return datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+class AssetLedger:
+    """Records the Cloudinary assets of exactly ONE publish attempt."""
+
+    def __init__(self, user_id, client_post_id=None, attempt_id=None):
+        self.user_id = user_id or ""
+        self.client_post_id = client_post_id or None
+        self.publish_attempt_id = attempt_id or ("pubatt_" + secrets.token_hex(8))
+        self.recorded = 0
+        self.failed = 0
+        self.attached = False
+
+    def record(self, prefix, meta, delivery_url):
+        """Persist one uploaded asset. Never raises: capture must not depend on it."""
+        global ASSET_LEDGER_FAILURES
+        meta = meta or {}
+        public_id = meta.get("public_id") or ""
+        if not public_id or not self.user_id:
+            return False
+        resource_type = meta.get("resource_type") or "image"
+        now = _ledger_now()
+        conn = None
+        try:
+            conn = get_db()
+            conn.execute(
+                "INSERT INTO media_assets "
+                "(id, public_id, asset_type, resource_type, delivery_url, format, bytes, "
+                " user_id, client_post_id, publish_attempt_id, post_id, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'uploaded', ?, ?) "
+                "ON CONFLICT (public_id, resource_type) DO NOTHING",
+                (
+                    "ma_" + secrets.token_hex(8),
+                    public_id,
+                    _ASSET_TYPE_BY_PREFIX.get(prefix, "other"),
+                    resource_type,
+                    delivery_url or "",
+                    meta.get("format") or "",
+                    int(meta.get("bytes") or 0),
+                    self.user_id,
+                    self.client_post_id,
+                    self.publish_attempt_id,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            self.recorded += 1
+            return True
+        except Exception as e:
+            # Safe failure: the publish is not blocked, nothing claims the asset
+            # was tracked, and the orphan risk is logged with its public_id.
+            self.failed += 1
+            ASSET_LEDGER_FAILURES += 1
+            print(f"❌ [ASSET LEDGER] untracked public_id={public_id!r} "
+                  f"attempt={self.publish_attempt_id}: {e}")
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def attach(self, post_id):
+        """Link this attempt's assets to the winning post, after its commit."""
+        global ASSET_LEDGER_FAILURES
+        if not post_id:
+            return False
+        conn = None
+        try:
+            conn = get_db()
+            conn.execute(
+                "UPDATE media_assets SET post_id = ?, status = 'attached', updated_at = ? "
+                "WHERE publish_attempt_id = ? AND post_id IS NULL",
+                (post_id, _ledger_now(), self.publish_attempt_id),
+            )
+            conn.commit()
+            self.attached = True
+            return True
+        except Exception as e:
+            ASSET_LEDGER_FAILURES += 1
+            print(f"❌ [ASSET LEDGER] could not attach attempt={self.publish_attempt_id} "
+                  f"to post={post_id}: {e}")
+            return False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
 
 def mask_email_safe(email_str):
     if not email_str or "@" not in email_str:
@@ -2235,6 +2380,152 @@ def validate_post_media_url(value, field="media"):
         raise ValueError("%s is not an allowed media URL" % field)
     return value.strip()
 
+# Client-assigned publish idempotency key. Minted once per capture by the client
+# and reused across every retry of that same publish intent.
+CLIENT_POST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def normalize_client_post_id(value):
+    """Validate an optional client_post_id.
+
+    Returns (ok, normalized_id):
+      * missing / empty -> (True, "")   legacy client, no idempotency
+      * valid id        -> (True, id)
+      * malformed id    -> (False, "")  caller must reject with 400
+    """
+    if value is None:
+        return True, ""
+    if not isinstance(value, str):
+        return False, ""
+    candidate = value.strip()
+    if not candidate:
+        return True, ""
+    if not CLIENT_POST_ID_RE.match(candidate):
+        return False, ""
+    return True, candidate
+
+
+def format_post_for_response(row):
+    """Serialize a posts row exactly like a fresh capture response."""
+    post = dict(row)
+    post["realmojis"] = {}
+    post["timeAgo"] = "JUST NOW"
+    return post
+
+
+def find_post_by_client_id(user_id, client_post_id):
+    """Return the CALLER'S existing post for this client id, or None.
+
+    The user_id predicate is what scopes idempotency: another account that
+    guesses someone else's client_post_id can never read that post back.
+    """
+    if not user_id or not client_post_id:
+        return None
+    conn = None
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM posts WHERE user_id = ? AND client_post_id = ? LIMIT 1",
+            (user_id, client_post_id),
+        )
+        row = cursor.fetchone()
+        return format_post_for_response(row) if row else None
+    except Exception as e:
+        print(f"Error resolving idempotent post: {e}")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# The one unique index that means "this capture already exists": a duplicate
+# (user_id, client_post_id) published by the same account.
+PUBLISH_UNIQUE_CONSTRAINT = "idx_posts_user_client_post"
+
+
+def _pg_sqlstate(exc):
+    """SQLSTATE from a psycopg2 or pg8000 exception ("" when not a PG error).
+
+    psycopg2 exposes .pgcode, some drivers .sqlstate, and pg8000 puts the whole
+    server diagnostic mapping (including "C") into exc.args[0].
+    """
+    state = getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)
+    if state:
+        return str(state)
+    args = getattr(exc, "args", ())
+    if args and isinstance(args[0], dict):
+        code = args[0].get("C") or args[0].get("c")
+        if code:
+            return str(code)
+    return ""
+
+
+def _pg_constraint_name(exc):
+    """Name of the violated PostgreSQL constraint, when the driver reports it."""
+    diag = getattr(exc, "diag", None)
+    name = getattr(diag, "constraint_name", None) if diag is not None else None
+    if name:
+        return str(name)
+    args = getattr(exc, "args", ())
+    if args and isinstance(args[0], dict):
+        name = args[0].get("n")
+        if name:
+            return str(name)
+    return ""
+
+
+def is_unique_violation(exc):
+    """True only for a real uniqueness violation (SQLSTATE 23505 / SQLite UNIQUE).
+
+    Deliberately narrower than "any IntegrityError": foreign-key, NOT NULL and
+    CHECK failures are integrity errors too, and must keep their normal 500 path.
+    """
+    if _pg_sqlstate(exc) == "23505":
+        return True
+    try:
+        import sqlite3
+        if isinstance(exc, sqlite3.IntegrityError):
+            return "unique constraint failed" in str(exc).lower()
+    except Exception:
+        pass
+    return False
+
+
+def is_duplicate_publish_violation(exc):
+    """True only when THIS capture's (user_id, client_post_id) row already exists.
+
+    PostgreSQL: SQLSTATE 23505 plus, when the driver exposes it, the violated
+    constraint name (psycopg2: exc.diag.constraint_name, pg8000: the diagnostic
+    mapping in exc.args[0]["n"]). A 23505 raised by any other index -- e.g. a
+    posts.id collision -- is NOT an idempotent replay and must not become a 409.
+    SQLite: "UNIQUE constraint failed: posts.user_id, posts.client_post_id".
+    """
+    if _pg_sqlstate(exc) == "23505":
+        constraint = _pg_constraint_name(exc)
+        if constraint:
+            return constraint == PUBLISH_UNIQUE_CONSTRAINT
+        # No constraint name from the driver: the publish index is the only
+        # unique index this INSERT can realistically hit.
+        return True
+    try:
+        import sqlite3
+        if isinstance(exc, sqlite3.IntegrityError):
+            text = str(exc).lower()
+            if "unique constraint failed" not in text:
+                return False
+            return (
+                ("posts.user_id" in text and "posts.client_post_id" in text)
+                or PUBLISH_UNIQUE_CONSTRAINT in text
+            )
+    except Exception:
+        pass
+    return False
+
+
 def serialize_user(u_dict):
     """Sanitizes user dictionary, preventing sensitive credentials and hashes from leaking"""
     if not u_dict:
@@ -2247,7 +2538,7 @@ def serialize_user(u_dict):
 def sanitize_prefix(prefix: str) -> str:
     return "".join(c for c in prefix if c.isalnum() or c == "_")[:16] or "media"
 
-def save_base64_audio(data_str, prefix="audio"):
+def save_base64_audio(data_str, prefix="audio", ledger=None):
     if not data_str or not isinstance(data_str, str):
         return ""
     if len(data_str) > MAX_MEDIA_PAYLOAD_BYTES:
@@ -2266,8 +2557,11 @@ def save_base64_audio(data_str, prefix="audio"):
     if not _audio_payload.strip():
         return ""
         
-    cloud_url = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/audio")
+    _cloud_meta = {}
+    cloud_url = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/audio", meta_out=_cloud_meta)
     if cloud_url:
+        if ledger is not None:
+            ledger.record(prefix, _cloud_meta, cloud_url)
         return cloud_url
         
     cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
@@ -2299,7 +2593,7 @@ def save_base64_audio(data_str, prefix="audio"):
         print(f"Error saving base64 audio: {e}")
         return ""
 
-def save_base64_video(data_str, prefix="motion", max_bytes=None):
+def save_base64_video(data_str, prefix="motion", max_bytes=None, ledger=None):
     if not data_str or not isinstance(data_str, str):
         return ""
     limit = max_bytes or MAX_MEDIA_PAYLOAD_BYTES
@@ -2310,8 +2604,11 @@ def save_base64_video(data_str, prefix="motion", max_bytes=None):
     if not (data_str.startswith("data:video") or data_str.startswith("data:application/octet-stream")):
         return ""
         
-    cloud_url = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/motion")
+    _cloud_meta = {}
+    cloud_url = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/motion", meta_out=_cloud_meta)
     if cloud_url:
+        if ledger is not None:
+            ledger.record(prefix, _cloud_meta, cloud_url)
         return cloud_url
         
     cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
@@ -2576,7 +2873,7 @@ def inspect_image_binary(data: bytes):
             return ("webp", w, h)
     return None
 
-def save_base64_image(data_str, prefix="img"):
+def save_base64_image(data_str, prefix="img", ledger=None):
     if not data_str or not isinstance(data_str, str):
         return ""
     if len(data_str) > MAX_MEDIA_PAYLOAD_BYTES:
@@ -2611,8 +2908,11 @@ def save_base64_image(data_str, prefix="img"):
         if width < 10 or height < 10 or width > 8192 or height > 8192:
             return ""
 
-        cloud_url = upload_to_cloudinary(data_str, resource_type="image", folder="kandid/images")
+        _cloud_meta = {}
+        cloud_url = upload_to_cloudinary(data_str, resource_type="image", folder="kandid/images", meta_out=_cloud_meta)
         if cloud_url:
+            if ledger is not None:
+                ledger.record(prefix, _cloud_meta, cloud_url)
             return cloud_url
 
         cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
@@ -2727,9 +3027,69 @@ def verify_google_id_token(token_str: str) -> dict:
         except Exception:
             return None
 
+def _pg_column_name(description_entry):
+    """Column name from one ``cursor.description`` entry (bytes-safe)."""
+    name = description_entry[0] if description_entry else ""
+    if isinstance(name, (bytes, bytearray)):
+        try:
+            return name.decode("utf-8")
+        except Exception:
+            return str(name)
+    return str(name)
+
+
+class PostgresRowMapping(dict):
+    """One DB-API row exposed as a mapping *and* as a sequence.
+
+    PostgreSQL access goes through PostgresCursorWrapper, which asks psycopg2 for
+    DictCursor rows. pg8000 has no equivalent cursor and returns plain tuples,
+    so every ``dict(row)`` / ``row["col"]`` call on the request path raised.
+    Converting in the cursor wrapper -- the single place both drivers meet --
+    keeps one row contract for the rest of the server:
+
+      * keys come from ``cursor.description`` in column order (aliases work),
+      * duplicate column names keep the last value, matching DictCursor,
+      * integer subscripts address columns positionally, matching DictRow, so
+        existing ``row[0]`` call sites keep working,
+      * SQL NULL stays None.
+
+    psycopg2 rows are already DictRow mappings and are never converted.
+    """
+
+    __slots__ = ("_values",)
+
+    def __init__(self, columns, values):
+        values = tuple(values)
+        columns = list(columns)
+        if len(columns) != len(values):
+            raise ValueError(
+                "row/description mismatch: %d columns, %d values"
+                % (len(columns), len(values))
+            )
+        dict.__init__(self, zip(columns, values))
+        self._values = values
+
+    def __getitem__(self, key):
+        if isinstance(key, int) and not isinstance(key, bool):
+            return self._values[key]
+        return dict.__getitem__(self, key)
+
+    def __repr__(self):
+        return "PostgresRowMapping(%r)" % (dict(self),)
+
+
 class PostgresCursorWrapper:
     def __init__(self, raw_cursor):
         self.raw_cursor = raw_cursor
+
+    def _normalize_row(self, row):
+        """Give both drivers the same row shape (see PostgresRowMapping)."""
+        if row is None or isinstance(row, dict):
+            return row
+        description = getattr(self.raw_cursor, "description", None)
+        if not description:
+            return row
+        return PostgresRowMapping([_pg_column_name(d) for d in description], row)
 
     def execute(self, sql, params=None):
         if not sql or not sql.strip():
@@ -2819,20 +3179,17 @@ class PostgresCursorWrapper:
     def fetchone(self):
         if getattr(self.raw_cursor, "description", None) is None:
             return None
-        row = self.raw_cursor.fetchone()
-        if row is None:
-            return None
-        return row
+        return self._normalize_row(self.raw_cursor.fetchone())
 
     def fetchall(self):
         if getattr(self.raw_cursor, "description", None) is None:
             return []
-        return self.raw_cursor.fetchall()
+        return [self._normalize_row(row) for row in self.raw_cursor.fetchall()]
 
     def __iter__(self):
         if getattr(self.raw_cursor, "description", None) is None:
             return iter([])
-        return iter(self.raw_cursor)
+        return (self._normalize_row(row) for row in self.raw_cursor)
 
     @property
     def rowcount(self):
@@ -3525,12 +3882,19 @@ def get_db():
     conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
-def award_xp(conn, user_id, amount, reason):
+def award_xp(conn, user_id, amount, reason, commit=True):
+    """Grant XP. commit=False lets a caller own the transaction boundary.
+
+    Default commit=True preserves the behaviour of every non-capture caller
+    (community creation, connections). The capture route passes commit=False so
+    the post row, XP, quest progress and cluster effects commit atomically.
+    """
     cursor = conn.cursor()
     xp_id = "xp_" + secrets.token_hex(6)
     cursor.execute("INSERT INTO xp_history (id, user_id, amount, reason) VALUES (?, ?, ?, ?)", (xp_id, user_id, amount, reason))
     cursor.execute("UPDATE users SET xp = xp + ? WHERE id = ?", (amount, user_id))
-    conn.commit()
+    if commit:
+        conn.commit()
 
 def init_db():
     conn = get_db()
@@ -3604,6 +3968,39 @@ def init_db():
         members_count TEXT DEFAULT 'Students'
     );
 
+    -- Publish asset ledger: one row per Cloudinary asset uploaded by one
+    -- publish attempt. Written on its own connection and committed at upload
+    -- time, so a losing attempt's assets stay identifiable (post_id NULL,
+    -- status 'uploaded') instead of vanishing with the capture rollback.
+    -- No deletion exists yet - these columns only enable a future safe cleanup.
+    CREATE TABLE IF NOT EXISTS media_assets (
+        id TEXT PRIMARY KEY,
+        public_id TEXT NOT NULL,
+        asset_type TEXT NOT NULL DEFAULT 'other',
+        resource_type TEXT NOT NULL DEFAULT 'image',
+        delivery_url TEXT NOT NULL DEFAULT '',
+        format TEXT DEFAULT '',
+        bytes INTEGER DEFAULT 0,
+        user_id TEXT NOT NULL,
+        client_post_id TEXT,
+        publish_attempt_id TEXT NOT NULL,
+        post_id TEXT,
+        status TEXT NOT NULL DEFAULT 'uploaded',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_media_assets_public_id
+        ON media_assets(public_id, resource_type);
+    CREATE INDEX IF NOT EXISTS idx_media_assets_attempt
+        ON media_assets(publish_attempt_id);
+    CREATE INDEX IF NOT EXISTS idx_media_assets_client
+        ON media_assets(user_id, client_post_id);
+    CREATE INDEX IF NOT EXISTS idx_media_assets_status
+        ON media_assets(status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_media_assets_post
+        ON media_assets(post_id);
+
     CREATE TABLE IF NOT EXISTS posts (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
@@ -3622,6 +4019,7 @@ def init_db():
         exif_aperture TEXT DEFAULT 'f/2.8',
         exif_shutter TEXT DEFAULT '1/250s',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        client_post_id TEXT DEFAULT NULL,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
@@ -3854,6 +4252,70 @@ def init_db():
                 cursor.execute(f"ALTER TABLE notifications ADD COLUMN {col} {col_type}")
             except:
                 pass
+    # Reaction notification idempotency (database-enforced).
+    # One notification per moment owner + authenticated actor + moment. Older
+    # builds could create duplicates through concurrent SELECT-then-INSERT;
+    # collapse them to one canonical row per group before the unique index is
+    # created, so the migration also succeeds on existing databases. The
+    # canonical row is the earliest created_at, with id as a deterministic
+    # tie-breaker; missing/empty timestamps sort last. Legacy reaction
+    # notifications with an empty target_id are left untouched: they cannot be
+    # attributed to a specific moment, so they are excluded from the index and
+    # preserved as history.
+    #
+    # PostgreSQL: hold pg_advisory_xact_lock for the whole cleanup + index build
+    # so concurrent init_db() processes cannot race the index creation. The
+    # commit below releases the lock. On failure the rollback ends the
+    # transaction, which also releases it, and the exception is re-raised so the
+    # process never serves without the unique index. SQLite keeps the original
+    # single init_db transaction and never runs the PostgreSQL-only statement.
+    notif_migration_is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        if notif_migration_is_pg:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(?)",
+                (NOTIFICATION_MIGRATION_LOCK_KEY,),
+            )
+        cursor.execute("""
+            DELETE FROM notifications
+            WHERE type = 'reaction' AND target_id IS NOT NULL AND target_id <> ''
+              AND id NOT IN (
+                  SELECT keep_id FROM (
+                      SELECT id AS keep_id FROM (
+                          SELECT id,
+                                 ROW_NUMBER() OVER (
+                                     PARTITION BY user_id, sender_id, target_id
+                                     ORDER BY CASE
+                                                  WHEN created_at IS NULL OR created_at = '' THEN 1
+                                                  ELSE 0
+                                              END,
+                                              COALESCE(created_at, '') ASC,
+                                              id ASC
+                                 ) AS rn
+                          FROM notifications
+                          WHERE type = 'reaction'
+                            AND target_id IS NOT NULL AND target_id <> ''
+                      ) ranked
+                      WHERE rn = 1
+                  ) canonical
+              )
+        """)
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_reaction_unique
+            ON notifications(user_id, sender_id, target_id)
+            WHERE type = 'reaction' AND target_id IS NOT NULL AND target_id <> ''
+        """)
+        if notif_migration_is_pg:
+            # End the transaction now so the advisory lock is released before
+            # the rest of init_db continues.
+            conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+
     if "audio_url" not in posts_columns:
         cursor.execute("ALTER TABLE posts ADD COLUMN audio_url TEXT DEFAULT ''")
 
@@ -4063,6 +4525,38 @@ def init_db():
     # clients and for historical messages created before this migration.
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_random_id ON messages(random_id)")
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_sender_random_id ON messages(sender_id, random_id) WHERE random_id IS NOT NULL")
+
+    # Publish idempotency (additive, non-destructive). Existing rows keep NULL and
+    # the partial index deliberately leaves NULLs unconstrained, so legacy clients
+    # that never send client_post_id keep creating posts exactly as before. The
+    # index - not the endpoint's pre-INSERT SELECT - is the authority under
+    # concurrency: two simultaneous retries can both pass the SELECT, and only the
+    # index can collapse them into a single row.
+    #
+    # The column is a prerequisite for the index below: creating the index on a
+    # table without it fails, so the addition must not be silently skipped.
+    # The column is read back after a failed ALTER (a concurrent initialisation
+    # or a driver that reports "already exists" differently still leaves a
+    # usable column), and only a genuine failure aborts initialisation.
+    cursor.execute("PRAGMA table_info(posts)")
+    post_cols = [row[1] for row in cursor.fetchall()]
+    if "client_post_id" not in post_cols:
+        try:
+            cursor.execute("ALTER TABLE posts ADD COLUMN client_post_id TEXT DEFAULT NULL")
+        except Exception as add_column_error:
+            cursor.execute("PRAGMA table_info(posts)")
+            post_cols = [row[1] for row in cursor.fetchall()]
+            if "client_post_id" not in post_cols:
+                conn.close()
+                raise RuntimeError(
+                    "schema init aborted: posts.client_post_id is required for publish "
+                    "idempotency but could not be created (%s: %s)"
+                    % (type(add_column_error).__name__, add_column_error)
+                )
+    cursor.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_user_client_post "
+        "ON posts(user_id, client_post_id) WHERE client_post_id IS NOT NULL"
+    )
 
     # Seed Default Collective Memories
     cursor.execute("SELECT COUNT(*) FROM collective_memories")
@@ -4549,7 +5043,7 @@ VIRAL_GRAPH_CLUSTER_COOLDOWN_SECONDS = 30           # Minimum cooldown between c
 VIRAL_GRAPH_NOTIFICATION_DEDUPE_SECONDS = 3600      # 1 hour notification dedupe window
 VIRAL_GRAPH_MAX_PERSPECTIVES_PER_CLUSTER_USER = 1   # Max 1 perspective post per user per cluster
 
-def record_viral_graph_event(conn, event_type: str, actor_user_id: str, target_user_id: str = "", moment_id: str = "", cluster_id: str = "", community_id: str = "", drop_id: str = "", invite_id: str = "", metadata_dict: dict = None):
+def record_viral_graph_event(conn, event_type: str, actor_user_id: str, target_user_id: str = "", moment_id: str = "", cluster_id: str = "", community_id: str = "", drop_id: str = "", invite_id: str = "", metadata_dict: dict = None, commit=True):
     try:
         cursor = conn.cursor()
         evt_id = f"vge_{uuid.uuid4().hex[:12]}"
@@ -4558,11 +5052,12 @@ def record_viral_graph_event(conn, event_type: str, actor_user_id: str, target_u
             INSERT INTO viral_graph_events (id, event_type, actor_user_id, target_user_id, moment_id, cluster_id, community_id, drop_id, invite_id, metadata_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (evt_id, event_type, actor_user_id, target_user_id, moment_id, cluster_id, community_id, drop_id, invite_id, meta_str, datetime.now().isoformat()))
-        conn.commit()
+        if commit:
+            conn.commit()
     except Exception as e:
         print(f"Error logging viral graph event: {e}")
 
-def send_calm_cluster_notification(conn, recipient_user_id: str, sender_handle: str, notif_type: str, cluster_id: str, moment_id: str = ""):
+def send_calm_cluster_notification(conn, recipient_user_id: str, sender_handle: str, notif_type: str, cluster_id: str, moment_id: str = "", commit=True):
     if not recipient_user_id:
         return
     try:
@@ -4589,7 +5084,8 @@ def send_calm_cluster_notification(conn, recipient_user_id: str, sender_handle: 
             INSERT INTO notifications (id, user_id, title, body, type, is_read, target_id, created_at)
             VALUES (?, ?, ?, ?, ?, 0, ?, ?)
         """, (notif_id, recipient_user_id, title, body, notif_type, cluster_id, now_iso))
-        conn.commit()
+        if commit:
+            conn.commit()
     except Exception as e:
         print(f"Error sending calm cluster notification: {e}")
 
@@ -6227,6 +6723,64 @@ def _chat_expiration_worker():
         time.sleep(3600)
 
 
+# Onboarding campus resolution.
+#
+# Campus is optional, so a campus value can arrive in three DIFFERENT shapes and
+# they must not collapse into one:
+#   * the field is omitted            -> keep whatever the session saved (resume)
+#   * the field is present but empty   -> the user cleared it (or skipped)
+#   * campus_skipped is truthy         -> the user explicitly skipped campus
+#
+# Treating an empty string as "missing" is what let a campus selected earlier in
+# the flow come back after "Skip campus" (select -> Continue -> Back -> Skip).
+ONBOARDING_CAMPUS_SKIP_SENTINELS = frozenset(("independent creator / city", "none", "skipped"))
+_CAMPUS_FIELD_KEYS = ("campus_name", "campus_id")
+
+
+def is_truthy_flag(value):
+    """True only for an explicit affirmative flag (bool True, 1, '1', 'true', ...)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def clean_campus_name(value):
+    """Whitespace-collapsed, length-capped campus name; skip sentinels become ''."""
+    text = " ".join(str(value or "").split())[:120].strip()
+    return "" if text.lower() in ONBOARDING_CAMPUS_SKIP_SENTINELS else text
+
+
+def campus_field_supplied(body):
+    """True when the client said anything about campus in this request."""
+    return any(key in body for key in _CAMPUS_FIELD_KEYS)
+
+
+def resolve_onboarding_campus(body, session):
+    """Resolve (campus_name, campus_id) for an onboarding request.
+
+    An explicit skip wins over everything, including a saved session value, so a
+    skip can never be undone by resume. Otherwise a supplied field is honoured
+    as-is (an explicit "" clears the campus), and only a truly omitted field
+    falls back to the session. A campus id never survives without a campus name.
+    """
+    if is_truthy_flag(body.get("campus_skipped")):
+        return "", ""
+    saved = session or {}
+    if campus_field_supplied(body):
+        campus_name = clean_campus_name(body.get("campus_name"))
+        campus_id = str(body.get("campus_id") or "").strip()
+    else:
+        campus_name = clean_campus_name(saved.get("chosen_campus_name"))
+        campus_id = str(saved.get("chosen_campus_id") or "").strip()
+    if not campus_name:
+        return "", ""
+    return campus_name, campus_id
+
+
 class KandidHandler(SimpleHTTPRequestHandler):
     # Static assets that may be cached by browsers/CDNs (API responses never are).
     STATIC_CACHEABLE_EXTS = (
@@ -6299,8 +6853,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
         status = getattr(self, "_response_status", 0)
         is_api = req_path.startswith(("/api", "/health"))
         is_cacheable_status = status in (200, 304)
+        # One-response override, set by send_json(headers=...); cleared so it
+        # cannot leak into a later request handled by this connection.
+        cache_override = getattr(self, "_cache_control_override", None)
+        self._cache_control_override = None
 
-        if is_cacheable_status and not is_api and req_path.startswith("/uploads/"):
+        if cache_override:
+            cache_control = cache_override
+        elif is_cacheable_status and not is_api and req_path.startswith("/uploads/"):
             cache_control = "public, max-age=31536000, immutable"
         elif is_cacheable_status and not is_api and (req_path == "/manifest.json" or req_path.lower().endswith(self.STATIC_CACHEABLE_EXTS)):
             cache_control = "public, max-age=86400"
@@ -6438,11 +6998,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
 
-    def send_json(self, status: int, data: dict):
+    def send_json(self, status: int, data: dict, headers: dict = None):
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        for header_name, header_value in (headers or {}).items():
+            # Cache-Control is emitted once by end_headers(), which already owns
+            # the API cache policy. An explicit per-response value overrides that
+            # default for this response only (used by private moment retrieval).
+            if str(header_name).lower() == "cache-control":
+                self._cache_control_override = str(header_value)
+                continue
+            self.send_header(str(header_name), str(header_value))
         self.end_headers()
         self.wfile.write(body)
 
@@ -7407,6 +7975,231 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "has_more": has_more
             })
 
+        # Single-moment retrieval for notification deep links.
+        # Visibility mirrors /api/feed (moderation, drops, private moments,
+        # blocks in both directions, perspective exclusion) and the community
+        # feed rules (public communities are visible to signed-in users;
+        # private/secret communities require active membership or creator
+        # access; community moderation and suspensions are enforced; community
+        # clusters resolve their community through moment_clusters). Legacy
+        # campus-only rows fall back to an exact campus/community lookup.
+        # Unauthorized and missing moments return the same 404 so private
+        # existence is not revealed.
+        if (path.startswith("/api/moment/") and len(path) > len("/api/moment/")
+                and not path.endswith("/eligibility")):
+            moment_id = unquote(path[len("/api/moment/"):]).strip().strip("/")
+            user = get_current_user(self.headers)
+            no_store = {"Cache-Control": "private, no-store"}
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
+            user_id = user["id"]
+            if not moment_id or len(moment_id) > 200:
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM posts WHERE id = ?", (moment_id,))
+            row = cursor.fetchone()
+            if not row:
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            post = dict(row)
+            if (post.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            # /api/feed excludes Drop moments from every feed, so a deep link
+            # must not become an alternate retrieval path for them.
+            if (post.get("drop_id") or "").strip():
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            comm_ref = (post.get("primary_community_id") or post.get("context_community_id") or "").strip()
+            cluster_row = None
+            cluster_comm_ref = ""
+            cluster_id = (post.get("cluster_id") or "").strip()
+            if cluster_id:
+                cursor.execute(
+                    "SELECT community_id, visibility FROM moment_clusters WHERE id = ?",
+                    (cluster_id,),
+                )
+                cluster_fetch = cursor.fetchone()
+                if cluster_fetch:
+                    cluster_row = dict(cluster_fetch)
+                    cluster_comm = (cluster_row.get("community_id") or "").strip()
+                    cluster_comm_ref = cluster_comm
+                    # Community-cluster moments may carry the association only
+                    # on the cluster row, not on primary/context community ids.
+                    if not comm_ref and cluster_comm:
+                        comm_ref = cluster_comm
+
+            comm_row = None
+            if comm_ref:
+                cursor.execute(
+                    "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
+                    (comm_ref,),
+                )
+                crow = cursor.fetchone()
+                if not crow:
+                    cursor.execute(
+                        "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
+                        (comm_ref.lower(),),
+                    )
+                    crow = cursor.fetchone()
+                comm_row = dict(crow) if crow else None
+
+            # A cluster may reference a different community than the post's
+            # primary/context id. Resolve it too, so a private/secret cluster
+            # cannot be bypassed by an accompanying public primary id.
+            cluster_comm_row = None
+            if cluster_row and cluster_comm_ref and (not comm_row or comm_row.get("id") != cluster_comm_ref):
+                cursor.execute(
+                    "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
+                    (cluster_comm_ref,),
+                )
+                ccrow = cursor.fetchone()
+                if not ccrow:
+                    cursor.execute(
+                        "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
+                        (cluster_comm_ref.lower(),),
+                    )
+                    ccrow = cursor.fetchone()
+                cluster_comm_row = dict(ccrow) if ccrow else None
+
+            # Legacy campus-only community rows have no primary/context id and
+            # no cluster association. Resolve an exact (or id) community match
+            # so private/secret legacy spaces cannot be read by non-members.
+            if not comm_ref and not cluster_row:
+                campus_ref = (post.get("campus") or "").replace("Near ", "").strip()
+                if campus_ref:
+                    cursor.execute(
+                        "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? OR id = ? LIMIT 1",
+                        (campus_ref.lower(), campus_ref),
+                    )
+                    crow = cursor.fetchone()
+                    if crow:
+                        comm_row = dict(crow)
+                        comm_ref = comm_row["id"]
+
+            is_owner = post.get("user_id") == user_id
+            if not is_owner:
+                # Bidirectional block policy, matching /api/feed and /api/react.
+                cursor.execute("""
+                    SELECT 1 FROM blocks
+                    WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
+                    LIMIT 1
+                """, (user_id, post.get("user_id", ""), post.get("user_id", ""), user_id))
+                if cursor.fetchone():
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                if str(post.get("is_private") or "0").lower() in ("1", "true"):
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                # Perspective moments are deliberately excluded from feeds.
+                cursor.execute(
+                    "SELECT 1 FROM moment_cluster_members WHERE moment_id = ? AND participation_type = 'perspective' LIMIT 1",
+                    (moment_id,),
+                )
+                if cursor.fetchone():
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                if comm_ref:
+                    # A referenced community that no longer exists is treated as
+                    # inaccessible rather than silently falling back to public.
+                    if not comm_row:
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                    if (comm_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                    if (comm_row.get("visibility") or "").lower() in ("private", "secret"):
+                        cursor.execute(
+                            "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
+                            (comm_row["id"], user_id),
+                        )
+                        is_member = bool(cursor.fetchone())
+                        cursor.execute(
+                            "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
+                            (user_id, comm_row["id"]),
+                        )
+                        is_suspended = bool(cursor.fetchone())
+                        if (not is_member and comm_row.get("creator_id") != user_id) or is_suspended:
+                            conn.close()
+                            return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                elif cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
+                    # Private/secret context cluster with no community row:
+                    # restrict to actual cluster participants.
+                    cursor.execute(
+                        "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? LIMIT 1",
+                        (cluster_id, user_id),
+                    )
+                    if not cursor.fetchone():
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                elif (post.get("circle") or "").lower() == "community":
+                    # Orphaned community post without a resolvable community.
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                if cluster_comm_row:
+                    if (cluster_comm_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                    if (cluster_comm_row.get("visibility") or "").lower() in ("private", "secret"):
+                        cursor.execute(
+                            "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
+                            (cluster_comm_row["id"], user_id),
+                        )
+                        cluster_member = bool(cursor.fetchone())
+                        cursor.execute(
+                            "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
+                            (user_id, cluster_comm_row["id"]),
+                        )
+                        cluster_suspended = bool(cursor.fetchone())
+                        if (not cluster_member and cluster_comm_row.get("creator_id") != user_id) or cluster_suspended:
+                            conn.close()
+                            return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+            cursor.execute("SELECT emoji, COUNT(*) AS cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (moment_id,))
+            realmojis = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
+            conn.close()
+
+            # Whitelist only what openMomentDetail() renders; never expose
+            # internal fields (drop/event/cluster ids, location, moderation
+            # metadata) or user account data.
+            return self.send_json(200, {
+                "success": True,
+                "moment": {
+                    "id": post.get("id", ""),
+                    "user_id": post.get("user_id", ""),
+                    "author_name": post.get("author_name", ""),
+                    "author_handle": post.get("author_handle", ""),
+                    "avatar_url": post.get("avatar_url", ""),
+                    "avatar_letter": post.get("avatar_letter", "K"),
+                    "campus": post.get("campus", ""),
+                    "caption": post.get("caption", ""),
+                    "main_img": post.get("main_img", ""),
+                    "pip_img": post.get("pip_img", ""),
+                    "audio_url": post.get("audio_url", ""),
+                    "audio_vibe": post.get("audio_vibe", ""),
+                    "audio_duration": post.get("audio_duration", ""),
+                    "exif_iso": post.get("exif_iso", ""),
+                    "exif_aperture": post.get("exif_aperture", ""),
+                    "exif_shutter": post.get("exif_shutter", ""),
+                    "circle": post.get("circle", ""),
+                    "created_at": post.get("created_at", ""),
+                    "timeAgo": format_time_ago(post.get("created_at", "")),
+                    "realmojis": realmojis,
+                    "primary_community_id": post.get("primary_community_id", ""),
+                    "context_community_id": post.get("context_community_id", ""),
+                    "community_name": comm_row.get("name", "") if comm_row else "",
+                },
+            }, headers=no_store)
+
         if path == "/api/community/discover":
             user = get_current_user(self.headers)
             user_id = user["id"] if user else ""
@@ -8058,8 +8851,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if user_id:
                 cursor.execute("""
                     SELECT DISTINCT c.* FROM communities c
-                    LEFT JOIN community_members cm ON c.id = cm.community_id
-                    WHERE cm.user_id = ? OR c.creator_id = ?
+                    LEFT JOIN community_members cm
+                           ON c.id = cm.community_id AND cm.user_id = ?
+                    WHERE (cm.user_id IS NOT NULL AND (cm.status IS NULL OR cm.status = 'active'))
+                       OR c.creator_id = ?
                     ORDER BY c.created_at DESC
                 """, (user_id, user_id))
                 my_comms = [dict(r) for r in cursor.fetchall()]
@@ -9508,17 +10303,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # User's hosted drops (Drops feature disabled in V1)
             hosted_drops = []
 
-            # User's joined communities
+            # User's joined communities: REAL memberships only (plus communities
+            # this user created). Never fall back to arbitrary public communities,
+            # and never infer membership from a name match against the campus
+            # string — skipping campus must leave the list empty.
             cursor.execute("""
                 SELECT DISTINCT c.* FROM communities c
-                LEFT JOIN community_members cm ON c.id = cm.community_id
-                WHERE cm.user_id = ? OR LOWER(c.name) = ? OR c.creator_id = ?
+                LEFT JOIN community_members cm
+                       ON c.id = cm.community_id AND cm.user_id = ?
+                WHERE (cm.user_id IS NOT NULL AND (cm.status IS NULL OR cm.status = 'active'))
+                   OR c.creator_id = ?
                 ORDER BY c.created_at DESC LIMIT 6
-            """, (user["id"], user.get("campus", "").lower(), user["id"]))
+            """, (user["id"], user["id"]))
             joined_communities = [dict(r) for r in cursor.fetchall()]
-            if not joined_communities:
-                cursor.execute("SELECT * FROM communities WHERE visibility = 'public' LIMIT 3")
-                joined_communities = [dict(r) for r in cursor.fetchall()]
 
             # Weekly moments on user's campus
             seven_days_ago = (datetime.now() - timedelta(days=7)).isoformat()
@@ -9541,7 +10338,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "avatar_url": user.get("avatar_url", ""),
                 "avatar_letter": user.get("avatar_letter", "K"),
                 "bio": user.get("bio", ""),
-                "campus": user.get("campus", "North City Community"),
+                "campus": user.get("campus") or "",
                 "location_city": user.get("location_city", ""),
                 "vibe": user.get("vibe", "Creator"),
                 "streak": user.get("streak_count", 0),
@@ -9890,21 +10687,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 target_user["streak"] = target_user.get("streak_count", 0)
                 target_user["avatar"] = target_user.get("avatar_url", "")
 
-                # Public communities this target user belongs to
+                # Public communities this target user actually belongs to or created
                 cursor.execute("""
                     SELECT DISTINCT c.id, c.name, c.type, c.description, c.icon, c.city, c.location_context, c.created_at
                     FROM communities c
-                    LEFT JOIN community_members cm ON c.id = cm.community_id
-                    WHERE (cm.user_id = ? OR LOWER(c.name) = ? OR c.creator_id = ?)
+                    LEFT JOIN community_members cm
+                           ON c.id = cm.community_id AND cm.user_id = ?
+                    WHERE ((cm.user_id IS NOT NULL AND (cm.status IS NULL OR cm.status = 'active'))
+                           OR c.creator_id = ?)
                       AND c.visibility = 'public'
                     ORDER BY c.created_at DESC LIMIT 6
-                """, (target_user["id"], (target_user.get("campus") or "").lower(), target_user["id"]))
+                """, (target_user["id"], target_user["id"]))
                 user_communities = [dict(r) for r in cursor.fetchall()]
-                if not user_communities and target_user.get("campus"):
-                    cursor.execute("SELECT id, name, type, description, icon, city, location_context FROM communities WHERE LOWER(name) = ? AND visibility = 'public'", ((target_user.get("campus") or "").lower(),))
-                    comm_row = cursor.fetchone()
-                    if comm_row:
-                        user_communities.append(dict(comm_row))
                 target_user["communities"] = user_communities
 
                 # Don't expose sensitive fields
@@ -14455,22 +15249,38 @@ class KandidHandler(SimpleHTTPRequestHandler):
             session_id = (body.get("session_id") or "").strip()
             step = int(body.get("step", 1))
             handle = (body.get("handle") or "").strip().lower().replace("@", "")
-            campus_id = (body.get("campus_id") or "").strip()
-            campus_name = (body.get("campus_name") or "").strip()
+            campus_id, campus_name = "", ""
             city = (body.get("city") or "").strip()
+            campus_skipped = is_truthy_flag(body.get("campus_skipped"))
+            campus_supplied = campus_field_supplied(body)
+            if campus_skipped or campus_supplied:
+                # A skip / an explicitly submitted campus (including an empty one)
+                # is an explicit decision: it must REPLACE the saved value rather
+                # than fall back to it, otherwise "Skip campus" after a previous
+                # selection silently keeps the old campus in the session.
+                campus_name, campus_id = resolve_onboarding_campus(body, {})
 
             if not session_id:
                 return self.send_json(400, {"success": False, "error": "session_id is required"})
 
             conn = get_db()
-            cursor = conn.execute("""
-                UPDATE onboarding_sessions
-                SET step = ?, chosen_handle = COALESCE(NULLIF(?, ''), chosen_handle),
-                    chosen_campus_id = COALESCE(NULLIF(?, ''), chosen_campus_id),
-                    chosen_campus_name = COALESCE(NULLIF(?, ''), chosen_campus_name),
-                    chosen_city = COALESCE(NULLIF(?, ''), chosen_city)
-                WHERE id = ? AND expires_at > ?
-            """, (step, handle, campus_id, campus_name, city, session_id, datetime.now().isoformat()))
+            if campus_skipped or campus_supplied:
+                cursor = conn.execute("""
+                    UPDATE onboarding_sessions
+                    SET step = ?, chosen_handle = COALESCE(NULLIF(?, ''), chosen_handle),
+                        chosen_campus_id = ?, chosen_campus_name = ?,
+                        chosen_city = COALESCE(NULLIF(?, ''), chosen_city)
+                    WHERE id = ? AND expires_at > ?
+                """, (step, handle, campus_id, campus_name, city, session_id, datetime.now().isoformat()))
+            else:
+                cursor = conn.execute("""
+                    UPDATE onboarding_sessions
+                    SET step = ?, chosen_handle = COALESCE(NULLIF(?, ''), chosen_handle),
+                        chosen_campus_id = COALESCE(NULLIF(?, ''), chosen_campus_id),
+                        chosen_campus_name = COALESCE(NULLIF(?, ''), chosen_campus_name),
+                        chosen_city = COALESCE(NULLIF(?, ''), chosen_city)
+                    WHERE id = ? AND expires_at > ?
+                """, (step, handle, campus_id, campus_name, city, session_id, datetime.now().isoformat()))
             if cursor.rowcount == 0:
                 # D4-05: no unexpired session matched, so nothing was mutated.
                 conn.close()
@@ -14497,9 +15307,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
             provider_subject = s["provider_subject"]
             name = (body.get("name") or s.get("google_name") or "Kindid Creator").strip()
             handle = (body.get("handle") or s.get("chosen_handle") or email.split("@")[0]).strip().lower().replace("@", "")
-            campus_name = (body.get("campus_name") or s.get("chosen_campus_name") or "").strip()
-            campus_id = (body.get("campus_id") or s.get("chosen_campus_id") or "").strip()
             city = (body.get("city") or s.get("chosen_city") or "").strip()
+
+            # Campus is optional. resolve_onboarding_campus distinguishes an
+            # omitted field (keep the saved session value, i.e. resume) from an
+            # explicit skip / explicit empty value (both clear it). An intentional
+            # skip must never be undone by the campus saved earlier in the flow.
+            # It also collapses whitespace, caps the length, and turns the legacy
+            # skip sentinel into "no campus selected" BEFORE the value is
+            # persisted or used to create a community.
+            campus_name, campus_id = resolve_onboarding_campus(body, s)
             # B2-SEC-14: verified Google avatar provenance enforcement.
             #   1. If session.google_avatar exists AND validates:
             #      use session.google_avatar as authoritative. Ignore body.avatar_url.
@@ -14568,20 +15385,24 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 VALUES (?, ?, 'google', ?, ?, ?)
             """, (auth_id, user_id, provider_subject, email, datetime.now().isoformat()))
 
-            # Add to campus community
-            cursor.execute("SELECT id FROM communities WHERE LOWER(name) = ?", (campus_name.lower(),))
-            comm_row = cursor.fetchone()
-            if comm_row:
-                comm_id = comm_row[0]
-                cursor.execute("INSERT OR IGNORE INTO community_members (community_id, user_id) VALUES (?, ?)", (comm_id, user_id))
-                cursor.execute("UPDATE communities SET members_count = members_count + 1 WHERE id = ?", (comm_id,))
-            else:
-                new_comm_id = "comm_" + secrets.token_hex(6)
-                cursor.execute("""
-                    INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, icon, visibility, members_count)
-                    VALUES (?, ?, 'Campus', ?, ?, ?, ?, '🎓', 'public', 1)
-                """, (new_comm_id, campus_name, f"Official student community of {campus_name}", city, user_id, handle))
-                cursor.execute("INSERT OR IGNORE INTO community_members (community_id, user_id) VALUES (?, ?)", (new_comm_id, user_id))
+            # Add to campus community — ONLY when the user actually selected one.
+            # A skipped/empty campus must never create a community or a membership.
+            if len(campus_name) >= 2:
+                cursor.execute("SELECT id FROM communities WHERE LOWER(name) = ?", (campus_name.lower(),))
+                comm_row = cursor.fetchone()
+                if comm_row:
+                    comm_id = comm_row[0]
+                    cursor.execute("INSERT OR IGNORE INTO community_members (community_id, user_id) VALUES (?, ?)", (comm_id, user_id))
+                    # Count a member only when a membership row was really inserted.
+                    if cursor.rowcount == 1:
+                        cursor.execute("UPDATE communities SET members_count = members_count + 1 WHERE id = ?", (comm_id,))
+                else:
+                    new_comm_id = "comm_" + secrets.token_hex(6)
+                    cursor.execute("""
+                        INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, icon, visibility, members_count)
+                        VALUES (?, ?, 'Campus', ?, ?, ?, ?, '🎓', 'public', 1)
+                    """, (new_comm_id, campus_name, f"Official student community of {campus_name}", city, user_id, handle))
+                    cursor.execute("INSERT OR IGNORE INTO community_members (community_id, user_id) VALUES (?, ?)", (new_comm_id, user_id))
 
             # Create session
             token = "token_" + handle + "_" + secrets.token_hex(6)
@@ -14865,8 +15686,38 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if not raw_main or not raw_pip:
                 return self.send_json(400, {"success": False, "error": "Both primary and selfie camera images are required"})
 
-            main_img = save_base64_image(raw_main, "main")
-            pip_img = save_base64_image(raw_pip, "pip")
+            # --- Publish idempotency: fast replay path -------------------------
+            # A client retry (timeout, ambiguous network failure, double tap)
+            # carries the SAME client_post_id. Resolving it here returns the
+            # original post instead of creating a second one, and avoids
+            # re-uploading both images and the ambient clip to the CDN.
+            # This check is an optimization only - the partial unique index
+            # idx_posts_user_client_post is the authority for concurrent requests.
+            _cid_ok, client_post_id = normalize_client_post_id(body.get("client_post_id") or body.get("clientPostId"))
+            if not _cid_ok:
+                return self.send_json(400, {
+                    "success": False,
+                    "error": "Invalid client_post_id",
+                    "code": "INVALID_CLIENT_POST_ID"
+                })
+            if client_post_id:
+                _existing = find_post_by_client_id(user["id"], client_post_id)
+                if _existing:
+                    return self.send_json(200, {
+                        "success": True,
+                        "duplicate": True,
+                        "idempotent_replay": True,
+                        "post": _existing
+                    })
+
+            # One publish attempt == one HTTP request. Every Cloudinary asset this
+            # request uploads is registered in the asset ledger on its own
+            # connection and committed immediately, so the record outlives a
+            # rollback when this attempt loses the unique-index race.
+            publish_attempt_id = "pubatt_" + secrets.token_hex(8)
+            asset_ledger = AssetLedger(user["id"], client_post_id, publish_attempt_id)
+            main_img = save_base64_image(raw_main, "main", ledger=asset_ledger)
+            pip_img = save_base64_image(raw_pip, "pip", ledger=asset_ledger)
 
             if not main_img or not pip_img:
                 return self.send_json(400, {"success": False, "error": "Invalid, corrupt, or unsupported image content"})
@@ -14901,7 +15752,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             context_comm = ""
 
             raw_audio = body.get("audioData") or body.get("audio_data") or ""
-            audio_url = save_base64_audio(raw_audio, "ambient") if raw_audio else ""
+            audio_url = save_base64_audio(raw_audio, "ambient", ledger=asset_ledger) if raw_audio else ""
             if is_production_env() and cloudinary_is_setup and raw_audio and not audio_url:
                 return self.send_json(502, {"success": False, "error": "Failed to upload ambient audio to cloud storage. Moment was not created."})
 
@@ -14950,7 +15801,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             audio_duration = body.get("audioDuration") or body.get("audio_duration") or "3.0s"
             
             raw_motion = body.get("motionData") or body.get("motion_data") or ""
-            motion_url = save_base64_video(raw_motion, "motion") if raw_motion else ""
+            motion_url = save_base64_video(raw_motion, "motion", ledger=asset_ledger) if raw_motion else ""
             
             # B2-SEC-15: resolve the cluster BEFORE the post row is written.
             # A well-formed but unknown/stale id degrades to '' (the post is
@@ -14997,62 +15848,133 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if not primary_comm and actual_comm_id:
                     primary_comm = actual_comm_id
 
-            conn.execute("""
-                INSERT INTO posts (id, user_id, author_name, author_handle, avatar_letter, avatar_url, campus, main_img, pip_img, caption, circle, region, location_city, location_coords, exif_iso, exif_aperture, exif_shutter, is_private, event_id, audio_url, audio_duration, motion_url, primary_community_id, context_community_id, context_location, drop_id, cluster_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (post_id, user["id"], user.get("name", "Student"), user.get("handle", "user"), user.get("avatar_letter") or (user.get("name", "K")[0]).upper(), user.get("avatar_url", ""), location_city, main_img, pip_img, caption, circle, region, location_city, location_coords, iso, aperture, shutter, event_id, audio_url, audio_duration, motion_url, primary_comm, context_comm, context_loc, drop_id, cluster_id))
+            # ATOMICITY BOUNDARY (capture): the post row, cluster membership,
+            # viral event, cluster notifications, quest progress and XP are all
+            # one transaction committed exactly once below. The side effects are
+            # called with commit=False precisely so nothing lands early; a failure
+            # anywhere before the commit rolls the whole capture back (the pooled
+            # connection is rolled back on release).
+            #
+            # The unique index decides which concurrent request actually creates
+            # the row. The loser rolls back and returns the winner's post, so a
+            # retry can never produce a second row, a second media record, or a
+            # second round of XP/quest/cluster/viral side effects.
+            try:
+                conn.execute("""
+                    INSERT INTO posts (id, user_id, author_name, author_handle, avatar_letter, avatar_url, campus, main_img, pip_img, caption, circle, region, location_city, location_coords, exif_iso, exif_aperture, exif_shutter, is_private, event_id, audio_url, audio_duration, motion_url, primary_community_id, context_community_id, context_location, drop_id, cluster_id, client_post_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (post_id, user["id"], user.get("name", "Student"), user.get("handle", "user"), user.get("avatar_letter") or (user.get("name", "K")[0]).upper(), user.get("avatar_url", ""), location_city, main_img, pip_img, caption, circle, region, location_city, location_coords, iso, aperture, shutter, event_id, audio_url, audio_duration, motion_url, primary_comm, context_comm, context_loc, drop_id, cluster_id, (client_post_id or None)))
+            except Exception as _insert_err:
+                if not is_duplicate_publish_violation(_insert_err):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    print(f"Error creating post: {_insert_err}")
+                    return self.send_json(500, {"success": False, "error": "Could not create moment"})
+                # Lost the race: PostgreSQL aborts the transaction, so roll back
+                # before reading the winning row through a fresh connection.
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                _winner = find_post_by_client_id(user["id"], client_post_id) if client_post_id else None
+                if _winner:
+                    return self.send_json(200, {
+                        "success": True,
+                        "duplicate": True,
+                        "idempotent_replay": True,
+                        "post": _winner
+                    })
+                return self.send_json(409, {
+                    "success": False,
+                    "error": "A moment with this publish id already exists.",
+                    "code": "PUBLISH_CONFLICT"
+                })
             
-            if cluster_id:
-                cursor_cls = conn.cursor()
-                cursor_cls.execute("SELECT * FROM moment_clusters WHERE id = ? AND status = 'active'", (cluster_id,))
-                c_row = cursor_cls.fetchone()
-                if c_row:
-                    target_cluster = dict(c_row)
-                    clsm_id = f"clsm_{uuid.uuid4().hex[:12]}"
-                    cursor_cls.execute("""
-                        INSERT OR REPLACE INTO moment_cluster_members (id, cluster_id, user_id, moment_id, participation_type, joined_at)
-                        VALUES (?, ?, ?, ?, 'perspective', ?)
-                    """, (clsm_id, cluster_id, user["id"], post_id, datetime.now().isoformat()))
+            # Everything below is ONE transaction: cluster membership, viral
+            # event, notifications, quest progress and XP. Any failure rolls the
+            # whole capture back (nothing is committed by the side-effect helpers:
+            # they are called with commit=False), so a crashed capture cannot leave
+            # a post without its effects or effects without its post.
+            try:
+                if cluster_id:
+                    cursor_cls = conn.cursor()
+                    cursor_cls.execute("SELECT * FROM moment_clusters WHERE id = ? AND status = 'active'", (cluster_id,))
+                    c_row = cursor_cls.fetchone()
+                    if c_row:
+                        target_cluster = dict(c_row)
+                        clsm_id = f"clsm_{uuid.uuid4().hex[:12]}"
+                        cursor_cls.execute("""
+                            INSERT OR REPLACE INTO moment_cluster_members (id, cluster_id, user_id, moment_id, participation_type, joined_at)
+                            VALUES (?, ?, ?, ?, 'perspective', ?)
+                        """, (clsm_id, cluster_id, user["id"], post_id, datetime.now().isoformat()))
 
-                    # Record PERSPECTIVE_ADDED
-                    record_viral_graph_event(conn, "PERSPECTIVE_ADDED", user["id"], moment_id=post_id, cluster_id=cluster_id, community_id=target_cluster.get("community_id", ""), drop_id=target_cluster.get("drop_id", ""))
+                        # Record PERSPECTIVE_ADDED
+                        record_viral_graph_event(conn, "PERSPECTIVE_ADDED", user["id"], moment_id=post_id, cluster_id=cluster_id, community_id=target_cluster.get("community_id", ""), drop_id=target_cluster.get("drop_id", ""), commit=False)
 
-                    # Calm notifications to other participants in this cluster
-                    cursor_cls.execute("SELECT DISTINCT user_id FROM moment_cluster_members WHERE cluster_id = ? AND user_id != ?", (cluster_id, user["id"]))
-                    for p_row in cursor_cls.fetchall():
-                        send_calm_cluster_notification(conn, p_row[0], user.get("handle", "Someone"), "cluster_perspective", cluster_id, post_id)
+                        # Calm notifications to other participants in this cluster
+                        cursor_cls.execute("SELECT DISTINCT user_id FROM moment_cluster_members WHERE cluster_id = ? AND user_id != ?", (cluster_id, user["id"]))
+                        for p_row in cursor_cls.fetchall():
+                            send_calm_cluster_notification(conn, p_row[0], user.get("handle", "Someone"), "cluster_perspective", cluster_id, post_id, commit=False)
 
-            # Progress Updates
-            today = datetime.utcnow().strftime('%Y-%m-%d')
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
-            quest = cursor.fetchone()
+                # Progress Updates
+                today = datetime.utcnow().strftime('%Y-%m-%d')
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
+                quest = cursor.fetchone()
             
-            is_daily_mission = body.get("is_daily_mission", False)
+                is_daily_mission = body.get("is_daily_mission", False)
             
-            if not quest:
-                cursor.execute("INSERT INTO quest_progress (user_id, quest_date, moment_captured, daily_mission) VALUES (?, ?, ?, ?)", 
-                               (user["id"], today, 1, 1 if is_daily_mission else 0))
-                award_xp(conn, user["id"], 50, "Kindid Moment captured")
-                if is_daily_mission:
-                    award_xp(conn, user["id"], 100, "Daily Mission completed")
-            else:
-                if quest["moment_captured"] == 0:
-                    cursor.execute("UPDATE quest_progress SET moment_captured = 1 WHERE user_id = ? AND quest_date = ?", (user["id"], today))
-                    award_xp(conn, user["id"], 50, "Kindid Moment captured")
-                if is_daily_mission and quest["daily_mission"] == 0:
-                    cursor.execute("UPDATE quest_progress SET daily_mission = 1 WHERE user_id = ? AND quest_date = ?", (user["id"], today))
-                    award_xp(conn, user["id"], 100, "Daily Mission completed")
+                if not quest:
+                    cursor.execute("INSERT INTO quest_progress (user_id, quest_date, moment_captured, daily_mission) VALUES (?, ?, ?, ?)",
+                                   (user["id"], today, 1, 1 if is_daily_mission else 0))
+                    award_xp(conn, user["id"], 50, "Kindid Moment captured", commit=False)
+                    if is_daily_mission:
+                        award_xp(conn, user["id"], 100, "Daily Mission completed", commit=False)
+                else:
+                    if quest["moment_captured"] == 0:
+                        cursor.execute("UPDATE quest_progress SET moment_captured = 1 WHERE user_id = ? AND quest_date = ?", (user["id"], today))
+                        award_xp(conn, user["id"], 50, "Kindid Moment captured", commit=False)
+                    if is_daily_mission and quest["daily_mission"] == 0:
+                        cursor.execute("UPDATE quest_progress SET daily_mission = 1 WHERE user_id = ? AND quest_date = ?", (user["id"], today))
+                        award_xp(conn, user["id"], 100, "Daily Mission completed", commit=False)
             
-            conn.commit()
+                # The single commit of the capture transaction (see the boundary note
+                # above the INSERT).
+                conn.commit()
 
-            cursor.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
-            new_post = dict(cursor.fetchone())
-            new_post["realmojis"] = {}
-            new_post["timeAgo"] = "JUST NOW"
-            conn.close()
+                # The attempt won: attach exactly this attempt's assets. A failure
+                # here leaves them as 'uploaded' with post_id NULL, which is the
+                # same distinguishable state a losing attempt leaves behind.
+                asset_ledger.attach(post_id)
 
-            return self.send_json(201, {"success": True, "post": new_post})
+                cursor.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
+                new_post = dict(cursor.fetchone())
+                new_post["realmojis"] = {}
+                new_post["timeAgo"] = "JUST NOW"
+                conn.close()
+
+                return self.send_json(201, {"success": True, "post": new_post})
+            except Exception as _capture_err:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                print(f"Error finalizing moment: {_capture_err}")
+                return self.send_json(500, {"success": False, "error": "Could not create moment"})
 
         if path == "/api/moments/delete":
             user = get_current_user(self.headers)
@@ -15260,22 +16182,47 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         conn.close()
                         return self.send_json(403, {"success": False, "error": "Community membership required to react", "code": "COMMUNITY_RESTRICTED"})
 
+            # Persist the reaction first so a notification failure can never
+            # roll back or fail a successful reaction.
+            reaction_persisted = False
             try:
                 conn.execute("INSERT OR REPLACE INTO reactions (id, post_id, user_id, emoji) VALUES (?, ?, ?, ?)",
                              ("react_" + secrets.token_hex(6), post_id, user_id, emoji))
-                
-                if post_dict["user_id"] != user_id:
+                conn.commit()
+                reaction_persisted = True
+            except Exception as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("Reaction persist error:", e)
+
+            # One notification per (moment owner, actor, moment), so repeated or
+            # duplicate reaction requests and reaction-type changes never duplicate
+            # notifications. Self-reactions never notify. Correctness comes from
+            # the partial unique index created in init_db(); INSERT OR IGNORE (and
+            # its PostgreSQL ON CONFLICT DO NOTHING translation) makes a concurrent
+            # duplicate insert a harmless no-op instead of a SELECT-then-INSERT
+            # race. A failed insert is isolated and never rolls back the reaction.
+            if reaction_persisted and post_dict["user_id"] != user_id:
+                try:
                     actor_name = user.get("name", "Student") if user else "A student"
                     actor_handle = user.get("handle", "user") if user else "user"
-                    actor_avatar = photo_url or user.get("avatar_url", "") if user else ""
-                    action_msg = "sent a selfie KindMoji reaction 🤳" if photo_url else f"reacted {emoji} to your moment"
+                    actor_avatar = (photo_url or user.get("avatar_url", "")) if user else ""
                     conn.execute("""
-                        INSERT INTO notifications (id, user_id, title, body, type, is_read, sender_id, actor_name, actor_handle, actor_avatar)
-                        VALUES (?, ?, ?, ?, 'reaction', 0, ?, ?, ?, ?)
-                    """, ("notif_" + secrets.token_hex(6), post_dict["user_id"], f"Reaction from @{actor_handle}", action_msg, user_id, actor_name, actor_handle, actor_avatar))
-                conn.commit()
-            except Exception as e:
-                print("Reaction notification error:", e)
+                        INSERT OR IGNORE INTO notifications (id, user_id, title, body, type, is_read, sender_id, actor_name, actor_handle, actor_avatar, target_id)
+                        VALUES (?, ?, ?, ?, 'reaction', 0, ?, ?, ?, ?, ?)
+                    """, ("notif_" + secrets.token_hex(6), post_dict["user_id"],
+                          f"{actor_name} reacted to your moment.",
+                          f"@{actor_handle} reacted to your moment.",
+                          user_id, actor_name, actor_handle, actor_avatar, post_id))
+                    conn.commit()
+                except Exception as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    print("Reaction notification error:", e)
 
             cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (post_id,))
             tallies = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
@@ -15286,7 +16233,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             name = body.get("name", "Student").strip()
             handle = body.get("handle", "user_" + secrets.token_hex(2)).strip()
             handle = handle.replace("@", "").lower()
-            campus = body.get("campus", "North City University").strip()
+            campus = (body.get("campus") or "").strip()
             password = body.get("password", "").strip()
             if not password:
                 password = secrets.token_urlsafe(16)

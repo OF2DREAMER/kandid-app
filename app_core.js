@@ -1000,6 +1000,11 @@ window.loadGlobalScreen = loadGlobalScreen;
 function renderGlobalCards(moments, container) {
   container.innerHTML = '';
   moments.forEach(function(m) {
+    // Keep rendered Nearby/Global moments resolvable for notification deep links.
+    if (m && m.id) {
+      if (!state.momentCache) state.momentCache = {};
+      state.momentCache[m.id] = m;
+    }
     var card = document.createElement('article');
     card.className = 'bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3.5 flex flex-col gap-3.5 shadow-2xl relative kandid-card';
     card.dataset.postId = m.id;
@@ -1356,7 +1361,6 @@ window.switchScreenView = switchScreenView;
 async function loadCommunityScreen() {
   var activeName = document.getElementById('communityActiveName');
   var activeLoc = document.getElementById('communityActiveLocation');
-  var contextDesc = document.getElementById('communityContextDesc');
   var momentsContainer = document.getElementById('campusMomentsContainer');
   var loadingEl = document.getElementById('campusMomentsLoading');
   var emptyEl = document.getElementById('campusMomentsEmpty');
@@ -1365,33 +1369,32 @@ async function loadCommunityScreen() {
   var currentCommId = state.activeCommunityId || '';
   var currentCommName = (state.activeCommunity && state.activeCommunity.trim())
     || (state.currentUser && state.currentUser.campus && state.currentUser.campus.trim())
-    || 'North City University';
+    || '';
 
-  // 1. Update Active Community Identity in Header
+  // 1. Update Active Community Identity in Header (neutral when nothing selected)
   if (activeName) {
-    activeName.textContent = currentCommName;
+    activeName.textContent = currentCommName || 'Community';
     activeName.dataset.communityId = currentCommId;
   }
   if (activeLoc) activeLoc.textContent = state.currentGeoApprox || 'New Delhi, India';
 
-  // Fetch canonical community details in background
+  // Fetch canonical community details in background (skip when nothing is selected)
   var targetParam = currentCommId || currentCommName;
-  apiRequest('/api/community/detail?id=' + encodeURIComponent(targetParam) + '&campus=' + encodeURIComponent(targetParam))
-    .then(function(detailRes) {
-      if (detailRes && detailRes.success && detailRes.campus) {
-        var c = detailRes.campus;
-        state.activeCommunityId = c.id;
-        state.activeCommunity = c.name;
-        if (activeName) {
-          activeName.textContent = c.name;
-          activeName.dataset.communityId = c.id;
+  if (targetParam) {
+    apiRequest('/api/community/detail?id=' + encodeURIComponent(targetParam) + '&campus=' + encodeURIComponent(targetParam))
+      .then(function(detailRes) {
+        if (detailRes && detailRes.success && detailRes.campus) {
+          var c = detailRes.campus;
+          state.activeCommunityId = c.id;
+          state.activeCommunity = c.name;
+          if (activeName) {
+            activeName.textContent = c.name;
+            activeName.dataset.communityId = c.id;
+          }
+          if (activeLoc) activeLoc.textContent = c.location || 'Local Region';
         }
-        if (activeLoc) activeLoc.textContent = c.location || 'Local Region';
-        if (contextDesc) {
-          contextDesc.textContent = c.description || ('People capturing ordinary life around ' + c.name + ' without performance or rankings.');
-        }
-      }
-    }).catch(function() {});
+      }).catch(function() {});
+  }
 
   // 2. Load Public Communities Feed & Live Pulse
   state.campusFeedLoading = true;
@@ -1789,7 +1792,7 @@ window.toggleAllCampusMomentsView = toggleAllCampusMomentsView;
 var activeTargetMomentId = null;
 
 async function openLivePulse(communityName) {
-  communityName = communityName || state.activeCommunity || (state.currentUser ? state.currentUser.campus : 'North City University');
+  communityName = communityName || state.activeCommunity || (state.currentUser ? (state.currentUser.campus || '') : '');
   state.previousScreen = state.activeScreen || 'feed';
   switchScreenView('live-pulse');
 
@@ -1849,7 +1852,7 @@ async function openCommunitySwitcher() {
 
   var res = await apiRequest('/api/community/my');
   var activeCommId = state.activeCommunityId || '';
-  var activeCommName = state.activeCommunity || (state.currentUser ? state.currentUser.campus : 'North City University');
+  var activeCommName = state.activeCommunity || (state.currentUser ? (state.currentUser.campus || '') : '');
 
   var commList = (res && res.success && Array.isArray(res.communities) && res.communities.length > 0) ? res.communities : [];
   if (commList.length === 0) {
@@ -1892,7 +1895,7 @@ window.closeCommunitySwitcher = closeCommunitySwitcher;
 
 function switchCommunity(commId, commName) {
   var targetId = commId || '';
-  var targetName = commName || commId || 'North City University';
+  var targetName = commName || commId || '';
   state.activeCommunityId = targetId;
   state.activeCommunity = targetName;
   closeCommunitySwitcher();
@@ -1996,7 +1999,7 @@ async function openCampusPage(campusName, initialTab) {
   if (state.activeScreen && state.activeScreen !== 'campus-page') {
     state.previousScreen = state.activeScreen;
   }
-  var targetParam = campusName || state.activeCommunityId || state.activeCommunity || (state.currentUser ? state.currentUser.campus : 'North City University');
+  var targetParam = campusName || state.activeCommunityId || state.activeCommunity || (state.currentUser ? (state.currentUser.campus || '') : '');
   state.activeCommunity = targetParam;
   switchScreenView('campus-page');
 
@@ -2024,6 +2027,24 @@ async function openCampusPage(campusName, initialTab) {
   // Reset restricted/tab visibility while loading
   if (restrictedEl) restrictedEl.style.display = 'none';
   if (tabBarEl) tabBarEl.style.display = 'flex';
+
+  if (!targetParam) {
+    // No community selected (e.g. campus skipped): show a neutral empty state
+    // instead of inventing a community name.
+    if (tabBarEl) tabBarEl.style.display = 'none';
+    if (titleEl) titleEl.textContent = 'Community';
+    if (nameEl) nameEl.textContent = 'No community selected';
+    if (typeTagEl) typeTagEl.textContent = '';
+    if (locEl) locEl.textContent = '';
+    if (descEl) descEl.textContent = 'Pick a community from Discover to see its moments.';
+    if (joinBtn) { joinBtn.textContent = '[ + JOIN COMMUNITY ]'; joinBtn.onclick = null; }
+    ['campusPanelMoments', 'campusPanelPulse', 'campusPanelMemories'].forEach(function (pid) {
+      var p = document.getElementById(pid);
+      if (p) p.style.display = 'none';
+    });
+    if (momentsEl) momentsEl.innerHTML = '<div class="py-6 text-center text-xs text-zinc-500 font-mono-tag">Choose a community to explore.</div>';
+    return;
+  }
 
   if (titleEl) titleEl.textContent = targetParam;
   if (nameEl) nameEl.textContent = targetParam;
@@ -2370,7 +2391,7 @@ async function openCampusPage(campusName, initialTab) {
 window.openCampusPage = openCampusPage;
 
 function openCommunityMomentCapture(commId, commName) {
-  var cName = commName || state.activeCommunity || (state.currentUser ? state.currentUser.campus : 'North City University');
+  var cName = commName || state.activeCommunity || (state.currentUser ? (state.currentUser.campus || '') : '');
   state.activeCommunity = cName;
   state.selectedReviewCommunity = cName;
   if (commId) state.activeCommunityId = commId;
@@ -3554,7 +3575,7 @@ window.submitPublishCollectiveMemory = submitPublishCollectiveMemory;
 
 async function toggleJoinCommunity(inviteCode) {
   var btn = document.getElementById('campusPageJoinBtn');
-  var name = state.activeCommunity || 'North City University';
+  var name = state.activeCommunity || '';
   var commId = state.activeCommunityId || '';
   if (!btn) return;
 
@@ -4148,7 +4169,6 @@ function renderFeedCards(moments, container, options) {
         '<img src="' + escapeHtml(mainImgSrc) + '" class="w-full h-full object-cover main-stage-img" alt="Moment Photo">' +
         '<div class="sub-camera-pip absolute top-3 left-3 w-20 h-28 rounded-xl overflow-hidden border-2 border-white/20 shadow-2xl bg-black cursor-pointer z-10 active:scale-95 transition-transform" title="Tap to Swap Optics">' +
           '<img src="' + escapeHtml(pipImgSrc) + '" class="w-full h-full object-cover pip-sub-img" alt="Selfie Photo">' +
-          '<div class="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 bg-black/70 backdrop-blur-md text-[9px] text-zinc-200 font-bold font-mono-tag rounded-md tracking-wider border border-white/10">ME • 50mm</div>' +
         '</div>' +
         clusterBadgeHtml +
         (reactionPillsHtml ?
@@ -4184,12 +4204,12 @@ function renderFeedCards(moments, container, options) {
 
           '<div class="flex items-center gap-1.5">' +
             '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + m.id + '\')" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 text-[9px] font-mono-tag font-bold tracking-wider transition cursor-pointer active:scale-95 shadow-sm" title="Flex to Story">' +
-              '<span>↗</span> <span>Flex</span>' +
+              '<span>↗</span> <span>Share</span>' +
             '</button>' +
             iWasThereHtml +
             '<div class="relative flex items-center gap-1 reaction-control-container">' +
               '<button class="mood-react-btn react-trigger-btn" title="React to Post" aria-label="React to Post">' +
-                '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="mood-glyph" aria-hidden="true" focusable="false">' +
+                '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="mood-glyph" aria-hidden="true" focusable="false">' +
                   '<circle cx="12" cy="12" r="9.5" fill="rgba(245, 158, 11, 0.08)" stroke="currentColor" stroke-width="1.6"></circle>' +
                   '<circle cx="9" cy="10" r="1.2" fill="currentColor"></circle>' +
                   '<circle cx="15" cy="10" r="1.2" fill="currentColor"></circle>' +
@@ -4443,6 +4463,21 @@ state.reviewCommunitiesError = '';
 state.reviewContextRequestId = 0;
 state.reviewCommunityPickerQuery = '';
 state.reviewCommunityPickerLimit = 20;
+
+// Publish idempotency + single-flight state (C-PUB).
+// publishClientPostId is the stable identity of ONE capture's publish intent:
+// minted once per capture, reused by every retry of that capture, and cleared
+// only after confirmed success or when the capture is discarded/retaken.
+state.publishClientPostId = '';
+state.publishInFlight = false;
+// Set once the server has CONFIRMED a publish for the current capture. While it
+// is true, tapping Publish again is a no-op: no new key is minted and no second
+// request is sent, so a slow screen transition can never create a second post.
+// It is cleared only by a new capture (fresh intent) or retake/discard.
+state.publishCompleted = false;
+// The captured-moment object that the key/completion lock belong to, so a new
+// capture can be told apart from the same review being retried.
+state.publishCaptureRef = null;
 
 function setupCameraStudio() {
   // PHASE 1.2: #mainShutterTrigger opens the Feed camera through its inline
@@ -6056,6 +6091,11 @@ const KandidCameraEngine = {
       shutter: '1/250s'
     };
 
+    // A new capture is a new publish intent: mint its idempotency key now, once,
+    // so every Publish tap for THIS review sends the same client_post_id, and
+    // release the completion lock left by any previous capture.
+    kandidStartPublishIntent();
+
     showToast('Kindid Dual Moment Captured! 📸🤳');
     // PHASE 1.1: preserve the active camera context for the Review/Publish flow.
     // closeCameraStudio() resets the live camera state, so snapshot the context
@@ -6838,6 +6878,8 @@ function closeMomentReview() {
   state.activeClusterCommunityId = null;
   state.activeClusterContextName = null;
   resetReviewDestinationState();
+  // Dismissing the review ends the publish intent for that capture.
+  kandidClearPublishClientId();
   selectSubTab(state.activeCircle || 'foryou');
 }
 window.closeMomentReview = closeMomentReview;
@@ -6860,6 +6902,8 @@ async function retakeMomentFromReview() {
   // Clear previous captured frames to prevent stale reuse
   state.capturedMomentData = null;
   state.recordedAudioDataUrl = '';
+  // A discarded capture must never lend its publish id to the next one.
+  kandidClearPublishClientId();
   if (window.KandidCameraEngine) {
     KandidCameraEngine.rearFrame = null;
     KandidCameraEngine.frontFrame = null;
@@ -6920,10 +6964,117 @@ function playFeedAudio(audioUrl) {
 }
 window.playFeedAudio = playFeedAudio;
 
+// Publish request budget. apiRequest's 12 s default is a feed/read budget; a
+// publish carries roughly 2 MB of base64 media (two bounded 1080x1440 q0.98
+// frames) and the server then performs up to three sequential 15 s Cloudinary
+// legs before committing, so the worst case is ~45 s of CDN work plus a slow
+// uplink body upload. 120 s covers that with margin.
+// Correctness does NOT depend on this number: client_post_id plus the posts
+// partial unique index make a retry after any timeout safe.
+var KANDID_PUBLISH_TIMEOUT_MS = 120000;
+
+// Cryptographically random, URL-safe publish idempotency key.
+function kandidNewPublishClientId() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch (e) { /* fall through */ }
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      var bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      var hex = '';
+      for (var i = 0; i < bytes.length; i++) {
+        hex += ('0' + bytes[i].toString(16)).slice(-2);
+      }
+      return hex;
+    }
+  } catch (e) { /* fall through */ }
+  // Last resort (very old engines): still unpredictable enough for idempotency.
+  var out = '';
+  for (var j = 0; j < 4; j++) {
+    out += Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, '0');
+  }
+  return out;
+}
+
+// Begin a NEW publish intent: a fresh key and no completion lock. Called when a
+// capture is taken; never while the same review is still active.
+function kandidStartPublishIntent() {
+  state.publishClientPostId = kandidNewPublishClientId();
+  state.publishCaptureRef = state.capturedMomentData || null;
+  state.publishCompleted = false;
+  return state.publishClientPostId;
+}
+
+// Returns the current capture's key, minting one only if it is missing.
+function kandidEnsurePublishClientId() {
+  if (!state.publishClientPostId) {
+    state.publishClientPostId = kandidNewPublishClientId();
+    // Bind the (possibly lazily minted) key to the capture it was made for, so
+    // the success lock protects exactly this capture.
+    state.publishCaptureRef = state.capturedMomentData || null;
+  }
+  return state.publishClientPostId;
+}
+
+// Forget the publish intent. Only for a discarded capture (retake/discard) --
+// NOT on success, where the key and the completion lock must survive until the
+// review is gone so a stray tap cannot publish the same capture twice.
+function kandidClearPublishClientId() {
+  state.publishClientPostId = '';
+  state.publishCaptureRef = null;
+  state.publishCompleted = false;
+}
+
+function kandidSetPublishButtonBusy(pubBtn, busy, originalHtml) {
+  if (!pubBtn) return;
+  if (busy) {
+    pubBtn.disabled = true;
+    pubBtn.innerHTML = '<span class="inline-block animate-pulse">\ud83d\ude80</span> PUBLISHING...';
+    pubBtn.classList.add('opacity-70', 'cursor-not-allowed');
+  } else {
+    pubBtn.disabled = false;
+    pubBtn.innerHTML = originalHtml;
+    pubBtn.classList.remove('opacity-70', 'cursor-not-allowed');
+  }
+}
+
 async function publishCapturedMoment() {
+  // Single-flight guard. Both the check and the set happen synchronously, before
+  // any await, so a rapid second tap (including taps made while awaitPendingAudio
+  // is still pending) can never start a second request. publishCompleted also
+  // blocks any tap after the server confirmed this capture, so a slow navigation
+  // or a re-rendered review cannot mint a fresh key and post a duplicate.
+  // The completion lock is scoped to ONE capture: it survives further taps on
+  // the same review (so no duplicate publish), but a genuinely new capture
+  // unlocks it and gets a fresh key. Comparing the captured-moment object is
+  // what separates "same review reopened" from "the next capture".
+  if (state.publishCompleted && state.publishCaptureRef !== (state.capturedMomentData || null)) {
+    kandidStartPublishIntent();
+  }
+  if (state.publishInFlight || state.publishCompleted) return;
+  state.publishInFlight = true;
+
+  var pubBtn = document.querySelector('button[onclick="publishCapturedMoment()"]');
+  var origText = pubBtn ? pubBtn.innerHTML : '';
+  kandidSetPublishButtonBusy(pubBtn, true);
+  try {
+    await _publishCapturedMomentInner();
+  } finally {
+    state.publishInFlight = false;
+    kandidSetPublishButtonBusy(pubBtn, false, origText);
+  }
+}
+
+async function _publishCapturedMomentInner() {
   var captionInput = document.getElementById('reviewCaptionInput');
   var caption = captionInput ? captionInput.value.trim() : '';
   if (!caption) caption = 'Late evening. Finally quiet.';
+
+  // Stable for this capture across every retry of this review.
+  var clientPostId = kandidEnsurePublishClientId();
 
   showToast('Publishing your unfiltered moment... 🚀');
 
@@ -6965,7 +7116,8 @@ async function publishCapturedMoment() {
       shutter: '1/250s',
       is_daily_mission: false,
       event_id: state.activeEventId || '',
-      cluster_id: perspClusterId
+      cluster_id: perspClusterId,
+      client_post_id: clientPostId
     };
   } else {
     var selectedJoinedCommunity = state.reviewDestinationMode === 'community' ? getReviewSelectedCommunity() : null;
@@ -6999,30 +7151,25 @@ async function publishCapturedMoment() {
       shutter: '1/250s',
       is_daily_mission: (state.activeScreen === 'mission'),
       event_id: state.activeEventId || '',
-      cluster_id: ''
+      cluster_id: '',
+      client_post_id: clientPostId
     };
   }
 
-  var pubBtn = document.querySelector('button[onclick="publishCapturedMoment()"]');
-  var origText = pubBtn ? pubBtn.innerHTML : '';
-  if (pubBtn) {
-    pubBtn.disabled = true;
-    pubBtn.innerHTML = '<span class="inline-block animate-pulse">🚀</span> PUBLISHING...';
-    pubBtn.classList.add('opacity-70', 'cursor-not-allowed');
-  }
-
+  // Publish-scoped timeout only; every other apiRequest call keeps its 12 s default.
   var data = await apiRequest('/api/moments/capture', {
     method: 'POST',
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    _timeout: KANDID_PUBLISH_TIMEOUT_MS
   });
 
-  if (pubBtn) {
-    pubBtn.disabled = false;
-    pubBtn.innerHTML = origText;
-    pubBtn.classList.remove('opacity-70', 'cursor-not-allowed');
-  }
-
   if (data && data.success) {
+    // Confirmed by the server (fresh 201 or an idempotent replay). The intent is
+    // finished, but the key is NOT retired here: the review may still be on screen
+    // for a moment, and any further tap must be a no-op rather than a new post.
+    // kandidStartPublishIntent() (next capture) or kandidClearPublishClientId()
+    // (retake/discard) releases the lock.
+    state.publishCompleted = true;
     if (captionInput) captionInput.value = '';
     if (typeof markDailyAlertCompleted === 'function') {
       markDailyAlertCompleted();
@@ -7054,6 +7201,14 @@ async function publishCapturedMoment() {
     if (window.KandidObservability) {
       var errCat = (data && data.code) ? data.code : 'publish_failed';
       window.KandidObservability.captureEvent('post_publish_failed', { is_perspective: Boolean(isPerspective), error_category: errCat });
+    }
+    // A timeout or transport error is AMBIGUOUS: the server may still be
+    // uploading media or may already have committed the post. Never report a
+    // failure, never auto-retry, and keep both the capture and its key so the
+    // user's manual retry is idempotent.
+    if (data && (data._timeout || data._network)) {
+      showToast('Still publishing — this may already be on its way. Check your Feed before retrying; retrying is safe.');
+      return;
     }
     var errMsg = (data && (data.message || data.error)) ? (data.message || data.error) : 'Network error';
     if (data && data.code === 'COMMUNITY_MEMBERSHIP_REQUIRED') {
@@ -9239,6 +9394,69 @@ function openMomentDetail(m) {
 }
 window.openMomentDetail = openMomentDetail;
 
+// Resolve a Moment by id from already-loaded feed/community data.
+// Nearby/Global renders also populate state.momentCache (renderGlobalCards).
+function findCachedMomentById(momentId) {
+  if (!momentId) return null;
+  if (state.momentCache && state.momentCache[momentId]) return state.momentCache[momentId];
+  if (state.activeDetailMoment && state.activeDetailMoment.id === momentId) return state.activeDetailMoment;
+  if (Array.isArray(state.campusLastLoadedMoments)) {
+    for (var i = 0; i < state.campusLastLoadedMoments.length; i++) {
+      var m = state.campusLastLoadedMoments[i];
+      if (m && m.id === momentId) return m;
+    }
+  }
+  return null;
+}
+window.findCachedMomentById = findCachedMomentById;
+
+// Notification deep links resolve the exact moment: caches first, then the
+// permission-checked single-moment endpoint. One in-flight request per moment;
+// only the most recently clicked moment may open a detail view, so a stale
+// response can never replace the moment the user actually selected last.
+var _momentDetailInflight = {};
+var _momentDetailActiveId = '';
+
+function openMomentDetailModal(momentId) {
+  if (!momentId || typeof momentId !== 'string' || !momentId.trim()) {
+    _momentDetailActiveId = '';
+    switchScreenView('feed');
+    showToast('That moment is no longer available');
+    return;
+  }
+  momentId = momentId.trim();
+  _momentDetailActiveId = momentId;
+
+  var cached = findCachedMomentById(momentId);
+  if (cached) {
+    openMomentDetail(cached);
+    return;
+  }
+  if (_momentDetailInflight[momentId]) return;
+
+  _momentDetailInflight[momentId] = true;
+  switchScreenView('feed');
+
+  function finish() {
+    delete _momentDetailInflight[momentId];
+  }
+
+  apiRequest('/api/moment/' + encodeURIComponent(momentId)).then(function(res) {
+    if (_momentDetailActiveId !== momentId) return;
+    var moment = (res && res.success !== false && res.moment) ? res.moment : null;
+    if (!moment || typeof moment !== 'object' || moment.id !== momentId) {
+      showToast((res && res.error) ? res.error : 'Moment unavailable');
+      return;
+    }
+    if (!state.momentCache) state.momentCache = {};
+    state.momentCache[moment.id] = moment;
+    openMomentDetail(moment);
+  }).catch(function() {
+    if (_momentDetailActiveId === momentId) showToast('Could not load that moment');
+  }).then(finish, finish);
+}
+window.openMomentDetailModal = openMomentDetailModal;
+
 // =====================================================================
 // SHARE TO WHATSAPP STATUS WITH SUBTLE KINDID WATERMARK
 // =====================================================================
@@ -10397,6 +10615,7 @@ window.handleGoogleCredentialResponse = async function(response) {
                     handle: saved.handle || gp.suggested_handle || '',
                     campusId: saved.campus_id || null,
                     campusName: saved.campus_name || null,
+                    campusSkipped: false,
                     city: saved.city || null,
                     step: res.step || 1
                 };
@@ -10662,6 +10881,8 @@ window.selectCampus = function(id, name, city) {
     }
     state.onboardingSession.campusId = id;
     state.onboardingSession.campusName = name;
+    // Choosing a campus cancels any earlier skip, so the choice is submitted.
+    state.onboardingSession.campusSkipped = false;
     if (city) {
         state.onboardingSession.city = city;
         var cityInput = document.getElementById('onboardCityInput');
@@ -10803,6 +11024,8 @@ window.selectCampus = function(id, name, loc) {
     if (!state.onboardingSession) state.onboardingSession = {};
     state.onboardingSession.campusId = id;
     state.onboardingSession.campusName = name;
+    // Choosing a campus cancels any earlier skip, so the choice is submitted.
+    state.onboardingSession.campusSkipped = false;
     state.onboardingSession.campusLoc = loc;
 
     var inputContainer = document.getElementById('campusInputContainer');
@@ -10834,6 +11057,7 @@ window.resetCampusSelection = function() {
     if (state.onboardingSession) {
         state.onboardingSession.campusId = null;
         state.onboardingSession.campusName = null;
+        state.onboardingSession.campusSkipped = false;
     }
 };
 
@@ -10885,8 +11109,13 @@ window.setWorldVibe = function(vibe) {
 
 window.skipCampus = function() {
     if (!state.onboardingSession) state.onboardingSession = {};
-    state.onboardingSession.campusId = 'none';
-    state.onboardingSession.campusName = 'Independent Creator / City';
+    // Skipping must submit an empty campus, never a fake community name.
+    state.onboardingSession.campusId = '';
+    state.onboardingSession.campusName = '';
+    state.onboardingSession.campusLoc = '';
+    // Tell the backend this is an explicit skip, so a campus saved earlier in
+    // this session (select -> Continue -> Back -> Skip) is cleared, not restored.
+    state.onboardingSession.campusSkipped = true;
     showToast('Campus step skipped');
     var cityInput = document.getElementById('cityInput');
     if (cityInput) cityInput.focus();
@@ -10923,6 +11152,7 @@ window.goToOnboardingReview = async function() {
                     step: 3,
                     campus_id: state.onboardingSession.campusId || '',
                     campus_name: state.onboardingSession.campusName || '',
+                    campus_skipped: !!state.onboardingSession.campusSkipped,
                     city: state.onboardingSession.city || ''
                 })
             });
@@ -11077,6 +11307,7 @@ window.submitFinalOnboarding = async function() {
                     handle: userVal,
                     campus_name: campusVal,
                     campus_id: campusIdVal,
+                    campus_skipped: !!state.onboardingSession.campusSkipped,
                     city: cityVal,
                     password: passVal,
                     avatar_url: avatarVal
@@ -14940,11 +15171,11 @@ function openEditProfileModal() {
     if (nameInp) nameInp.value = state.currentUser.name || '';
     if (userInp) userInp.value = (state.currentUser.handle || state.currentUser.username || '').replace('@', '');
     if (bioInp) bioInp.value = cleanProfileText(state.currentUser.bio);
-    var campusNameStr = cleanProfileText(state.currentUser.campus || state.currentUser.community || '');
+    var campusNameStr = (state.currentUser.campus || state.currentUser.community || '').trim();
     if (campusInp) {
-      if (campusNameStr === 'Independent Creator / City') {
+      if (!campusNameStr || campusNameStr === 'Independent Creator / City') {
         campusInp.value = '';
-        campusInp.placeholder = 'e.g. Freelancer or Google Tech Park';
+        campusInp.placeholder = 'Not added yet — campus, community or city';
       } else {
         campusInp.value = campusNameStr;
         campusInp.placeholder = '';

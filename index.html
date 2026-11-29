@@ -253,8 +253,8 @@
 }
 
 .mood-react-btn {
-  width: 38px;
-  height: 38px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   background: rgba(245, 158, 11, 0.08);
   border: 1px solid rgba(245, 158, 11, 0.35);
@@ -307,12 +307,8 @@
             <!-- Quiet Notification Indicator -->
             <button class="singularity-btn no-notifications" id="notifBtn" onclick="switchScreenView('notifications')" title="Notifications">
               <svg aria-hidden="true" focusable="false" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="singularity-icon">
-                <!-- Accretion Disk Ring -->
-                <ellipse cx="12" cy="12" rx="9" ry="3.5" transform="rotate(-25 12 12)"></ellipse>
-                <!-- Event Horizon Dark Core -->
-                <circle cx="12" cy="12" r="3.5" fill="#000" stroke="currentColor" stroke-width="1.5"></circle>
-                <!-- Core Singularity Spark -->
-                <circle class="core-spark" cx="12" cy="12" r="1.5" fill="currentColor"></circle>
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
               </svg>
               <span id="notifDot" style="display:none;"></span>
             </button>
@@ -495,7 +491,7 @@
           </button>
           <div class="text-center">
               <span class="font-mono-tag text-[9px] text-amber-500 font-bold uppercase tracking-widest">◉ COMMUNITY HUB</span>
-              <h2 id="headerCampusTitle" class="text-xs font-bold text-white tracking-tight">North City Community</h2>
+              <h2 id="headerCampusTitle" class="text-xs font-bold text-white tracking-tight">Community</h2>
           </div>
           <button onclick="openCampusOptions()" class="text-zinc-400 hover:text-white text-base font-bold cursor-pointer px-1">•••</button>
       </header>
@@ -719,9 +715,6 @@
           <!-- 4. Community Context Block -->
           <div class="p-4 rounded-2xl bg-zinc-950 border border-white/[.07] space-y-1.5 shadow-md">
             <p class="font-mono-tag text-[9px] uppercase tracking-[.2em] text-amber-500 font-bold">THIS COMMUNITY</p>
-            <p class="text-xs text-zinc-300 leading-relaxed" id="communityContextDesc">
-              People capturing ordinary life around North City University without performance or rankings.
-            </p>
           </div>
 
           <!-- 5. Memories Around Us (Compact Directory Entry Card) -->
