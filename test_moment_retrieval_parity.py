@@ -4,6 +4,12 @@
 Covers Drop exclusion, community-cluster-only associations, private/secret
 cluster communities, orphaned cluster rows, legacy campus-only community rows,
 owner/block/moderation/perspective behavior and the private no-store header.
+
+Phase 4 note: the legacy campus-name authorization fallback was removed, so a
+circle='community' row without an explicit primary/context/cluster association
+is orphaned for non-owners (404) regardless of its campus string. tests 08/09
+assert that corrected behaviour; campus-name based access is covered in
+test_moment_community_associations.py.
 """
 
 import os
@@ -285,18 +291,26 @@ class MomentRetrievalParityTest(unittest.TestCase):
         status, body = self._get(MISSING_CLUSTER_COMM_POST, token=OWNER_TOKEN)
         self.assertEqual(status, 200, body)
 
-    def test_08_legacy_private_campus_row_requires_membership(self):
+    def test_08_legacy_campus_row_gets_no_authorization_from_campus_name(self):
+        """Campus-name matching is gone: the row is orphaned for non-owners.
+
+        Membership in a community whose name equals the campus string no longer
+        grants access (that was the AUTH-1 false-positive authorization bug).
+        """
         status, body = self._get(LEGACY_PRIVATE_POST, token=STRANGER_TOKEN)
         self.assertEqual(status, 404, body)
         status, body = self._get(LEGACY_PRIVATE_POST, token=VIEWER_TOKEN)
-        self.assertEqual(status, 200, body)
+        self.assertEqual(status, 404, body)
         status, body = self._get(LEGACY_PRIVATE_POST, token=OWNER_TOKEN)
         self.assertEqual(status, 200, body)
 
-    def test_09_legacy_public_campus_row_is_visible(self):
+    def test_09_legacy_public_campus_row_is_not_reachable_by_campus_name(self):
         status, body = self._get(LEGACY_PUBLIC_POST, token=STRANGER_TOKEN)
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body.get("code"), "MOMENT_NOT_FOUND")
+        status, body = self._get(LEGACY_PUBLIC_POST, token=OWNER_TOKEN)
         self.assertEqual(status, 200, body)
-        self.assertEqual(body["moment"]["community_name"], "Parity Legacy Public Campus")
+        self.assertEqual(body["moment"]["community_name"], "")
 
     def test_10_owner_private_moderation_block_and_perspective_rules_hold(self):
         status, body = self._get(PRIVATE_POST, token=OWNER_TOKEN)

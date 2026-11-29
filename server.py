@@ -131,10 +131,19 @@ else:
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
-# Transaction-scoped PostgreSQL advisory lock for the reaction-notification
-# duplicate cleanup + unique-index migration. PostgreSQL only; SQLite never
-# executes it. Two application processes starting together serialize here so
-# neither can race CREATE INDEX IF NOT EXISTS or interleave cleanup.
+# Transaction-scoped PostgreSQL advisory lock guarding *all* schema
+# initialisation. PostgreSQL only; SQLite never executes it. The lock is taken
+# at the top of init_db() - before the first CREATE TABLE / ALTER TABLE - and is
+# held until init_db() commits, so two processes booting together serialize
+# every schema statement, not just the reaction-notification index build.
+#
+# Mixed-version deployment: builds that predate this lock do not acquire it, so
+# the lock only serializes instances that all run this code. Their notification
+# writers can still insert a duplicate between the cleanup DELETE and the
+# CREATE UNIQUE INDEX, which would make the index build fail. Deploy in this
+# order: (1) stop or drain every old instance, (2) start one instance of this
+# build and let init_db() finish, (3) verify idx_notifications_reaction_unique
+# exists and is valid (pg_index.indisvalid), (4) start the remaining instances.
 NOTIFICATION_MIGRATION_LOCK_KEY = 5423936711
 
 def parse_cloudinary_url(url_str):
@@ -3897,9 +3906,49 @@ def award_xp(conn, user_id, amount, reason, commit=True):
         conn.commit()
 
 def init_db():
+    """Initialise the schema inside one guarded transaction.
+
+    On PostgreSQL the advisory lock is acquired *before* the first DDL
+    statement and held until the commit at the end of this function, so every
+    schema statement (CREATE TABLE, ALTER TABLE, the reaction-notification
+    cleanup and the unique-index build) is serialized between processes. The
+    commit releases the transaction-scoped lock; any failure rolls back, which
+    also releases it, and the exception is re-raised so the process never
+    serves on a half-initialised schema.
+
+    On SQLite nothing PostgreSQL-specific is executed and the original
+    behaviour is preserved (executescript + a single init transaction).
+    """
     conn = get_db()
     cursor = conn.cursor()
+    is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        if is_pg:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(?)",
+                (NOTIFICATION_MIGRATION_LOCK_KEY,),
+            )
+        _init_db_schema(conn, cursor, is_pg)
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    conn.close()
 
+    # Start automated Drop lifecycle processor daemon
+    try:
+        start_drop_lifecycle_scheduler()
+    except Exception:
+        pass
+
+def _init_db_schema(conn, cursor, is_pg):
     cursor.executescript("""
     CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
@@ -4226,7 +4275,12 @@ def init_db():
         if "connections_from" not in users_columns:
             cursor.execute("ALTER TABLE users ADD COLUMN connections_from TEXT DEFAULT 'everyone'")
         cursor.execute("UPDATE users SET profile_visibility = 'private' WHERE LOWER(handle) IN ('aman', 'ceo')")
-        conn.commit()
+        # PostgreSQL: committing here would release the schema advisory lock
+        # held by init_db() while DDL is still to come, so the update stays in
+        # the single init transaction and is committed with it. SQLite keeps
+        # its established behaviour.
+        if not is_pg:
+            conn.commit()
     except Exception:
         pass
 
@@ -4263,19 +4317,15 @@ def init_db():
     # attributed to a specific moment, so they are excluded from the index and
     # preserved as history.
     #
-    # PostgreSQL: hold pg_advisory_xact_lock for the whole cleanup + index build
-    # so concurrent init_db() processes cannot race the index creation. The
-    # commit below releases the lock. On failure the rollback ends the
-    # transaction, which also releases it, and the exception is re-raised so the
-    # process never serves without the unique index. SQLite keeps the original
-    # single init_db transaction and never runs the PostgreSQL-only statement.
-    notif_migration_is_pg = isinstance(conn, PostgresConnectionWrapper)
+    # PostgreSQL: init_db() already holds pg_advisory_xact_lock across this
+    # cleanup + index build (and every other schema statement), so concurrent
+    # processes cannot race the index creation. Nothing is committed here: the
+    # single commit at the end of init_db() releases the lock. On failure the
+    # rollback in init_db() ends the transaction, which also releases it, and
+    # the exception is re-raised so the process never serves without the unique
+    # index. SQLite keeps the original single init_db transaction and never
+    # runs the PostgreSQL-only statement.
     try:
-        if notif_migration_is_pg:
-            cursor.execute(
-                "SELECT pg_advisory_xact_lock(?)",
-                (NOTIFICATION_MIGRATION_LOCK_KEY,),
-            )
         cursor.execute("""
             DELETE FROM notifications
             WHERE type = 'reaction' AND target_id IS NOT NULL AND target_id <> ''
@@ -4305,10 +4355,6 @@ def init_db():
             ON notifications(user_id, sender_id, target_id)
             WHERE type = 'reaction' AND target_id IS NOT NULL AND target_id <> ''
         """)
-        if notif_migration_is_pg:
-            # End the transaction now so the advisory lock is released before
-            # the rest of init_db continues.
-            conn.commit()
     except Exception:
         try:
             conn.rollback()
@@ -5010,14 +5056,8 @@ def init_db():
                 if "duplicate column name" not in str(err).lower():
                     raise err
 
-    conn.commit()
-    conn.close()
-
-    # Start automated Drop lifecycle processor daemon
-    try:
-        start_drop_lifecycle_scheduler()
-    except Exception:
-        pass
+    # init_db() commits this transaction and closes the connection, which also
+    # releases the PostgreSQL schema lock.
 
 def generate_invite_code(length=8) -> str:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -7981,8 +8021,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
         # feed rules (public communities are visible to signed-in users;
         # private/secret communities require active membership or creator
         # access; community moderation and suspensions are enforced; community
-        # clusters resolve their community through moment_clusters). Legacy
-        # campus-only rows fall back to an exact campus/community lookup.
+        # clusters resolve their community through moment_clusters). Community
+        # access is decided only by explicit primary/context/cluster community
+        # associations - posts.campus is never an authorization input, so a
+        # personal campus moment stays readable when its campus string equals a
+        # private or secret community name.
         # Unauthorized and missing moments return the same 404 so private
         # existence is not revealed.
         if (path.startswith("/api/moment/") and len(path) > len("/api/moment/")
@@ -8015,7 +8058,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
 
-            comm_ref = (post.get("primary_community_id") or post.get("context_community_id") or "").strip()
+            # Explicit community associations only: primary_community_id,
+            # context_community_id and moment_clusters.community_id. Every
+            # association is resolved and authorized on its own and all of them
+            # must pass, so a public association can never mask a private or
+            # secret one. posts.campus, users.campus, display names and string
+            # similarity are never authorization inputs: a personal campus
+            # moment stays readable even when its campus string equals a
+            # private or secret community name, and a legacy circle='community'
+            # row without an explicit association is treated as orphaned (404
+            # for non-owners) rather than matched by campus name.
+            primary_comm_ref = (post.get("primary_community_id") or "").strip()
+            context_comm_ref = (post.get("context_community_id") or "").strip()
             cluster_row = None
             cluster_comm_ref = ""
             cluster_id = (post.get("cluster_id") or "").strip()
@@ -8027,60 +8081,45 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 cluster_fetch = cursor.fetchone()
                 if cluster_fetch:
                     cluster_row = dict(cluster_fetch)
-                    cluster_comm = (cluster_row.get("community_id") or "").strip()
-                    cluster_comm_ref = cluster_comm
-                    # Community-cluster moments may carry the association only
-                    # on the cluster row, not on primary/context community ids.
-                    if not comm_ref and cluster_comm:
-                        comm_ref = cluster_comm
+                    cluster_comm_ref = (cluster_row.get("community_id") or "").strip()
 
-            comm_row = None
-            if comm_ref:
+            # One authorization check per distinct association: the same
+            # community referenced by primary, context and cluster is checked
+            # once, and no check depends on resolution order.
+            assoc_refs = []
+            for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
+                if ref and ref not in assoc_refs:
+                    assoc_refs.append(ref)
+
+            # An explicit reference may hold a community id or - legacy capture
+            # data - the community's exact name. Resolution comes from the
+            # explicit reference itself, never from the post's campus string.
+            comm_rows = {}
+            missing_assoc = False
+            for ref in assoc_refs:
                 cursor.execute(
                     "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
-                    (comm_ref,),
+                    (ref,),
                 )
                 crow = cursor.fetchone()
                 if not crow:
                     cursor.execute(
                         "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
-                        (comm_ref.lower(),),
+                        (ref.lower(),),
                     )
                     crow = cursor.fetchone()
-                comm_row = dict(crow) if crow else None
+                if crow:
+                    comm_rows[ref] = dict(crow)
+                else:
+                    missing_assoc = True
 
-            # A cluster may reference a different community than the post's
-            # primary/context id. Resolve it too, so a private/secret cluster
-            # cannot be bypassed by an accompanying public primary id.
-            cluster_comm_row = None
-            if cluster_row and cluster_comm_ref and (not comm_row or comm_row.get("id") != cluster_comm_ref):
-                cursor.execute(
-                    "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
-                    (cluster_comm_ref,),
-                )
-                ccrow = cursor.fetchone()
-                if not ccrow:
-                    cursor.execute(
-                        "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
-                        (cluster_comm_ref.lower(),),
-                    )
-                    ccrow = cursor.fetchone()
-                cluster_comm_row = dict(ccrow) if ccrow else None
-
-            # Legacy campus-only community rows have no primary/context id and
-            # no cluster association. Resolve an exact (or id) community match
-            # so private/secret legacy spaces cannot be read by non-members.
-            if not comm_ref and not cluster_row:
-                campus_ref = (post.get("campus") or "").replace("Near ", "").strip()
-                if campus_ref:
-                    cursor.execute(
-                        "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? OR id = ? LIMIT 1",
-                        (campus_ref.lower(), campus_ref),
-                    )
-                    crow = cursor.fetchone()
-                    if crow:
-                        comm_row = dict(crow)
-                        comm_ref = comm_row["id"]
+            # Community surfaced in the response (primary, else context, else
+            # the cluster's community). Presentation only - never access.
+            comm_row = None
+            for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
+                if ref and ref in comm_rows:
+                    comm_row = comm_rows[ref]
+                    break
 
             is_owner = post.get("user_id") == user_id
             if not is_owner:
@@ -8107,62 +8146,51 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
 
-                if comm_ref:
-                    # A referenced community that no longer exists is treated as
-                    # inaccessible rather than silently falling back to public.
-                    if not comm_row:
+                # An explicitly referenced community that no longer exists is
+                # inaccessible rather than silently falling back to public.
+                if missing_assoc:
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+
+                # Every explicit community association must pass its own
+                # moderation and visibility/membership rules. A public
+                # association is not a licence for a private/secret one.
+                for ref in assoc_refs:
+                    assoc_row = comm_rows[ref]
+                    if (assoc_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
                         conn.close()
                         return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-                    if (comm_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
-                        conn.close()
-                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-                    if (comm_row.get("visibility") or "").lower() in ("private", "secret"):
+                    if (assoc_row.get("visibility") or "").lower() in ("private", "secret"):
                         cursor.execute(
                             "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
-                            (comm_row["id"], user_id),
+                            (assoc_row["id"], user_id),
                         )
                         is_member = bool(cursor.fetchone())
                         cursor.execute(
                             "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
-                            (user_id, comm_row["id"]),
+                            (user_id, assoc_row["id"]),
                         )
                         is_suspended = bool(cursor.fetchone())
-                        if (not is_member and comm_row.get("creator_id") != user_id) or is_suspended:
+                        if (not is_member and assoc_row.get("creator_id") != user_id) or is_suspended:
                             conn.close()
                             return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-                elif cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
-                    # Private/secret context cluster with no community row:
-                    # restrict to actual cluster participants.
-                    cursor.execute(
-                        "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? LIMIT 1",
-                        (cluster_id, user_id),
-                    )
-                    if not cursor.fetchone():
-                        conn.close()
-                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-                elif (post.get("circle") or "").lower() == "community":
-                    # Orphaned community post without a resolvable community.
-                    conn.close()
-                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
 
-                if cluster_comm_row:
-                    if (cluster_comm_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
-                        conn.close()
-                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-                    if (cluster_comm_row.get("visibility") or "").lower() in ("private", "secret"):
+                if not assoc_refs:
+                    if cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
+                        # Private/secret context cluster with no community row:
+                        # restrict to actual cluster participants.
                         cursor.execute(
-                            "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
-                            (cluster_comm_row["id"], user_id),
+                            "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? LIMIT 1",
+                            (cluster_id, user_id),
                         )
-                        cluster_member = bool(cursor.fetchone())
-                        cursor.execute(
-                            "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
-                            (user_id, cluster_comm_row["id"]),
-                        )
-                        cluster_suspended = bool(cursor.fetchone())
-                        if (not cluster_member and cluster_comm_row.get("creator_id") != user_id) or cluster_suspended:
+                        if not cursor.fetchone():
                             conn.close()
                             return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                    elif (post.get("circle") or "").lower() == "community":
+                        # Orphaned community post without a resolvable
+                        # community association.
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
 
             cursor.execute("SELECT emoji, COUNT(*) AS cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (moment_id,))
             realmojis = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
