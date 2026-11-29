@@ -2914,15 +2914,12 @@ class PostgresCursorWrapper:
                 import re
                 m = re.search(r'(?i)pragma\s+table_info\s*\(\s*[\'"]?([a-zA-Z0-9_]+)[\'"]?\s*\)', clean_sql)
                 tbl = m.group(1).lower() if m else clean_sql.split("(")[1].split(")")[0].strip().strip("'\"").lower()
-                try:
-                    self.raw_cursor.execute("""
-                        SELECT ordinal_position, column_name, data_type, is_nullable, column_default, 0
-                        FROM information_schema.columns
-                        WHERE LOWER(table_name) = %s
-                        ORDER BY ordinal_position
-                    """, (tbl,))
-                except Exception:
-                    pass
+                self.raw_cursor.execute("""
+                    SELECT ordinal_position, column_name, data_type, is_nullable, column_default, 0
+                    FROM information_schema.columns
+                    WHERE LOWER(table_name) = %s
+                    ORDER BY ordinal_position
+                """, (tbl,))
             return self
 
         # Convert SQLite ? placeholders to PostgreSQL %s
@@ -2979,11 +2976,7 @@ class PostgresCursorWrapper:
         for stmt in sql_script.split(";"):
             clean = stmt.strip()
             if clean and not clean.upper().startswith("PRAGMA"):
-                try:
-                    self.execute(clean)
-                except Exception as e:
-                    if "already exists" not in str(e).lower():
-                        raise
+                self.execute(clean)
         return self
 
     def fetchone(self):
@@ -3699,6 +3692,18 @@ def award_xp(conn, user_id, amount, reason):
     cursor.execute("UPDATE users SET xp = xp + ? WHERE id = ?", (amount, user_id))
     conn.commit()
 
+def _ensure_column(cursor, is_pg, existing_cols, table, col, col_def, catch=Exception):
+    """Add a missing column cleanly on PostgreSQL while preserving SQLite's original catch semantics."""
+    if col not in existing_cols:
+        sql = f"ALTER TABLE {table} ADD COLUMN {col} {col_def}"
+        if is_pg or catch is None:
+            cursor.execute(sql)
+        else:
+            try:
+                cursor.execute(sql)
+            except catch:
+                pass
+
 def init_db():
     """Initialise the schema inside one guarded transaction.
 
@@ -4021,28 +4026,30 @@ def _init_db_schema(conn, cursor, is_pg):
         cursor.execute("ALTER TABLE users ADD COLUMN location_city TEXT DEFAULT ''")
     if "vibe" not in users_columns:
         cursor.execute("ALTER TABLE users ADD COLUMN vibe TEXT DEFAULT ''")
-    try:
-        if "profile_visibility" not in users_columns:
-            cursor.execute("ALTER TABLE users ADD COLUMN profile_visibility TEXT DEFAULT 'public'")
-    except Exception:
-        pass
-    try:
-        if "cover_url" not in users_columns:
-            cursor.execute("ALTER TABLE users ADD COLUMN cover_url TEXT DEFAULT ''")
-    except Exception:
-        pass
-    try:
-        if "connections_from" not in users_columns:
-            cursor.execute("ALTER TABLE users ADD COLUMN connections_from TEXT DEFAULT 'everyone'")
-        cursor.execute("UPDATE users SET profile_visibility = 'private' WHERE LOWER(handle) IN ('aman', 'ceo')")
+    _ensure_column(cursor, is_pg, users_columns, "users", "profile_visibility", "TEXT DEFAULT 'public'")
+    _ensure_column(cursor, is_pg, users_columns, "users", "cover_url", "TEXT DEFAULT ''")
+    if is_pg:
+        _ensure_column(cursor, is_pg, users_columns, "users", "connections_from", "TEXT DEFAULT 'everyone'")
         # PostgreSQL: committing here would release the schema advisory lock
         # held by init_db() while DDL is still to come, so the update stays in
-        # the single init transaction and is committed with it. SQLite keeps
-        # its established behaviour.
-        if not is_pg:
+        # the single init transaction and is committed with it.
+        cursor.execute("UPDATE users SET profile_visibility = 'private' WHERE LOWER(handle) IN ('aman', 'ceo')")
+    else:
+        # SQLite keeps its established behaviour (ALTER, UPDATE, and commit inside one handler).
+        try:
+            _ensure_column(
+                cursor,
+                is_pg,
+                users_columns,
+                "users",
+                "connections_from",
+                "TEXT DEFAULT 'everyone'",
+                catch=None,
+            )
+            cursor.execute("UPDATE users SET profile_visibility = 'private' WHERE LOWER(handle) IN ('aman', 'ceo')")
             conn.commit()
-    except Exception:
-        pass
+        except Exception:
+            pass
 
     # campus_events table removed — Events feature not active in V1 (B-10a)
 
@@ -4061,11 +4068,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("action_screen", "TEXT DEFAULT ''"),
         ("target_id", "TEXT DEFAULT ''")
     ]:
-        if col not in notif_columns:
-            try:
-                cursor.execute(f"ALTER TABLE notifications ADD COLUMN {col} {col_type}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, notif_columns, "notifications", col, col_type, catch=BaseException)
 
     # Reaction notification idempotency (database-enforced).
     # One notification per moment owner + authenticated actor + moment. Older
@@ -4165,11 +4168,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("members_count", "INTEGER DEFAULT 1"),
         ("status", "TEXT DEFAULT 'active'")
     ]:
-        if col not in comm_cols:
-            try:
-                cursor.execute(f"ALTER TABLE communities ADD COLUMN {col} {col_def}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, comm_cols, "communities", col, col_def, catch=BaseException)
 
     cursor.execute('''
     CREATE TABLE IF NOT EXISTS community_members (
@@ -4203,11 +4202,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("story", "TEXT DEFAULT ''"),
         ("cover_img", "TEXT DEFAULT ''")
     ]:
-        if col not in cmem_cols:
-            try:
-                cursor.execute(f"ALTER TABLE collective_memories ADD COLUMN {col} {col_def}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, cmem_cols, "collective_memories", col, col_def, catch=BaseException)
 
     # Seed Default Communities across Interests, Places, Cities, and Campuses
     cursor.executemany("INSERT OR IGNORE INTO communities (id, name, type, description, city, creator_id, creator_handle, icon, visibility, members_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
@@ -4237,11 +4232,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("creator_activated_at", "TEXT DEFAULT ''"),
         ("chat_retention_days", "INTEGER DEFAULT 30")
     ]:
-        if col not in users_cols:
-            try:
-                cursor.execute(f"ALTER TABLE users ADD COLUMN {col} {col_def}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, users_cols, "users", col, col_def, catch=BaseException)
 
     # Auto-migrations for posts table (primary_community_id, context_community_id, drop_id)
     cursor.execute("PRAGMA table_info(posts)")
@@ -4252,11 +4243,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("context_location", "TEXT DEFAULT ''"),
         ("drop_id", "TEXT DEFAULT ''")
     ]:
-        if col not in posts_cols:
-            try:
-                cursor.execute(f"ALTER TABLE posts ADD COLUMN {col} {col_def}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, posts_cols, "posts", col, col_def, catch=BaseException)
 
     # Auto-migrations for communities table (status, location_context)
     cursor.execute("PRAGMA table_info(communities)")
@@ -4265,11 +4252,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("status", "TEXT DEFAULT 'active'"),
         ("location_context", "TEXT DEFAULT ''")
     ]:
-        if col not in comm_cols:
-            try:
-                cursor.execute(f"ALTER TABLE communities ADD COLUMN {col} {col_def}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, comm_cols, "communities", col, col_def, catch=BaseException)
 
     # Auto-migrations for community_members table (role, status)
     cursor.execute("PRAGMA table_info(community_members)")
@@ -4278,37 +4261,17 @@ def _init_db_schema(conn, cursor, is_pg):
         ("role", "TEXT DEFAULT 'member'"),
         ("status", "TEXT DEFAULT 'active'")
     ]:
-        if col not in cm_cols:
-            try:
-                cursor.execute(f"ALTER TABLE community_members ADD COLUMN {col} {col_def}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, cm_cols, "community_members", col, col_def, catch=BaseException)
 
     # Drops/financial table migrations removed — tables no longer exist in V1 (B-10a)
 
     # Auto-migrations for messages table (read_at, message_type, moment_id, media_url)
     cursor.execute("PRAGMA table_info(messages)")
     msg_cols = [row[1] for row in cursor.fetchall()]
-    if "read_at" not in msg_cols:
-        try:
-            cursor.execute("ALTER TABLE messages ADD COLUMN read_at TEXT DEFAULT NULL")
-        except Exception:
-            pass
-    if "message_type" not in msg_cols:
-        try:
-            cursor.execute("ALTER TABLE messages ADD COLUMN message_type TEXT DEFAULT 'text'")
-        except Exception:
-            pass
-    if "moment_id" not in msg_cols:
-        try:
-            cursor.execute("ALTER TABLE messages ADD COLUMN moment_id TEXT DEFAULT NULL")
-        except Exception:
-            pass
-    if "media_url" not in msg_cols:
-        try:
-            cursor.execute("ALTER TABLE messages ADD COLUMN media_url TEXT DEFAULT NULL")
-        except Exception:
-            pass
+    _ensure_column(cursor, is_pg, msg_cols, "messages", "read_at", "TEXT DEFAULT NULL")
+    _ensure_column(cursor, is_pg, msg_cols, "messages", "message_type", "TEXT DEFAULT 'text'")
+    _ensure_column(cursor, is_pg, msg_cols, "messages", "moment_id", "TEXT DEFAULT NULL")
+    _ensure_column(cursor, is_pg, msg_cols, "messages", "media_url", "TEXT DEFAULT NULL")
     for col, col_type in [
         ("ciphertext", "TEXT DEFAULT NULL"),
         ("iv", "TEXT DEFAULT NULL"),
@@ -4321,11 +4284,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("trash_expires_at_receiver", "TEXT DEFAULT NULL"),
         ("is_deleted_for_everyone", "INTEGER DEFAULT 0")
     ]:
-        if col not in msg_cols:
-            try:
-                cursor.execute(f"ALTER TABLE messages ADD COLUMN {col} {col_type}")
-            except Exception:
-                pass
+        _ensure_column(cursor, is_pg, msg_cols, "messages", col, col_type)
 
     # Client-assigned message idempotency key. The partial unique index makes
     # concurrent retries collapse to one row; NULL remains allowed for legacy
@@ -4427,11 +4386,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("campus_id", "TEXT DEFAULT ''"),
         ("account_status", "TEXT DEFAULT 'active'")
     ]:
-        if col not in u_cols:
-            try:
-                cursor.execute(f"ALTER TABLE users ADD COLUMN {col} {col_def}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, u_cols, "users", col, col_def, catch=BaseException)
 
     cursor.execute('''
     CREATE TABLE IF NOT EXISTS drop_reminders (
@@ -4451,11 +4406,7 @@ def _init_db_schema(conn, cursor, is_pg):
     # Auto-migrations for drop_reminders table (acknowledged_at)
     cursor.execute("PRAGMA table_info(drop_reminders)")
     rem_cols = [row[1] for row in cursor.fetchall()]
-    if "acknowledged_at" not in rem_cols:
-        try:
-            cursor.execute("ALTER TABLE drop_reminders ADD COLUMN acknowledged_at TEXT DEFAULT ''")
-        except:
-            pass
+    _ensure_column(cursor, is_pg, rem_cols, "drop_reminders", "acknowledged_at", "TEXT DEFAULT ''", catch=BaseException)
 
     # Auto-migrations for collective_memories table (drop_id, community_id, creator_id, creator_handle, checked_in_count, media_urls, metadata)
     cursor.execute("PRAGMA table_info(collective_memories)")
@@ -4471,11 +4422,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("theme", "TEXT DEFAULT ''"),
         ("year", "TEXT DEFAULT ''")
     ]:
-        if col not in mem_cols:
-            try:
-                cursor.execute(f"ALTER TABLE collective_memories ADD COLUMN {col} {col_def}")
-            except:
-                pass
+        _ensure_column(cursor, is_pg, mem_cols, "collective_memories", col, col_def, catch=BaseException)
 
     # Phase 9: Community Safety, Moderation & Trust Schema
     cursor.execute('''
@@ -4535,21 +4482,13 @@ def _init_db_schema(conn, cursor, is_pg):
     # Auto-migrations for moderation_status
     cursor.execute("PRAGMA table_info(posts)")
     p_cols_mod = [row[1] for row in cursor.fetchall()]
-    if "moderation_status" not in p_cols_mod:
-        try:
-            cursor.execute("ALTER TABLE posts ADD COLUMN moderation_status TEXT DEFAULT 'active'")
-        except:
-            pass
+    _ensure_column(cursor, is_pg, p_cols_mod, "posts", "moderation_status", "TEXT DEFAULT 'active'", catch=BaseException)
 
     # community_drops moderation migration removed (table dropped)
 
     cursor.execute("PRAGMA table_info(communities)")
     c_cols_mod = [row[1] for row in cursor.fetchall()]
-    if "moderation_status" not in c_cols_mod:
-        try:
-            cursor.execute("ALTER TABLE communities ADD COLUMN moderation_status TEXT DEFAULT 'active'")
-        except:
-            pass
+    _ensure_column(cursor, is_pg, c_cols_mod, "communities", "moderation_status", "TEXT DEFAULT 'active'", catch=BaseException)
 
     cursor.execute('''
     CREATE TABLE IF NOT EXISTS community_user_state (
@@ -4623,11 +4562,7 @@ def _init_db_schema(conn, cursor, is_pg):
 
     cursor.execute("PRAGMA table_info(community_interactions)")
     cint_cols = [row[1] for row in cursor.fetchall()]
-    if "details" not in cint_cols:
-        try:
-            cursor.execute("ALTER TABLE community_interactions ADD COLUMN details TEXT DEFAULT '{}'")
-        except:
-            pass
+    _ensure_column(cursor, is_pg, cint_cols, "community_interactions", "details", "TEXT DEFAULT '{}'", catch=BaseException)
 
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_crep_comm ON community_reports(community_id);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_crep_status ON community_reports(status);")
@@ -4719,29 +4654,17 @@ def _init_db_schema(conn, cursor, is_pg):
     # Additive column migration: cluster_id in posts
     cursor.execute("PRAGMA table_info(posts)")
     post_cols = [row[1] for row in cursor.fetchall()]
-    if "cluster_id" not in post_cols:
-        try:
-            cursor.execute("ALTER TABLE posts ADD COLUMN cluster_id TEXT DEFAULT ''")
-        except:
-            pass
+    _ensure_column(cursor, is_pg, post_cols, "posts", "cluster_id", "TEXT DEFAULT ''", catch=BaseException)
 
     # Additive column migration: cluster_id in community_invites
     cursor.execute("PRAGMA table_info(community_invites)")
     cinv_cols = [row[1] for row in cursor.fetchall()]
-    if "cluster_id" not in cinv_cols:
-        try:
-            cursor.execute("ALTER TABLE community_invites ADD COLUMN cluster_id TEXT DEFAULT ''")
-        except:
-            pass
+    _ensure_column(cursor, is_pg, cinv_cols, "community_invites", "cluster_id", "TEXT DEFAULT ''", catch=BaseException)
 
     # Additive column migration: invite_code in community_join_requests
     cursor.execute("PRAGMA table_info(community_join_requests)")
     cjr_cols = [row[1] for row in cursor.fetchall()]
-    if "invite_code" not in cjr_cols:
-        try:
-            cursor.execute("ALTER TABLE community_join_requests ADD COLUMN invite_code TEXT DEFAULT ''")
-        except:
-            pass
+    _ensure_column(cursor, is_pg, cjr_cols, "community_join_requests", "invite_code", "TEXT DEFAULT ''", catch=BaseException)
 
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mcls_comm ON moment_clusters(community_id);")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_mcls_drop ON moment_clusters(drop_id);")
@@ -4811,11 +4734,7 @@ def _init_db_schema(conn, cursor, is_pg):
         ("last_city", "TEXT DEFAULT ''"),
         ("last_region", "TEXT DEFAULT ''")
     ]:
-        if col not in u_cols_admin:
-            try:
-                cursor.execute(f"ALTER TABLE users ADD COLUMN {col} {col_def}")
-            except Exception:
-                pass
+        _ensure_column(cursor, is_pg, u_cols_admin, "users", col, col_def)
 
     # Phase A: Auto-migrations for reports table (status, reviewed_by, reviewed_at, action_taken)
     cursor.execute("PRAGMA table_info(reports)")
