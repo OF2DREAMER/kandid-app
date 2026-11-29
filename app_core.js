@@ -1000,6 +1000,11 @@ window.loadGlobalScreen = loadGlobalScreen;
 function renderGlobalCards(moments, container) {
   container.innerHTML = '';
   moments.forEach(function(m) {
+    // Keep rendered Nearby/Global moments resolvable for notification deep links.
+    if (m && m.id) {
+      if (!state.momentCache) state.momentCache = {};
+      state.momentCache[m.id] = m;
+    }
     var card = document.createElement('article');
     card.className = 'bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3.5 flex flex-col gap-3.5 shadow-2xl relative kandid-card';
     card.dataset.postId = m.id;
@@ -9233,6 +9238,69 @@ function openMomentDetail(m) {
   if (modal) modal.style.display = 'flex';
 }
 window.openMomentDetail = openMomentDetail;
+
+// Resolve a Moment by id from already-loaded feed/community data.
+// Nearby/Global renders also populate state.momentCache (renderGlobalCards).
+function findCachedMomentById(momentId) {
+  if (!momentId) return null;
+  if (state.momentCache && state.momentCache[momentId]) return state.momentCache[momentId];
+  if (state.activeDetailMoment && state.activeDetailMoment.id === momentId) return state.activeDetailMoment;
+  if (Array.isArray(state.campusLastLoadedMoments)) {
+    for (var i = 0; i < state.campusLastLoadedMoments.length; i++) {
+      var m = state.campusLastLoadedMoments[i];
+      if (m && m.id === momentId) return m;
+    }
+  }
+  return null;
+}
+window.findCachedMomentById = findCachedMomentById;
+
+// Notification deep links resolve the exact moment: caches first, then the
+// permission-checked single-moment endpoint. One in-flight request per moment;
+// only the most recently clicked moment may open a detail view, so a stale
+// response can never replace the moment the user actually selected last.
+var _momentDetailInflight = {};
+var _momentDetailActiveId = '';
+
+function openMomentDetailModal(momentId) {
+  if (!momentId || typeof momentId !== 'string' || !momentId.trim()) {
+    _momentDetailActiveId = '';
+    switchScreenView('feed');
+    showToast('That moment is no longer available');
+    return;
+  }
+  momentId = momentId.trim();
+  _momentDetailActiveId = momentId;
+
+  var cached = findCachedMomentById(momentId);
+  if (cached) {
+    openMomentDetail(cached);
+    return;
+  }
+  if (_momentDetailInflight[momentId]) return;
+
+  _momentDetailInflight[momentId] = true;
+  switchScreenView('feed');
+
+  function finish() {
+    delete _momentDetailInflight[momentId];
+  }
+
+  apiRequest('/api/moment/' + encodeURIComponent(momentId)).then(function(res) {
+    if (_momentDetailActiveId !== momentId) return;
+    var moment = (res && res.success !== false && res.moment) ? res.moment : null;
+    if (!moment || typeof moment !== 'object' || moment.id !== momentId) {
+      showToast((res && res.error) ? res.error : 'Moment unavailable');
+      return;
+    }
+    if (!state.momentCache) state.momentCache = {};
+    state.momentCache[moment.id] = moment;
+    openMomentDetail(moment);
+  }).catch(function() {
+    if (_momentDetailActiveId === momentId) showToast('Could not load that moment');
+  }).then(finish, finish);
+}
+window.openMomentDetailModal = openMomentDetailModal;
 
 // =====================================================================
 // SHARE TO WHATSAPP STATUS WITH SUBTLE KINDID WATERMARK
