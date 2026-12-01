@@ -10387,6 +10387,7 @@ window.openGoogleAuthModal = function() {
     if (modal) {
         modal.style.setProperty('display', 'flex', 'important');
         modal.classList.remove('hidden');
+        modal.setAttribute('aria-hidden', 'false');
     }
 };
 
@@ -10394,6 +10395,7 @@ window.closeGoogleAuthModal = function() {
     var modal = document.getElementById('googleAuthModal');
     if (modal) {
         modal.style.setProperty('display', 'none', 'important');
+        modal.setAttribute('aria-hidden', 'true');
     }
 };
 
@@ -10585,10 +10587,14 @@ window.loginWithGoogle = async function() {
         var btnContainer = document.getElementById('googleSignInBtnContainer');
         if (btnContainer && google.accounts.id.renderButton) {
             btnContainer.innerHTML = '';
+            // Presentation only: fit the GIS button to the available card width.
+            var buttonWidth = Math.floor(Math.max(200, Math.min(360, btnContainer.clientWidth || 280)));
             google.accounts.id.renderButton(btnContainer, {
                 theme: 'outline',
                 size: 'large',
-                width: 280,
+                shape: 'pill',
+                logo_alignment: 'left',
+                width: buttonWidth,
                 text: 'continue_with'
             });
         }
