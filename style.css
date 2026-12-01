@@ -413,3 +413,172 @@ video,
 #mainViewport {
   padding-bottom: var(--dock-clearance);
 }
+
+/* ==========================================================================
+   GOOGLE SIGN-IN MODAL
+   Presentation only; the GIS button and its OAuth callback are unchanged.
+   ========================================================================== */
+#googleAuthModal {
+  box-sizing: border-box;
+  padding: clamp(14px, 4.5vw, 22px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  background: #050505;
+}
+
+#googleAuthModal .google-auth-card {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 360px;
+  padding: 28px 26px 22px;
+  color: #f4f4f5;
+  background: #0b0b0c;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 26px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.62);
+}
+
+#googleAuthModal .google-auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: #f4f4f5;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  line-height: 1;
+}
+
+#googleAuthModal .google-auth-brand-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: #f59e0b;
+}
+
+#googleAuthModal .google-auth-title {
+  margin: 22px 0 0;
+  color: #f4f4f5;
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.04em;
+}
+
+#googleAuthModal .google-auth-subtitle {
+  margin: 10px 0 0;
+  color: #a1a1aa;
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+
+#googleAuthModal .google-auth-action {
+  margin-top: 26px;
+}
+
+#googleAuthModal .google-auth-btn-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 9999px;
+  transition: box-shadow 0.2s ease;
+}
+
+#googleAuthModal .google-auth-btn-frame:focus-within {
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.32);
+}
+
+#googleAuthModal .google-auth-btn-container {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  min-height: 40px;
+}
+
+#googleAuthModal .google-auth-btn-container iframe {
+  max-width: 100%;
+}
+
+#googleAuthModal .google-auth-note {
+  margin: 12px 2px 0;
+  color: #71717a;
+  font-size: 11px;
+  line-height: 1.55;
+  text-align: center;
+}
+
+#googleAuthModal .google-auth-divider {
+  height: 1px;
+  margin: 22px 0 0;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+#googleAuthModal .google-auth-cancel {
+  display: block;
+  width: 100%;
+  margin: 8px 0 0;
+  padding: 12px 10px;
+  color: #a1a1aa;
+  background: transparent;
+  border: 0;
+  border-radius: 12px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition: color 0.2s ease, background-color 0.2s ease;
+}
+
+#googleAuthModal .google-auth-cancel:hover {
+  color: #f4f4f5;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+#googleAuthModal .google-auth-cancel:focus-visible {
+  color: #f4f4f5;
+  outline: 2px solid #f59e0b;
+  outline-offset: 2px;
+}
+
+#googleAuthModal .google-auth-footer {
+  margin: 16px 0 0;
+  color: #3f3f46;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.34em;
+  line-height: 1;
+  text-align: center;
+}
+
+@media (max-width: 380px) {
+  #googleAuthModal {
+    padding: 12px;
+  }
+
+  #googleAuthModal .google-auth-card {
+    padding: 24px 20px 18px;
+    border-radius: 24px;
+  }
+
+  #googleAuthModal .google-auth-title {
+    font-size: 27px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #googleAuthModal .google-auth-btn-frame,
+  #googleAuthModal .google-auth-cancel {
+    transition: none;
+  }
+}
