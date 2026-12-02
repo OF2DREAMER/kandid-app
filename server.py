@@ -6079,6 +6079,73 @@ def decode_feed_cursor(cursor_str):
         return None
 
 
+def build_non_community_post_where_clauses(alias=""):
+    """Return SQL predicates excluding all community-associated posts.
+
+    Excludes a row if it carries any authoritative community signal:
+      1. Non-empty primary_community_id (NULL/empty/whitespace-normalized)
+      2. Non-empty context_community_id
+      3. Non-empty drop_id
+      4. circle = 'community' (case-insensitive and whitespace-normalized)
+      5. Perspective membership in moment_cluster_members (NULL-safe NOT EXISTS)
+      6. Association with a community-linked moment_clusters record (via
+         cluster_id or originator_moment_id)
+
+    posts.campus and posts.location_city are intentionally NEVER treated as
+    authoritative community links.
+    """
+    t = alias or "posts"
+    col = lambda name: f"{t}.{name}"
+    return [
+        f"TRIM(COALESCE({col('primary_community_id')}, '')) = ''",
+        f"TRIM(COALESCE({col('context_community_id')}, '')) = ''",
+        f"TRIM(COALESCE({col('drop_id')}, '')) = ''",
+        f"LOWER(TRIM(COALESCE({col('circle')}, ''))) != 'community'",
+        (
+            f"NOT EXISTS ("
+            f"SELECT 1 FROM moment_cluster_members mcm "
+            f"WHERE mcm.moment_id = {col('id')} "
+            f"AND LOWER(TRIM(COALESCE(mcm.participation_type, ''))) = 'perspective'"
+            f")"
+        ),
+        (
+            f"("
+            f"TRIM(COALESCE({col('cluster_id')}, '')) = '' "
+            f"OR NOT EXISTS ("
+            f"SELECT 1 FROM moment_clusters mc "
+            f"WHERE mc.id = {col('cluster_id')} "
+            f"AND ("
+            f"TRIM(COALESCE(mc.community_id, '')) != '' "
+            f"OR TRIM(COALESCE(mc.drop_id, '')) != '' "
+            f"OR LOWER(TRIM(COALESCE(mc.cluster_type, ''))) = 'community' "
+            f"OR EXISTS ("
+            f"SELECT 1 FROM posts op "
+            f"WHERE op.id = mc.originator_moment_id "
+            f"AND ("
+            f"TRIM(COALESCE(op.primary_community_id, '')) != '' "
+            f"OR TRIM(COALESCE(op.context_community_id, '')) != '' "
+            f"OR TRIM(COALESCE(op.drop_id, '')) != '' "
+            f"OR LOWER(TRIM(COALESCE(op.circle, ''))) = 'community'"
+            f")"
+            f")"
+            f")"
+            f")"
+            f")"
+        ),
+        (
+            f"NOT EXISTS ("
+            f"SELECT 1 FROM moment_clusters mc_orig "
+            f"WHERE mc_orig.originator_moment_id = {col('id')} "
+            f"AND ("
+            f"TRIM(COALESCE(mc_orig.community_id, '')) != '' "
+            f"OR TRIM(COALESCE(mc_orig.drop_id, '')) != '' "
+            f"OR LOWER(TRIM(COALESCE(mc_orig.cluster_type, ''))) = 'community'"
+            f")"
+            f")"
+        ),
+    ]
+
+
 def get_current_user(headers, body=None, query=None, require_session=False):
     auth = headers.get("Authorization", "")
     token = None
@@ -7961,7 +8028,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             })
 
         if path == "/api/feed":
-            circle = query.get("circle", ["all"])[0]
+            circle = (query.get("circle", ["all"])[0] or "all").strip().lower()
             cursor_param = query.get("cursor", [""])[0].strip()
             try:
                 limit_val = int(query.get("limit", ["20"])[0])
@@ -7976,8 +8043,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             cursor = conn.cursor()
 
             where_clauses = [
-                "(moderation_status IS NULL OR moderation_status NOT IN ('hidden', 'removed', 'suspended'))",
-                "id NOT IN (SELECT moment_id FROM moment_cluster_members WHERE participation_type = 'perspective')"
+                "(moderation_status IS NULL OR moderation_status NOT IN ('hidden', 'removed', 'suspended'))"
             ]
             params = []
 
@@ -7987,30 +8053,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
             else:
                 where_clauses.append("(is_private = 0 OR is_private IS NULL)")
 
-            # STRICT COMMUNITY -> FEED ISOLATION:
-            # Global Feed / FOR YOU contains strictly Open Journal / normal Feed content.
-            # No Community posts (public or private), moments, perspectives, or community cluster moments are returned.
-            where_clauses.append("(primary_community_id = '' OR primary_community_id IS NULL)")
-            where_clauses.append("(context_community_id = '' OR context_community_id IS NULL)")
-            where_clauses.append("(drop_id = '' OR drop_id IS NULL)")
-            where_clauses.append("(circle IS NULL OR circle != 'community')")
-            where_clauses.append("""(
-                cluster_id = '' OR cluster_id IS NULL 
-                OR cluster_id NOT IN (
-                    SELECT id FROM moment_clusters 
-                    WHERE (community_id != '' AND community_id IS NOT NULL)
-                       OR originator_moment_id IN (
-                           SELECT id FROM posts 
-                           WHERE (primary_community_id != '' AND primary_community_id IS NOT NULL)
-                              OR (context_community_id != '' AND context_community_id IS NOT NULL)
-                       )
-                )
-            )""")
+            # STRICT COMMUNITY -> FOR YOU / NEARBY ISOLATION:
+            # Authoritative SQL predicate runs before LIMIT and cursor pagination.
+            where_clauses.extend(build_non_community_post_where_clauses())
 
             if circle == "nearby":
-                where_clauses.append("circle IN ('nearby', 'campus')")
+                where_clauses.append("LOWER(TRIM(COALESCE(posts.circle, ''))) IN ('nearby', 'campus')")
             elif circle in ["campus", "global"]:
-                where_clauses.append("circle = ?")
+                where_clauses.append("LOWER(TRIM(COALESCE(posts.circle, ''))) = ?")
                 params.append(circle)
 
             if user_id:
@@ -8053,9 +8103,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if has_more and posts:
                 next_cursor = encode_feed_cursor(posts[-1].get("created_at", ""), posts[-1].get("id", ""), circle)
 
-            cursor.execute("SELECT id, name FROM communities")
-            comm_map = {r["id"]: r["name"] for r in cursor.fetchall()}
-
             # One grouped reaction query (constant statement count). Skipped
             # entirely for an empty page: `IN ()` is invalid SQL.
             realmoji_map = {}
@@ -8074,10 +8121,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 p["realmojis"] = realmoji_map.get(p["id"], {})
                 p["timeAgo"] = format_time_ago(p.get("created_at", ""))
 
-                # Feed posts are strictly Open Journal moments with no community attachment
+                # Feed posts are strictly Open Journal / non-community moments
                 p["community_id"] = ""
                 p["community_name"] = ""
+                p["primary_community_id"] = ""
                 p["primary_community_name"] = ""
+                p["context_community_id"] = ""
+                p["drop_id"] = ""
             conn.close()
             return self.send_json(200, {
                 "success": True,
@@ -15958,6 +16008,34 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if not user:
                 return self.send_json(401, {"success": False, "error": "Authentication required to share moments.", "code": "UNAUTHORIZED"})
 
+            for _comm_key in ("community_id", "primary_community_id"):
+                if _comm_key in body and body.get(_comm_key) is not None and not isinstance(body.get(_comm_key), str):
+                    return self.send_json(400, {
+                        "success": False,
+                        "error": "Invalid community id",
+                        "code": "INVALID_COMMUNITY_ID",
+                    })
+
+            if "cluster_id" in body and body.get("cluster_id") is not None and not isinstance(body.get("cluster_id"), str):
+                return self.send_json(400, {"error": "Invalid cluster id", "success": False})
+
+            _drop_candidates = []
+            for _drop_key in ("drop_id", "dropId"):
+                if _drop_key in body:
+                    _raw_drop = body.get(_drop_key)
+                    if _raw_drop is None:
+                        continue
+                    if not isinstance(_raw_drop, str):
+                        return self.send_json(400, {
+                            "success": False,
+                            "error": "Invalid drop id",
+                            "code": "INVALID_DROP_ID",
+                        })
+                    _trimmed_drop = _raw_drop.strip()
+                    if _trimmed_drop:
+                        _drop_candidates.append(_trimmed_drop)
+            drop_id = _drop_candidates[0] if _drop_candidates else ""
+
             # Server-authoritative Community Contribution Access Control (Phase 18 Fix)
             target_comm_key = (body.get("community_id") or body.get("primary_community_id") or "").strip()
             if target_comm_key.lower() in ("all", "global", "foryou", "friends", "feed", "none", "", "personal", "personal (feed)", "open journal", "open_journal"):
@@ -16082,7 +16160,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
             aperture = body.get("aperture", "f/2.8")
             shutter = body.get("shutter", "1/250s")
             event_id = body.get("event_id", "")
-            drop_id = body.get("drop_id") or body.get("dropId") or ""
             context_loc = body.get("context_location") or body.get("locationCity") or ""
             cluster_id = (body.get("cluster_id") or "").strip()
             # B2-SEC-15 (final blocker): cluster_id is interpolated into an
@@ -16165,6 +16242,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # simply not attributed to a cluster); only REAL active cluster
             # ids are ever persisted, so no attacker-controlled string can
             # reach posts.cluster_id.
+            is_community_cluster = False
             if cluster_id:
                 _cls_pre = conn.cursor()
                 _cls_pre.execute("SELECT * FROM moment_clusters WHERE id = ? AND status = 'active'", (cluster_id,))
@@ -16174,18 +16252,25 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     return self.send_json(404, {"success": False, "error": "Event/Moment cluster not found.", "code": "CLUSTER_NOT_FOUND"})
                 
                 _cls_dict = dict(_cls_row)
-                _comm_id = _cls_dict.get("community_id") or ""
+                _comm_id = (_cls_dict.get("community_id") or "").strip()
                 actual_comm_id = _comm_id
                 is_priv_space = (_cls_dict.get("visibility") == "private")
+                if _comm_id or (_cls_dict.get("drop_id") or "").strip() or (_cls_dict.get("cluster_type") or "").strip().lower() == "community":
+                    is_community_cluster = True
 
                 if not _comm_id and _cls_dict.get("originator_moment_id"):
-                    _cls_pre.execute("SELECT primary_community_id, context_community_id, is_private FROM posts WHERE id = ?", (_cls_dict["originator_moment_id"],))
+                    _cls_pre.execute(
+                        "SELECT primary_community_id, context_community_id, is_private, drop_id, circle FROM posts WHERE id = ?",
+                        (_cls_dict["originator_moment_id"],),
+                    )
                     _orig_p = _cls_pre.fetchone()
                     if _orig_p:
-                        _comm_id = _orig_p[0] or _orig_p[1] or ""
+                        _comm_id = (_orig_p[0] or _orig_p[1] or "").strip()
                         actual_comm_id = _comm_id
                         if _orig_p[2] == 1:
                             is_priv_space = True
+                        if _comm_id or (_orig_p[3] or "").strip() or (_orig_p[4] or "").strip().lower() == "community":
+                            is_community_cluster = True
 
                 if _comm_id:
                     _cls_pre.execute("SELECT id, visibility FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (_comm_id, _comm_id.lower(), _comm_id))
@@ -16204,6 +16289,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
                 if not primary_comm and actual_comm_id:
                     primary_comm = actual_comm_id
+
+            if primary_comm or drop_id or is_community_cluster:
+                circle = "community"
 
             conn.execute("""
                 INSERT INTO posts (id, user_id, author_name, author_handle, avatar_letter, avatar_url, campus, main_img, pip_img, caption, circle, region, location_city, location_coords, exif_iso, exif_aperture, exif_shutter, is_private, event_id, audio_url, audio_duration, motion_url, primary_community_id, context_community_id, context_location, drop_id, cluster_id)

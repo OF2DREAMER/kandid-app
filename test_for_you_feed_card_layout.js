@@ -364,10 +364,10 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
 // ---------------------------------------------------------------------------
 {
   const nonForYouCases = [
-    { containerId: 'nearbyMomentsContainer', options: undefined, label: 'Nearby' },
-    { containerId: 'livePulseMomentsContainer', options: undefined, label: 'Live Pulse' },
-    { containerId: 'collectiveMemoryMomentsContainer', options: undefined, label: 'Collective Memory' },
-    { containerId: 'feedStreamContainer', options: { circle: 'campus' }, label: 'Campus circle' }
+    { containerId: 'nearbyMomentsContainer', options: undefined, label: 'Nearby', expectClickableCommunity: false },
+    { containerId: 'livePulseMomentsContainer', options: undefined, label: 'Live Pulse', expectClickableCommunity: true },
+    { containerId: 'collectiveMemoryMomentsContainer', options: undefined, label: 'Collective Memory', expectClickableCommunity: true },
+    { containerId: 'feedStreamContainer', options: { circle: 'campus' }, label: 'Campus circle', expectClickableCommunity: true }
   ];
 
   for (const tc of nonForYouCases) {
@@ -379,7 +379,9 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
         id: 'm-303',
         user_id: 'u-9',
         author_handle: 'campus.user',
-        community_name: 'NORTH QUAD',
+        campus: 'North Quad',
+        location_city: 'North Quad',
+        community_name: tc.expectClickableCommunity ? 'NORTH QUAD' : '',
         caption: 'Library late night',
         created_at: new Date(Date.now() - 5 * 60 * 1000).toISOString()
       }
@@ -394,9 +396,11 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
       n.tag === 'div' && n.classes.includes('border-t') && n.classes.includes('border-zinc-900')
     )[0];
 
-    check(tc.label + ' preserves NORTH QUAD community button and top meta row',
-      html.includes('NORTH QUAD') &&
-      html.includes('openCampusPage') &&
+    const hasCommunityBtn = tc.expectClickableCommunity
+      ? html.includes('NORTH QUAD') && html.includes('openCampusPage')
+      : html.includes('NORTH QUAD') && !html.includes('openCampusPage');
+    check(tc.label + ' preserves NORTH QUAD label and top meta row',
+      hasCommunityBtn &&
       Boolean(detailsBox && detailsBox.children[0] && detailsBox.children[0].tag === 'div') &&
       env.findAllNodes(detailsBox.children[0], (n) => n.classes.includes('moment-live-timestamp')).length === 1 &&
       Boolean(footerRow && env.findAllNodes(footerRow, (n) => n.classes.includes('moment-live-timestamp')).length === 0)
