@@ -4059,6 +4059,11 @@ function renderFeedCards(moments, container, options) {
   options = options || {};
   var append = options.append === true;
   var circle = options.circle || state.activeCircle || 'foryou';
+  var containerId = (container && container.id) ? String(container.id) : '';
+  var isForYouCard = (circle === 'foryou' &&
+    containerId !== 'nearbyMomentsContainer' &&
+    containerId !== 'livePulseMomentsContainer' &&
+    containerId !== 'collectiveMemoryMomentsContainer');
   var feedState = _feedEnsureState(circle);
   var knownIds = new Set();
 
@@ -4142,6 +4147,31 @@ function renderFeedCards(moments, container, options) {
       state.momentCache[m.id] = m;
     }
 
+    var timestampHtml = '<span class="text-[10px] text-zinc-500 font-mono-tag uppercase select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' + timeAgo + '</span>';
+    var metaBannerHtml = isForYouCard
+      ? ''
+      : '<div class="flex items-center justify-between text-[10px] font-mono-tag select-none">' +
+          '<div class="font-bold tracking-wider uppercase text-amber-400">' +
+            (commTarget
+              ? '<button type="button" onclick="event.stopPropagation(); openCampusPage(\'' + jsAttr(commTarget) + '\')" class="hover:text-amber-300 transition cursor-pointer" title="Open Community Page"><span>' + campusName + '</span></button>'
+              : '<span>' + campusName + '</span>') +
+          '</div>' +
+          timestampHtml +
+        '</div>';
+    var authorLinkHtml =
+      '<div class="' + (isForYouCard ? 'min-w-0 ' : '') + 'flex items-center gap-2 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
+        '<div class="w-6 h-6 ' + (isForYouCard ? 'shrink-0 ' : '') + 'rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
+          avatarHtml +
+        '</div>' +
+        '<span class="' + (isForYouCard ? 'min-w-0 truncate ' : '') + 'text-[11px] text-zinc-300 font-medium">@' + authorHandle + '</span>' +
+      '</div>';
+    var footerAuthorHtml = isForYouCard
+      ? '<div class="min-w-0 flex-1 flex items-center justify-between gap-2">' +
+          authorLinkHtml +
+          timestampHtml +
+        '</div>'
+      : authorLinkHtml;
+
     card.innerHTML =
       '<div class="w-full aspect-[4/5] bg-black rounded-2xl relative overflow-hidden border border-zinc-800/80 shadow-inner group select-none moment-viewport-stage cursor-pointer">' +
         liveBadgeHtml +
@@ -4159,14 +4189,7 @@ function renderFeedCards(moments, container, options) {
       '</div>' +
 
       '<div class="space-y-2 px-0.5">' +
-        '<div class="flex items-center justify-between text-[10px] font-mono-tag select-none">' +
-          '<div class="font-bold tracking-wider uppercase text-amber-400">' +
-            (commTarget
-              ? '<button type="button" onclick="event.stopPropagation(); openCampusPage(\'' + jsAttr(commTarget) + '\')" class="hover:text-amber-300 transition cursor-pointer" title="Open Community Page"><span>' + campusName + '</span></button>'
-              : '<span>' + campusName + '</span>') +
-          '</div>' +
-          '<span class="text-zinc-500 font-mono-tag uppercase moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' + timeAgo + '</span>' +
-        '</div>' +
+        metaBannerHtml +
 
         '<p class="text-[12px] text-zinc-200 font-normal leading-relaxed">' +
           '"' + captionText + '"' +
@@ -4174,15 +4197,10 @@ function renderFeedCards(moments, container, options) {
 
         audioPlayerBarHtml +
 
-        '<div class="flex items-center justify-between pt-2 border-t border-zinc-900">' +
-          '<div class="flex items-center gap-2 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
-            '<div class="w-6 h-6 rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
-              avatarHtml +
-            '</div>' +
-            '<span class="text-[11px] text-zinc-300 font-medium">@' + authorHandle + '</span>' +
-          '</div>' +
+        '<div class="flex items-center justify-between' + (isForYouCard ? ' gap-2' : '') + ' pt-2 border-t border-zinc-900">' +
+          footerAuthorHtml +
 
-          '<div class="flex items-center gap-1.5">' +
+          '<div class="' + (isForYouCard ? 'shrink-0 ' : '') + 'flex items-center gap-1.5">' +
             '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + m.id + '\')" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 text-[9px] font-mono-tag font-bold tracking-wider transition cursor-pointer active:scale-95 shadow-sm" title="Flex to Story">' +
               '<span>↗</span> <span>Share</span>' +
             '</button>' +
