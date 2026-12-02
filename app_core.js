@@ -2487,27 +2487,23 @@ async function openCampusPage(campusName, initialTab) {
       var isModerator = Boolean(isOwner || cUserRole === 'moderator' || cUserRole === 'admin');
 
       if (joinBtn) {
-        var isPrimary = Boolean(state.currentUser && (
-          (state.currentUser.campus && state.currentUser.campus.toLowerCase() === c.name.toLowerCase()) ||
-          (state.currentUser.campus && state.currentUser.campus === c.id)
-        ));
         if (isOwner) {
+          joinBtn.disabled = false;
           joinBtn.textContent = '[ COMMUNITY OWNER ]';
           joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-zinc-800 text-amber-400 font-extrabold text-xs font-mono-tag uppercase cursor-default';
           joinBtn.onclick = null;
         } else if (cUserRole === 'moderator') {
+          joinBtn.disabled = false;
           joinBtn.textContent = '[ COMMUNITY MODERATOR ]';
           joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-zinc-800 text-amber-400 font-extrabold text-xs font-mono-tag uppercase cursor-default';
           joinBtn.onclick = null;
-        } else if (isPrimary) {
-          joinBtn.textContent = '[ PRIMARY COMMUNITY ]';
-          joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-zinc-800 text-amber-400 font-extrabold text-xs font-mono-tag uppercase cursor-default';
-          joinBtn.onclick = null;
         } else if (c.is_joined) {
+          joinBtn.disabled = false;
           joinBtn.textContent = '[ LEAVE COMMUNITY ]';
           joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-zinc-900 hover:bg-red-500/20 text-zinc-300 hover:text-red-400 border border-white/10 hover:border-red-500/30 font-extrabold text-xs font-mono-tag uppercase active:scale-95 transition cursor-pointer';
           joinBtn.onclick = toggleJoinCommunity;
         } else {
+          joinBtn.disabled = false;
           joinBtn.textContent = '[ + JOIN COMMUNITY ]';
           joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs font-mono-tag uppercase active:scale-95 transition shadow-lg cursor-pointer';
           joinBtn.onclick = toggleJoinCommunity;

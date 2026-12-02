@@ -385,6 +385,7 @@ def get_user_joined_communities(cursor, user_id, public_only=False):
 
     Never resolves memberships from profile campus text, suggested communities,
     recommendations, feed circles, or public community fallbacks.
+    Excludes closed/moderated communities and standalone active suspensions.
     """
     if not user_id:
         return []
@@ -401,9 +402,16 @@ def get_user_joined_communities(cursor, user_id, public_only=False):
          AND cm.user_id = ?
          AND (cm.status IS NULL OR LOWER(cm.status) = 'active')
         WHERE (cm.user_id IS NOT NULL OR c.creator_id = ?)
+          AND (c.status IS NULL OR LOWER(c.status) != 'closed')
+          AND (c.moderation_status IS NULL OR LOWER(c.moderation_status) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
+          AND NOT EXISTS (
+              SELECT 1 FROM community_suspensions cs
+              WHERE cs.user_id = ?
+                AND (cs.community_id = c.id OR LOWER(cs.community_id) = LOWER(c.name))
+          )
           {visibility_clause}
         ORDER BY c.created_at DESC
-    """, (user_id, user_id))
+    """, (user_id, user_id, user_id))
     return [dict(r) for r in cursor.fetchall()]
 
 def get_user_community_role(community_id, user_id, cursor):
@@ -431,25 +439,18 @@ def get_user_community_role(community_id, user_id, cursor):
         if crow["creator_id"] and crow["creator_id"] == user_id:
             return "owner"
 
-    # 2. Check community_members table
+    # 2. Check community_members table (treat legacy NULL status as active)
     cursor.execute("SELECT role, status FROM community_members WHERE (community_id = ? OR community_id = ?) AND user_id = ?", 
                    (community_id, resolved_cid, user_id))
     mrow = cursor.fetchone()
     if mrow:
-        if mrow["status"] != "active":
+        m_status = mrow["status"]
+        if m_status is not None and str(m_status).strip().lower() != "active":
             return None
         role = (mrow["role"] or "member").lower()
         if role in ("owner", "admin", "creator", "moderator", "member"):
             return role
         return "member"
-    # 3. Check user's home campus (strictly for public Campus communities; never for private communities)
-    cursor.execute("SELECT campus FROM users WHERE id = ?", (user_id,))
-    urow = cursor.fetchone()
-    if urow and urow["campus"] and crow and (crow["visibility"] != "private" and (crow["type"] or "") == "Campus"):
-        clean_user_campus = urow["campus"].replace("Near ", "").strip().lower()
-        clean_comm_name = crow["name"].replace("Near ", "").strip().lower()
-        if clean_user_campus == clean_comm_name or clean_user_campus == crow["id"].lower():
-            return "member"
     return None
 
 def validate_drop_ownership(drop_id, user_id, cursor):
@@ -8432,22 +8433,35 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 for r in cursor.fetchall():
                     muted_cids.add(r[0])
 
-            # Membership and role map
+            # Membership and role map (consistent with get_user_joined_communities)
+            suspended_cids = set()
+            suspended_names_lower = set()
             member_roles = {}
             if user_id:
-                cursor.execute("SELECT community_id, role FROM community_members WHERE user_id = ? AND status = 'active'", (user_id,))
+                cursor.execute("SELECT community_id FROM community_suspensions WHERE user_id = ?", (user_id,))
                 for r in cursor.fetchall():
-                    member_roles[r["community_id"]] = (r["role"] or "member").lower()
-                cursor.execute("SELECT id FROM communities WHERE creator_id = ?", (user_id,))
+                    if r["community_id"]:
+                        suspended_cids.add(r["community_id"])
+                        suspended_names_lower.add(str(r["community_id"]).strip().lower())
+                cursor.execute("""
+                    SELECT community_id, role FROM community_members
+                    WHERE user_id = ? AND (status IS NULL OR LOWER(status) = 'active')
+                """, (user_id,))
                 for r in cursor.fetchall():
-                    member_roles[r["id"]] = "owner"
+                    if r["community_id"] not in suspended_cids:
+                        member_roles[r["community_id"]] = (r["role"] or "member").lower()
+                cursor.execute("SELECT id, name FROM communities WHERE creator_id = ?", (user_id,))
+                for r in cursor.fetchall():
+                    if r["id"] not in suspended_cids and (r["name"] or "").strip().lower() not in suspended_names_lower:
+                        member_roles[r["id"]] = "owner"
 
             joined_cids = set(member_roles.keys())
 
-            # Fetch active, non-moderated communities
+            # Fetch active, non-closed, non-moderated communities
             cursor.execute("""
                 SELECT * FROM communities 
-                WHERE (moderation_status IS NULL OR moderation_status NOT IN ('hidden', 'removed', 'suspended'))
+                WHERE (status IS NULL OR LOWER(status) != 'closed')
+                  AND (moderation_status IS NULL OR LOWER(moderation_status) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
                 ORDER BY created_at DESC
             """)
             all_raw = [dict(r) for r in cursor.fetchall()]
@@ -8465,8 +8479,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if cid in muted_cids:
                     continue
 
-                # 3. Privacy filter: private communities only visible if joined
-                is_member = (cid in joined_cids)
+                # 3. Privacy filter: private communities only visible if joined and not suspended
+                is_suspended = (cid in suspended_cids) or ((c.get("name") or "").strip().lower() in suspended_names_lower)
+                if is_suspended and cid in member_roles:
+                    member_roles.pop(cid, None)
+                is_member = (cid in joined_cids) and not is_suspended
                 if c.get("visibility") == "private" and not is_member:
                     continue
 
@@ -10690,8 +10707,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                      AND cm2.user_id = ?
                      AND (cm2.status IS NULL OR LOWER(cm2.status) = 'active')
                     WHERE c.visibility = 'public'
+                      AND (c.status IS NULL OR LOWER(c.status) != 'closed')
+                      AND (c.moderation_status IS NULL OR LOWER(c.moderation_status) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
+                      AND NOT EXISTS (
+                          SELECT 1 FROM community_suspensions cs
+                          WHERE cs.user_id IN (?, ?)
+                            AND (cs.community_id = c.id OR LOWER(cs.community_id) = LOWER(c.name))
+                      )
                     LIMIT 5
-                """, (user['id'], target_id))
+                """, (user['id'], target_id, user['id'], target_id))
                 shared_communities = [dict(r) for r in cursor.fetchall()]
             except:
                 shared_communities = []

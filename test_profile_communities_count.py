@@ -508,6 +508,356 @@ vm.runInContext(code, ctx);
         self.assertEqual(peer["communities"], [])
         self.assertEqual(peer["communities_count"], 0)
 
+    def _run_campus_page_js(self, token, campus_target, also_click_join=False):
+        node_script = r"""
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const baseUrl = process.argv[1];
+const token = process.argv[2];
+const campusTarget = process.argv[3];
+const clickJoin = process.argv[4] === '1';
+const src = fs.readFileSync(path.join(process.cwd(), 'app_core.js'), 'utf8');
+function sliceBetween(a, b) {
+  const s = src.indexOf(a);
+  const e = src.indexOf(b, s);
+  if (s === -1 || e === -1) throw new Error('Missing slice: ' + a);
+  return src.slice(s, e);
+}
+const ids = {};
+for (const id of [
+  'headerCampusTitle', 'campusPageName', 'campusPageTypeTag', 'campusPageLocation',
+  'campusPageDescription', 'campusPageJoinBtn', 'campusPageActiveAreasCount',
+  'campusPagePulseDot', 'campusPagePulseTag', 'campusPagePulseHeading',
+  'campusPagePulseTiles', 'campusPageAreasList', 'campusPageMomentsContainer',
+  'campusPageMemoriesGrid', 'campusPagePeopleList', 'campusTabBar',
+  'campusPageRestrictedView', 'campusPageCreatorControls', 'campusPageOwnerOpsBtn',
+  'campusPageModDeskBtn', 'campusPagePublishMemoryBtn', 'campusPageHostBtn',
+  'campusShareMomentBtn', 'campusNonMemberNotice', 'campusPageConnectionCard',
+  'campusPageConnectionStatus', 'campusPageAttendedCount', 'campusPageContributedCount',
+  'campusPageReturnContextHeadline',
+  'youProfileAvatar', 'youProfileInitials', 'youProfileName', 'youProfileUsername',
+  'youProfileCampus', 'youProfileBio', 'youStreakVal', 'youMomentsCountVal',
+  'youMemoriesCountVal', 'youCoverImg', 'youProfileCampusName', 'youProfileCampusCity',
+  'youProfileCampusRow', 'youProfileCampusCityRow', 'youProfileLocationRow',
+  'youWorldPeopleDesc', 'youWorldCommunitiesDesc', 'modalEditName', 'modalEditBio',
+  'modalEditCampus', 'modalEditCity', 'youCommunitiesContainer'
+]) {
+  ids[id] = {
+    id, textContent: '', value: '', title: '', className: '', innerHTML: '',
+    disabled: false, onclick: null, dataset: {}, children: [],
+    style: {}, appendChild(c) { this.children.push(c); return c; }, removeAttribute() {}
+  };
+}
+const storageMap = new Map();
+const ctx = {
+  window: {},
+  document: {
+    getElementById: (id) => ids[id] || null,
+    createElement: () => ({ className: '', innerHTML: '', onclick: null, style: {}, dataset: {} })
+  },
+  localStorage: {
+    getItem: (k) => storageMap.has(k) ? storageMap.get(k) : null,
+    setItem: (k, v) => storageMap.set(k, String(v))
+  },
+  state: {
+    activeScreen: 'you',
+    activeCampusTab: 'moments',
+    activeCommunity: '',
+    activeCommunityId: '',
+    activeCommunityData: null,
+    currentUser: null,
+    myMoments: []
+  },
+  console,
+  switchScreenView() {},
+  selectCampusTab() {},
+  _resolveActiveCommunityName: () => '',
+  _beginScopedAsyncRequest: () => ({ gen: 1 }),
+  _isScopedAsyncRequestCurrent: () => true,
+  playTactileFeedback() {},
+  showToast() {},
+  renderCommunityCards() {},
+  async apiRequest(url, opts) {
+    opts = opts || {};
+    const headers = Object.assign({ Authorization: 'Bearer ' + token }, opts.headers || {});
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    const resp = await fetch(baseUrl + url, { method: opts.method || 'GET', headers, body: opts.body });
+    const data = await resp.json();
+    data._status = resp.status;
+    return data;
+  }
+};
+const code = [
+  sliceBetween('function escapeHtml(str) {', 'var KANDID_FEED_MAIN_MAX_WIDTH'),
+  sliceBetween('async function openCampusPage(campusName, initialTab) {', 'function openCommunityMomentCapture('),
+  sliceBetween('function _syncLocalJoinedCommunityMembership(', 'async function submitCommunityJoinRequest('),
+  sliceBetween('function cleanProfileText(value) {', 'window.cleanProfileText = cleanProfileText;'),
+  sliceBetween('function applyUserToYouScreen(u) {', 'window.applyUserToYouScreen = applyUserToYouScreen;'),
+  sliceBetween('function renderYouCommunitiesList(communities) {', 'async function loadProgressScreen() {')
+].join('\n');
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+
+(async () => {
+  const meBefore = await ctx.apiRequest('/api/me');
+  ctx.state.currentUser = meBefore.user;
+  ctx.applyUserToYouScreen(ctx.state.currentUser);
+  const profileDescBefore = ids.youWorldCommunitiesDesc.textContent;
+
+  await ctx.window.openCampusPage(campusTarget);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const btn = ids.campusPageJoinBtn;
+  const initialBtnText = btn.textContent;
+  const initialBtnDisabled = Boolean(btn.disabled);
+  const initialHasOnclick = typeof btn.onclick === 'function';
+  const initialIsToggle = btn.onclick === ctx.window.toggleJoinCommunity;
+  const shareVisibleBefore = ids.campusShareMomentBtn.style.display;
+
+  let afterClickBtnText = initialBtnText;
+  let profileDescAfterClick = profileDescBefore;
+  if (clickJoin && typeof btn.onclick === 'function') {
+    await btn.onclick();
+    afterClickBtnText = btn.textContent;
+    profileDescAfterClick = ids.youWorldCommunitiesDesc.textContent;
+  }
+
+  console.log(JSON.stringify({
+    profileDescBefore,
+    initialBtnText,
+    initialBtnDisabled,
+    initialHasOnclick,
+    initialIsToggle,
+    shareVisibleBefore,
+    afterClickBtnText,
+    profileDescAfterClick
+  }));
+})();
+"""
+        proc = subprocess.run(
+            ["node", "-e", node_script, self.base_url, token, campus_target, "1" if also_click_join else "0"],
+            cwd=PROJECT_DIR,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def test_09_campus_context_does_not_imply_membership_and_allows_explicit_join(self):
+        # User completes onboarding with North City University (optional campus) -> 0 memberships
+        self._seed_onboarding_session(
+            "onb_ncu_detail", "ncudetail@example.test", "sub_ncu_detail",
+            handle="ncudetail", campus_name="North City University", campus_id="camp_ncu"
+        )
+        st, body = self._req("/api/onboarding/complete", method="POST", body={
+            "session_id": "onb_ncu_detail",
+            "handle": "ncudetail",
+            "name": "NCU Detail User",
+            "campus_name": "North City University",
+            "campus_id": "camp_ncu",
+            "city": "New Delhi",
+        })
+        self.assertEqual(st, 200)
+        tok = body["token"]
+        uid = body["user"]["id"]
+
+        # Role helper & detail/context APIs must NOT treat users.campus as membership
+        conn = self._db()
+        role = server.get_user_community_role("comm_1", uid, conn.cursor())
+        conn.close()
+        self.assertIsNone(role)
+
+        st_det, det = self._req("/api/community/detail?id=comm_1", token=tok)
+        self.assertEqual(st_det, 200)
+        self.assertFalse(det["campus"]["is_joined"])
+        self.assertIsNone(det["campus"]["user_role"])
+
+        st_ctx, ctx = self._req("/api/community/context?community_id=comm_1", token=tok)
+        self.assertEqual(st_ctx, 200)
+        self.assertFalse(ctx["is_member"])
+        self.assertIsNone(ctx["role"])
+        self.assertEqual(ctx["membership_status"], "non_member")
+
+        # Real frontend openCampusPage() shows enabled [+ JOIN COMMUNITY] (not [ PRIMARY COMMUNITY ]),
+        # and clicking it joins comm_1 cleanly so both detail button and Profile count reflect 1.
+        js_res = self._run_campus_page_js(tok, "North City University", also_click_join=True)
+        self.assertEqual(js_res["profileDescBefore"], "Spaces you're part of.")
+        self.assertEqual(js_res["initialBtnText"], "[ + JOIN COMMUNITY ]")
+        self.assertFalse(js_res["initialBtnDisabled"])
+        self.assertTrue(js_res["initialHasOnclick"])
+        self.assertTrue(js_res["initialIsToggle"])
+        self.assertEqual(js_res["shareVisibleBefore"], "none")
+        self.assertEqual(js_res["afterClickBtnText"], "[ LEAVE COMMUNITY ]")
+        self.assertEqual(js_res["profileDescAfterClick"], "1 community")
+
+        # Backend detail, context, /api/me, and discover now all agree on joined status
+        st_det2, det2 = self._req("/api/community/detail?id=comm_1", token=tok)
+        self.assertEqual(st_det2, 200)
+        self.assertTrue(det2["campus"]["is_joined"])
+        self.assertEqual(det2["campus"]["user_role"], "member")
+
+        st_ctx2, ctx2 = self._req("/api/community/context?community_id=comm_1", token=tok)
+        self.assertEqual(st_ctx2, 200)
+        self.assertTrue(ctx2["is_member"])
+        self.assertEqual(ctx2["role"], "member")
+
+        st_me, me = self._req("/api/me", token=tok)
+        self.assertEqual(st_me, 200)
+        self.assertEqual(me["user"]["joined_communities_count"], 1)
+        self.assertEqual([c["id"] for c in me["user"]["joined_communities"]], ["comm_1"])
+
+    def test_10_existing_campus_membership_owner_and_moderator_permissions_intact(self):
+        # 1) Existing active Campus member (matching users.campus AND row in community_members)
+        tok_mem = self._seed_user("u_camp_mem", "campmem", campus="North City University")
+        conn = self._db()
+        conn.execute(
+            "INSERT INTO community_members (community_id, user_id, role, status) VALUES ('comm_1', 'u_camp_mem', 'member', 'active')"
+        )
+        conn.commit()
+        conn.close()
+
+        st_det_m, det_m = self._req("/api/community/detail?id=comm_1", token=tok_mem)
+        self.assertEqual(st_det_m, 200)
+        self.assertTrue(det_m["campus"]["is_joined"])
+        self.assertEqual(det_m["campus"]["user_role"], "member")
+        js_mem = self._run_campus_page_js(tok_mem, "comm_1", also_click_join=False)
+        self.assertEqual(js_mem["initialBtnText"], "[ LEAVE COMMUNITY ]")
+        self.assertTrue(js_mem["initialIsToggle"])
+        self.assertEqual(js_mem["shareVisibleBefore"], "flex")
+
+        # 2) Owner & Moderator permissions + buttons preserved
+        tok_own = self._seed_user("u_camp_own", "campown", campus="Custom Campus Hub", is_creator=1)
+        tok_mod = self._seed_user("u_camp_mod", "campmod", campus="Custom Campus Hub")
+        conn = self._db()
+        conn.execute(
+            """INSERT INTO communities (id, name, type, creator_id, creator_handle, visibility, status, moderation_status)
+               VALUES ('comm_camp_perm', 'Custom Campus Hub', 'Campus', 'u_camp_own', 'campown', 'public', 'active', 'active')"""
+        )
+        conn.execute(
+            "INSERT INTO community_members (community_id, user_id, role, status) VALUES ('comm_camp_perm', 'u_camp_own', 'owner', 'active')"
+        )
+        conn.execute(
+            "INSERT INTO community_members (community_id, user_id, role, status) VALUES ('comm_camp_perm', 'u_camp_mod', 'moderator', 'active')"
+        )
+        conn.commit()
+        conn.close()
+
+        st_det_o, det_o = self._req("/api/community/detail?id=comm_camp_perm", token=tok_own)
+        self.assertEqual(st_det_o, 200)
+        self.assertTrue(det_o["campus"]["is_joined"])
+        self.assertEqual(det_o["campus"]["user_role"], "owner")
+        js_own = self._run_campus_page_js(tok_own, "comm_camp_perm", also_click_join=False)
+        self.assertEqual(js_own["initialBtnText"], "[ COMMUNITY OWNER ]")
+
+        st_det_mod, det_mod = self._req("/api/community/detail?id=comm_camp_perm", token=tok_mod)
+        self.assertEqual(st_det_mod, 200)
+        self.assertTrue(det_mod["campus"]["is_joined"])
+        self.assertEqual(det_mod["campus"]["user_role"], "moderator")
+        js_mod = self._run_campus_page_js(tok_mod, "comm_camp_perm", also_click_join=False)
+        self.assertEqual(js_mod["initialBtnText"], "[ COMMUNITY MODERATOR ]")
+
+    def test_11_closed_moderated_suspended_and_legacy_null_status_consistency(self):
+        tok_u = self._seed_user("u_status_chk", "statuschk", campus="Standalone", is_creator=1)
+        tok_peer = self._seed_user("u_status_peer", "statuspeer", campus="Standalone", is_creator=1)
+
+        conn = self._db()
+        # Closed community + moderated variants (hidden, removed, suspended, archived) + active communities
+        comm_specs = [
+            ("c_st_closed", "Closed Space", "u_status_u_other", "closed", "active"),
+            ("c_st_closed_owned", "Closed Owned Space", "u_status_chk", "closed", "archived"),
+            ("c_mod_hidden", "Hidden Space", "u_status_u_other", "active", "hidden"),
+            ("c_mod_removed", "Removed Space", "u_status_u_other", "active", "removed"),
+            ("c_mod_susp", "Suspended Space", "u_status_u_other", "active", "suspended"),
+            ("c_mod_arch", "Archived Space", "u_status_u_other", "active", "archived"),
+            ("c_susp_rec", "Standalone Suspended Space", "u_status_u_other", "active", "active"),
+            ("c_susp_name", "Suspended By Name Space", "u_status_u_other", "active", "active"),
+            ("c_act_null", "Legacy Null Member Space", "u_status_u_other", "active", "active"),
+            ("c_act_ok", "Active Member Space", "u_status_u_other", "active", "active"),
+            ("c_act_owned", "Active Owned Space", "u_status_chk", "active", "active"),
+        ]
+        for cid, cname, creator_id, st_val, mod_val in comm_specs:
+            conn.execute(
+                """INSERT INTO communities (id, name, type, creator_id, visibility, status, moderation_status)
+                   VALUES (?, ?, 'Interest', ?, 'public', ?, ?)""",
+                (cid, cname, creator_id, st_val, mod_val),
+            )
+            if cid != "c_act_owned":
+                # Keep NULL status for legacy row; 'active' for others
+                mem_st = None if cid == "c_act_null" else "active"
+                conn.execute(
+                    "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, 'u_status_chk', 'member', ?)",
+                    (cid, mem_st),
+                )
+            # Peer also active member of all spaces so we verify shared-context consistency
+            conn.execute(
+                "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, 'u_status_peer', 'member', 'active')",
+                (cid,),
+            )
+
+        # Standalone active suspension records (without changing community_members.status)
+        conn.execute(
+            "INSERT INTO community_suspensions (id, community_id, user_id, reason) VALUES ('susp_s1', 'c_susp_rec', 'u_status_chk', 'standalone')"
+        )
+        conn.execute(
+            "INSERT INTO community_suspensions (id, community_id, user_id, reason) VALUES ('susp_s2', 'Suspended By Name Space', 'u_status_chk', 'standalone by name')"
+        )
+        conn.commit()
+        conn.close()
+
+        expected_active_ids = {"c_act_null", "c_act_ok", "c_act_owned"}
+
+        # /api/me
+        st_me, me = self._req("/api/me", token=tok_u)
+        self.assertEqual(st_me, 200)
+        self.assertEqual({c["id"] for c in me["user"]["joined_communities"]}, expected_active_ids)
+        self.assertEqual(me["user"]["joined_communities_count"], 3)
+        self.assertEqual(self._render_profile_card_text(me["user"]), "3 communities")
+
+        # /api/user/profile (self & peer)
+        st_prof, prof = self._req("/api/user/profile", token=tok_u)
+        self.assertEqual(st_prof, 200)
+        self.assertEqual({c["id"] for c in prof["communities"]}, expected_active_ids)
+        self.assertEqual(prof["communities_count"], 3)
+
+        # /api/community/my
+        st_my, my_res = self._req("/api/community/my", token=tok_u)
+        self.assertEqual(st_my, 200)
+        self.assertEqual({c["id"] for c in my_res["communities"]}, expected_active_ids)
+
+        # /api/community/discover must match Profile active-membership semantics & exclude closed/moderated/suspended
+        st_disc, disc = self._req("/api/community/discover?limit=50", token=tok_u)
+        self.assertEqual(st_disc, 200)
+        disc_joined_ids = {c["id"] for c in disc["joined_communities"]}
+        self.assertEqual(disc_joined_ids, expected_active_ids)
+        disc_all_ids = {c["id"] for c in disc["all"]}
+        for excluded_cid in ("c_st_closed", "c_st_closed_owned", "c_mod_hidden", "c_mod_removed", "c_mod_susp", "c_mod_arch"):
+            self.assertNotIn(excluded_cid, disc_all_ids)
+        for c_item in disc["all"]:
+            if c_item["id"] in ("c_susp_rec", "c_susp_name"):
+                self.assertFalse(c_item["is_member"])
+                self.assertIsNone(c_item["role"])
+            if c_item["id"] in expected_active_ids:
+                self.assertTrue(c_item["is_member"])
+
+        # Role helper & detail/context endpoints also handle legacy NULL status as active & standalone suspensions as excluded
+        conn = self._db()
+        cur = conn.cursor()
+        self.assertEqual(server.get_user_community_role("c_act_null", "u_status_chk", cur), "member")
+        self.assertIsNone(server.get_user_community_role("c_susp_rec", "u_status_chk", cur))
+        conn.close()
+
+        st_null_det, null_det = self._req("/api/community/detail?id=c_act_null", token=tok_u)
+        self.assertEqual(st_null_det, 200)
+        self.assertTrue(null_det["campus"]["is_joined"])
+        self.assertEqual(null_det["campus"]["user_role"], "member")
+
+        # /api/user/shared-context matches only active, non-closed, non-moderated, non-suspended shared spaces
+        st_sc, sc = self._req("/api/user/shared-context?target_id=u_status_peer", token=tok_u)
+        self.assertEqual(st_sc, 200)
+        self.assertEqual({c["id"] for c in sc["shared_communities"]}, {"c_act_null", "c_act_ok"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
