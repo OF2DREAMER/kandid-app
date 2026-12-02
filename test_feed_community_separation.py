@@ -826,6 +826,7 @@ const LOAD_NEARBY = sliceBetween('// NEARBY SCREEN ENGINE', 'window.loadNearbySc
 const LIVE_PULSE = sliceBetween('async function openLivePulse(communityName) {', 'window.openLivePulse = openLivePulse;');
 const RENDER_COMM = sliceBetween('function renderCommunityCards(moments, container, mode) {', 'window.renderCommunityCards = renderCommunityCards;');
 const OPEN_CLUSTER_MODAL = sliceBetween('async function openMomentClusterModal(clusterId, momentId) {', 'window.openMomentClusterModal = openMomentClusterModal;');
+const CLOSE_CLUSTER_MODAL = sliceBetween('function closeMomentClusterModal() {', 'window.closeMomentClusterModal = closeMomentClusterModal;');
 const SWITCH_ACCOUNT = sliceBetween('async function switchUserAccount(handle) {', 'window.switchUserAccount = switchUserAccount;');
 const HANDLE_GOOGLE = sliceBetween('window.handleGoogleCredentialResponse = async function(response) {', 'function populateOnboardingIdentityFields(');
 const SUBMIT_ONBOARDING = sliceBetween('window.submitFinalOnboarding = async function() {', 'window.copyInviteLink = function() {');
@@ -833,6 +834,38 @@ const CHECK_ONBOARDING = sliceBetween('async function checkOnboarding() {', 'win
 const SUBMIT_LOGIN = sliceBetween('window.submitUserLogin = async function() {', 'window.openResetPasswordModal = function() {');
 const SUBMIT_RESET = sliceBetween('window.submitResetPassword = async function() {', '// =====================================================================\n// EXCLUSIVE FOUNDER WELCOME MODAL');
 const LOGOUT = sliceBetween('function logoutUser() {', 'window.logoutUser = logoutUser;');
+
+// Extended M-1 / M-2 slices (opted-in via makeSandbox(..., { includeExtendedScreens: true }))
+const LOAD_GLOBAL = sliceBetween('async function loadGlobalScreen(region) {', 'window.loadGlobalScreen = loadGlobalScreen;');
+const RENDER_GLOBAL = sliceBetween('function renderGlobalCards(moments, container) {', 'window.renderGlobalCards = renderGlobalCards;');
+const SWITCH_SCREEN_VIEW = sliceBetween('function switchScreenView(screenName) {', 'window.switchScreenView = switchScreenView;');
+const LOAD_COMM = sliceBetween('// Community Stream Loader (Unified Public Communities Live Pulse & Recent Moments)', 'window.loadCommunityScreen = loadCommunityScreen;');
+const RENDER_PULSE_WIDGET = sliceBetween('function renderCommunityPulseWidget(pulseData) {', 'window.renderCommunityPulseWidget = renderCommunityPulseWidget;');
+const LOAD_MORE_COMM = sliceBetween('async function loadMoreCampusMoments() {', 'window.loadMoreCampusMoments = loadMoreCampusMoments;');
+const CLOSE_PULSE = sliceBetween('function handleLivePulseBack() {', 'window.closeLivePulse = closeLivePulse;');
+const SWITCH_COMM = sliceBetween('function switchCommunity(commId, commName) {', 'window.switchCommunity = switchCommunity;');
+const OPEN_CAMPUS_PAGE = sliceBetween('async function openCampusPage(campusName, initialTab) {', 'window.openCampusPage = openCampusPage;');
+const LOAD_COMM_DISCOVERY = sliceBetween('async function loadCommunityDiscovery(options) {', 'window.loadCommunityDiscovery = loadCommunityDiscovery;');
+const LOAD_AROUND_YOU = sliceBetween('async function loadMoreAroundYou(opts) {', 'window.loadMoreAroundYou = loadMoreAroundYou;');
+const CLEAN_PROFILE_TEXT = sliceBetween('function cleanProfileText(value) {', 'window.cleanProfileText = cleanProfileText;');
+const APPLY_YOU = sliceBetween('function applyUserToYouScreen(u) {', 'window.applyUserToYouScreen = applyUserToYouScreen;');
+const LOAD_YOU_JOURNAL = sliceBetween('async function loadYouJournalThumbnails() {', 'window.loadYouJournalThumbnails = loadYouJournalThumbnails;');
+const LOAD_YOU_AND_PROGRESS = sliceBetween('async function loadYouScreen() {', 'window.loadProgressScreen = loadProgressScreen;');
+const LOAD_MY_MOMENTS_AND_RENDERERS = sliceBetween('async function loadMyMoments() {', 'function openMomentDetail(m) {');
+const FIND_CACHED_MOMENT = sliceBetween('function findCachedMomentById(momentId) {', 'window.findCachedMomentById = findCachedMomentById;');
+const OPEN_DETAIL_MODAL = sliceBetween('var _momentDetailInflight = {};', 'window.openMomentDetailModal = openMomentDetailModal;');
+const CLOSE_DETAIL = sliceBetween('function closeMomentDetail() {', 'window.closeMomentDetail = closeMomentDetail;');
+const LOAD_CONN_REQS = sliceBetween('async function loadConnectionRequests() {', 'window.loadConnectionRequests = loadConnectionRequests;');
+const UPDATE_PENDING_REQS = sliceBetween('function updatePendingRequestsUI(count, reqs) {', 'window.updatePendingRequestsUI = updatePendingRequestsUI;');
+const LOAD_NOTIFICATIONS = sliceBetween('async function loadNotifications() {', 'window.loadNotifications = loadNotifications;');
+const BOOT_INIT = sliceBetween('function getStoredAuthToken()', 'function escapeHtml(');
+const GET_ACTIVE_UID = sliceBetween('function getActiveUserId() {', 'function sanitizeHeaderValue(');
+const TOGGLE_ALL_CAMPUS = sliceBetween('function toggleAllCampusMomentsView() {', 'window.toggleAllCampusMomentsView = toggleAllCampusMomentsView;');
+const CLOSE_MOMENT_REVIEW = sliceBetween('function closeMomentReview() {', 'window.closeMomentReview = closeMomentReview;');
+const PUBLISH_CAPTURED = sliceBetween('async function publishCapturedMoment() {', 'window.publishCapturedMoment = publishCapturedMoment;');
+const DELETE_CURRENT = sliceBetween('async function handleDeleteCurrentMoment() {', 'window.handleDeleteCurrentMoment = handleDeleteCurrentMoment;');
+const DELETE_PERSPECTIVE = sliceBetween('async function handleDeletePerspectiveMoment(postId) {', 'window.handleDeletePerspectiveMoment = handleDeletePerspectiveMoment;');
+const BOOT_LISTENER1_BODY = sliceBetween('  // 5. Initialize Sub-modules', '  // 5b. Real-time Heartbeat, Notification, & Presence Poller');
 
 function makeElement(tag) {
   const el = {
@@ -845,19 +878,35 @@ function makeElement(tag) {
     parentNode: null,
     children: [],
     _html: '',
+    _listeners: {},
     classList: {
       _s: new Set(),
       add(c) { this._s.add(c); },
       remove(c) { this._s.delete(c); },
       contains(c) { return this._s.has(c); }
     },
-    addEventListener() {},
+    addEventListener(evt, fn) {
+      if (!el._listeners[evt]) el._listeners[evt] = [];
+      el._listeners[evt].push(fn);
+    },
     removeEventListener() {},
+    remove() {
+      if (el.parentNode && Array.isArray(el.parentNode.children)) {
+        el.parentNode.children = el.parentNode.children.filter(c => c !== el);
+      }
+      el.parentNode = null;
+    },
     setAttribute() {},
     getAttribute() { return null; },
     removeAttribute() {},
     closest() { return null; },
+    get firstChild() {
+      return el.children[0] || null;
+    },
     appendChild(child) {
+      if (child && typeof child.remove === 'function' && child.parentNode) {
+        child.remove();
+      }
       child.parentNode = el;
       el.children.push(child);
       return child;
@@ -865,6 +914,13 @@ function makeElement(tag) {
     querySelector(sel) {
       if (sel === '#feedScrollSentinel') {
         return el.children.find(c => c.id === 'feedScrollSentinel') || null;
+      }
+      if (typeof sel === 'string' && sel.startsWith('.')) {
+        el._classBtnMap = el._classBtnMap || Object.create(null);
+        if (!el._classBtnMap[sel]) {
+          el._classBtnMap[sel] = makeElement('button');
+        }
+        return el._classBtnMap[sel];
       }
       return null;
     },
@@ -890,8 +946,29 @@ function makeSandbox(initialCircle, opts) {
   const options = opts || {};
   const byId = new Map();
   const storageMap = new Map();
+  const sessionStorageMap = new Map();
   const calls = [];
+  const toasts = [];
+  const openedDetails = [];
+  const followOnCalls = [];
+  const timers = [];
+  let timerSeq = 1;
   let apiHandler = async (url) => ({ success: true, feed: [] });
+
+  if (options.preSeedStorage) {
+    Object.keys(options.preSeedStorage).forEach(k => {
+      if (options.preSeedStorage[k] !== null && options.preSeedStorage[k] !== undefined) {
+        storageMap.set(k, String(options.preSeedStorage[k]));
+      }
+    });
+  }
+  if (options.preSeedSessionStorage) {
+    Object.keys(options.preSeedSessionStorage).forEach(k => {
+      if (options.preSeedSessionStorage[k] !== null && options.preSeedSessionStorage[k] !== undefined) {
+        sessionStorageMap.set(k, String(options.preSeedSessionStorage[k]));
+      }
+    });
+  }
 
   const doc = {
     hidden: false,
@@ -904,6 +981,12 @@ function makeSandbox(initialCircle, opts) {
       return byId.get(id);
     },
     createElement(tag) { return makeElement(tag); },
+    querySelector(sel) {
+      if (typeof sel === 'string' && sel.startsWith('#')) {
+        return doc.getElementById(sel.slice(1));
+      }
+      return null;
+    },
     querySelectorAll() { return []; },
     addEventListener() {}
   };
@@ -918,11 +1001,34 @@ function makeSandbox(initialCircle, opts) {
     _map: storageMap
   };
 
+  const sessionStorageMock = {
+    getItem(k) { return sessionStorageMap.has(k) ? sessionStorageMap.get(k) : null; },
+    setItem(k, v) { sessionStorageMap.set(k, String(v)); },
+    removeItem(k) { sessionStorageMap.delete(k); },
+    clear() { sessionStorageMap.clear(); },
+    key(i) { return Array.from(sessionStorageMap.keys())[i] ?? null; },
+    get length() { return sessionStorageMap.size; },
+    _map: sessionStorageMap
+  };
+
+  const defaultUser = Object.prototype.hasOwnProperty.call(options, 'currentUser')
+    ? options.currentUser
+    : { id: 'u_viewer_1', campus: 'North City Community' };
+  const defaultToken = options.token || null;
+  const hasInitialOwner = Object.prototype.hasOwnProperty.call(options, 'initialOwnerKey');
+  const defaultOwnerKey = hasInitialOwner
+    ? options.initialOwnerKey
+    : (defaultUser && defaultUser.id ? ('user:' + defaultUser.id) : (defaultToken ? 'auth_pending' : 'anon'));
+
   const state = {
     activeCircle: initialCircle || 'foryou',
     activeScreen: 'feed',
     activeCommunity: '',
-    currentUser: { id: 'u_viewer_1', campus: 'North City Community' },
+    currentUser: defaultUser,
+    token: defaultToken,
+    _activeFeedSessionOwnerKey: defaultOwnerKey,
+    _feedSessionEpoch: 0,
+    _communityAuthoritativeWriterRev: 0,
     attendedMoments: new Set(),
     momentCache: {}
   };
@@ -932,13 +1038,29 @@ function makeSandbox(initialCircle, opts) {
     document: doc,
     state: state,
     localStorage: storage,
+    sessionStorage: sessionStorageMock,
     calls: calls,
-    setApi: (fn) => { apiHandler = fn; },
-    apiRequest: async function(url, opts) {
-      calls.push(url);
-      return apiHandler(url, opts);
+    toasts: toasts,
+    openedDetails: openedDetails,
+    followOnCalls: followOnCalls,
+    timers: timers,
+    setTimeout: (fn, ms) => {
+      const id = timerSeq++;
+      if (options.captureTimers) {
+        timers.push({ id, fn, ms, cleared: false });
+      }
+      return id;
     },
-    getStoredAuthToken: () => (state.token || storage.getItem('kandid_token') || storage.getItem('kindid_jwt_token') || storage.getItem('kandid_jwt_token') || ''),
+    clearTimeout: (id) => {
+      const found = timers.find(t => t.id === id);
+      if (found) found.cleared = true;
+    },
+    setApi: (fn) => { apiHandler = fn; },
+    apiRequest: async function(url, reqOpts) {
+      calls.push(url);
+      return apiHandler(url, reqOpts);
+    },
+    getStoredAuthToken: () => (env._liveState ? env._liveState.token : null) || storage.getItem('kindid_jwt_token') || storage.getItem('kandid_jwt_token') || storage.getItem('kandid_token') || sessionStorageMock.getItem('kindid_jwt_token') || sessionStorageMock.getItem('kandid_jwt_token') || sessionStorageMock.getItem('kandid_token') || '',
     kandidCloudinaryFeedUrl: (u) => u || '',
     KANDID_FEED_MAIN_MAX_WIDTH: 1080,
     KANDID_FEED_PIP_MAX_WIDTH: 360,
@@ -956,76 +1078,187 @@ function makeSandbox(initialCircle, opts) {
         env._invalidateFeedFn();
       }
     },
-    switchScreen: () => {},
+    switchScreen: (scr) => { followOnCalls.push('switchScreen:' + scr); },
     loadCampusScreen: async () => {},
     loadYouScreen: async () => {},
     loadGlobalScreen: async () => {},
     loadCommunityScreen: async () => {},
-    loadNotifications: async () => {},
-    loadChatConversations: async () => {},
+    loadNotifications: async () => { followOnCalls.push('notifications'); },
+    loadChatConversations: async () => { followOnCalls.push('chat'); },
     closeYouSettings: () => {},
     closeGoogleAuthModal: () => {},
     closeResetPasswordModal: () => {},
-    showToast: () => {},
+    showToast: (msg) => { toasts.push(String(msg || '')); },
     clearChatCachesForUser: () => {},
     IntersectionObserver: function() { return { observe() {}, disconnect() {} }; }
   };
+  env._liveState = state;
 
-  const factory = new Function(
-    'env',
-    [
-      'var window = env.window;',
-      'var document = env.document;',
-      'var state = env.state;',
-      'var localStorage = env.localStorage;',
-      'var apiRequest = env.apiRequest;',
-      'var getStoredAuthToken = env.getStoredAuthToken;',
-      'var kandidCloudinaryFeedUrl = env.kandidCloudinaryFeedUrl;',
-      'var KANDID_FEED_MAIN_MAX_WIDTH = env.KANDID_FEED_MAIN_MAX_WIDTH;',
-      'var KANDID_FEED_PIP_MAX_WIDTH = env.KANDID_FEED_PIP_MAX_WIDTH;',
-      'var escapeHtml = env.escapeHtml;',
-      'var jsAttr = env.jsAttr;',
-      'var formatTimeAgoClean = env.formatTimeAgoClean;',
-      'var updateAllMomentTimestamps = env.updateAllMomentTimestamps;',
-      'var attachCardInteractions = env.attachCardInteractions;',
-      'var switchScreenView = env.switchScreenView;',
-      'var switchScreen = env.switchScreen;',
-      'var loadCampusScreen = env.loadCampusScreen;',
-      'var loadYouScreen = env.loadYouScreen;',
-      'var loadGlobalScreen = env.loadGlobalScreen;',
-      'var loadCommunityScreen = env.loadCommunityScreen;',
-      'var loadNotifications = env.loadNotifications;',
-      'var loadChatConversations = env.loadChatConversations;',
-      'var closeYouSettings = env.closeYouSettings;',
-      'var closeGoogleAuthModal = env.closeGoogleAuthModal;',
-      'var closeResetPasswordModal = env.closeResetPasswordModal;',
-      'var showToast = env.showToast;',
-      'var clearChatCachesForUser = env.clearChatCachesForUser;',
-      'var IntersectionObserver = env.IntersectionObserver;',
-      'var setTimeout = function() { return 1; };',
-      'var clearTimeout = function() {};',
-      HELPERS,
-      LOAD_FEED,
-      SETUP_SCROLL,
-      LOAD_MORE,
-      SELECT_SUB_TAB,
-      options.useFirstNearby ? LOAD_NEARBY_FIRST : LOAD_NEARBY,
-      LIVE_PULSE,
-      RENDER_COMM,
-      OPEN_CLUSTER_MODAL,
-      SWITCH_ACCOUNT,
-      HANDLE_GOOGLE,
-      SUBMIT_ONBOARDING,
-      CHECK_ONBOARDING,
-      SUBMIT_LOGIN,
-      SUBMIT_RESET,
-      'function renderFeedCards_marker() {}',
-      RENDER,
-      LOGOUT,
-      'env._invalidateFeedFn = _invalidatePendingFeedRequests;',
-      'return { window: window, state: state, doc: document, storage: localStorage, calls: env.calls, setApi: env.setApi, switchScreenView: switchScreenView, selectSubTab: selectSubTab, loadFeedMoments: loadFeedMoments, loadMoreFeedMoments: loadMoreFeedMoments, loadNearbyScreen: loadNearbyScreen, openLivePulse: openLivePulse, renderCommunityCards: renderCommunityCards, openMomentClusterModal: openMomentClusterModal, switchUserAccount: switchUserAccount, checkOnboarding: checkOnboarding, renderFeedCards: renderFeedCards, logoutUser: logoutUser, _feedEnsureState: _feedEnsureState, _isCommunityClusterMeta: _isCommunityClusterMeta, _buildClusterLookup: _buildClusterLookup, _isCommunityAssociatedPost: _isCommunityAssociatedPost, _filterNonCommunityFeedPosts: _filterNonCommunityFeedPosts, _feedCacheOwnerId: _feedCacheOwnerId, _clearFeedLocalCaches: _clearFeedLocalCaches, _invalidateFeedSessionRequests: _invalidateFeedSessionRequests };'
-    ].join('\n')
-  );
+  const commonPrefix = [
+    'var window = env.window;',
+    'var document = env.document;',
+    'var localStorage = env.localStorage;',
+    'var sessionStorage = env.sessionStorage;',
+    'var apiRequest = env.apiRequest;',
+    'var kandidCloudinaryFeedUrl = env.kandidCloudinaryFeedUrl;',
+    'var KANDID_FEED_MAIN_MAX_WIDTH = env.KANDID_FEED_MAIN_MAX_WIDTH;',
+    'var KANDID_FEED_PIP_MAX_WIDTH = env.KANDID_FEED_PIP_MAX_WIDTH;',
+    'var escapeHtml = env.escapeHtml;',
+    'var jsAttr = env.jsAttr;',
+    'var formatTimeAgoClean = env.formatTimeAgoClean;',
+    'var updateAllMomentTimestamps = env.updateAllMomentTimestamps;',
+    'var attachCardInteractions = env.attachCardInteractions;',
+    'var switchScreen = env.switchScreen;',
+    'var loadChatConversations = env.loadChatConversations;',
+    'var closeYouSettings = env.closeYouSettings;',
+    'var closeGoogleAuthModal = env.closeGoogleAuthModal;',
+    'var closeResetPasswordModal = env.closeResetPasswordModal;',
+    'var showToast = env.showToast;',
+    'var clearChatCachesForUser = env.clearChatCachesForUser;',
+    'var IntersectionObserver = env.IntersectionObserver;',
+    'var setTimeout = env.setTimeout;',
+    'var clearTimeout = env.clearTimeout;',
+    'var confirm = function() { return true; };',
+    'function setupCameraStudio() {}',
+    'function _invalidatePendingSearch() {}',
+    'function closeChatPhotoViewer() {}',
+    'function resetReviewDestinationState() {}',
+    'function getReviewSelectedCommunity() { return (typeof state !== "undefined" && state && state._selectedReviewCommunity) ? state._selectedReviewCommunity : null; }',
+    'function closeCameraStudio() {}',
+    'function handleNewUserFeedEntry() {}',
+    'function handleNewUserFeedExit() {}',
+    'function _searchShowView() {}',
+    'function performSearch() {}',
+    'function loadSearchDiscovery() { env.followOnCalls.push("search"); return Promise.resolve(); }',
+    'function loadMemoriesScreen() {}',
+    'function loadSettingsScreen() {}',
+    'function loadBlockList() {}',
+    'function loadRecentlyDeletedScreen() {}',
+    'function loadChatNewSuggestions() {}',
+    'function closeCommunitySwitcher() {}',
+    'function playTactileFeedback() {}',
+    'function selectCampusTab(t) { state.activeCampusTab = t || "moments"; }',
+    'function openPlacePage() {}',
+    'function toggleJoinCommunity() {}',
+    'function markDailyAlertCompleted() {}',
+    'function openMomentDetail(m) { state.activeDetailMoment = m; env.openedDetails.push(m); }'
+  ];
+
+  const stateBinding = options.useRealBootState
+    ? [BOOT_INIT, 'env._liveState = state; env.state = state;']
+    : ['var state = env.state;', 'var getStoredAuthToken = env.getStoredAuthToken;'];
+
+  const factoryParts = options.includeExtendedScreens
+    ? [
+        ...commonPrefix,
+        ...stateBinding,
+        GET_ACTIVE_UID,
+        HELPERS,
+        LOAD_FEED,
+        SETUP_SCROLL,
+        LOAD_MORE,
+        SELECT_SUB_TAB,
+        LOAD_NEARBY,
+        LOAD_GLOBAL,
+        RENDER_GLOBAL,
+        SWITCH_SCREEN_VIEW,
+        LOAD_COMM,
+        'var loadCampusScreen = loadCommunityScreen;',
+        RENDER_PULSE_WIDGET,
+        LOAD_MORE_COMM,
+        TOGGLE_ALL_CAMPUS,
+        CLOSE_MOMENT_REVIEW,
+        PUBLISH_CAPTURED,
+        LIVE_PULSE,
+        CLOSE_PULSE,
+        SWITCH_COMM,
+        OPEN_CAMPUS_PAGE,
+        LOAD_COMM_DISCOVERY,
+        LOAD_AROUND_YOU,
+        RENDER_COMM,
+        OPEN_CLUSTER_MODAL,
+        CLOSE_CLUSTER_MODAL,
+        CLEAN_PROFILE_TEXT,
+        APPLY_YOU,
+        LOAD_YOU_JOURNAL,
+        LOAD_YOU_AND_PROGRESS,
+        LOAD_MY_MOMENTS_AND_RENDERERS,
+        FIND_CACHED_MOMENT,
+        OPEN_DETAIL_MODAL,
+        DELETE_CURRENT,
+        DELETE_PERSPECTIVE,
+        CLOSE_DETAIL,
+        LOAD_CONN_REQS,
+        UPDATE_PENDING_REQS,
+        options.trackFollowOnCalls ? 'var loadNotifications = env.loadNotifications;' : LOAD_NOTIFICATIONS,
+        SWITCH_ACCOUNT,
+        HANDLE_GOOGLE,
+        SUBMIT_ONBOARDING,
+        CHECK_ONBOARDING,
+        SUBMIT_LOGIN,
+        SUBMIT_RESET,
+        'function renderFeedCards_marker() {}',
+        RENDER,
+        LOGOUT,
+        'async function runBootListener1() {\n' + BOOT_LISTENER1_BODY + '\n}',
+        'env._invalidateFeedFn = _invalidatePendingFeedRequests;',
+        'return { window: window, state: state, doc: document, storage: localStorage, sessionStorage: sessionStorage, calls: env.calls, toasts: env.toasts, openedDetails: env.openedDetails, followOnCalls: env.followOnCalls, timers: env.timers, setApi: env.setApi, getActiveUserId: getActiveUserId, getStoredAuthToken: getStoredAuthToken, switchScreenView: switchScreenView, selectSubTab: selectSubTab, loadFeedMoments: loadFeedMoments, loadMoreFeedMoments: loadMoreFeedMoments, loadNearbyScreen: loadNearbyScreen, loadGlobalScreen: loadGlobalScreen, renderGlobalCards: renderGlobalCards, loadCommunityScreen: loadCommunityScreen, loadCampusScreen: loadCampusScreen, loadMoreCampusMoments: loadMoreCampusMoments, toggleAllCampusMomentsView: toggleAllCampusMomentsView, publishCapturedMoment: publishCapturedMoment, handleDeleteCurrentMoment: handleDeleteCurrentMoment, handleDeletePerspectiveMoment: handleDeletePerspectiveMoment, switchCommunity: switchCommunity, openCampusPage: openCampusPage, loadMoreAroundYou: loadMoreAroundYou, openLivePulse: openLivePulse, closeLivePulse: closeLivePulse, handleLivePulseBack: handleLivePulseBack, renderCommunityCards: renderCommunityCards, openMomentClusterModal: openMomentClusterModal, closeMomentClusterModal: closeMomentClusterModal, loadYouScreen: loadYouScreen, loadYouJournalThumbnails: loadYouJournalThumbnails, loadProgressScreen: loadProgressScreen, loadMyMoments: loadMyMoments, findCachedMomentById: findCachedMomentById, openMomentDetailModal: openMomentDetailModal, closeMomentDetail: closeMomentDetail, loadConnectionRequests: loadConnectionRequests, updatePendingRequestsUI: updatePendingRequestsUI, loadNotifications: loadNotifications, switchUserAccount: switchUserAccount, submitUserLogin: window.submitUserLogin, handleGoogleCredentialResponse: window.handleGoogleCredentialResponse, submitFinalOnboarding: window.submitFinalOnboarding, submitResetPassword: window.submitResetPassword, checkOnboarding: checkOnboarding, runBootListener1: runBootListener1, renderFeedCards: renderFeedCards, logoutUser: logoutUser, _feedEnsureState: _feedEnsureState, _isCommunityClusterMeta: _isCommunityClusterMeta, _buildClusterLookup: _buildClusterLookup, _isCommunityAssociatedPost: _isCommunityAssociatedPost, _filterNonCommunityFeedPosts: _filterNonCommunityFeedPosts, _feedCacheOwnerId: _feedCacheOwnerId, _hasActiveAuthToken: _hasActiveAuthToken, _getActiveAuthTokenValue: _getActiveAuthTokenValue, _syncFeedSessionOwner: _syncFeedSessionOwner, _getFeedSessionEpoch: _getFeedSessionEpoch, _isBootAuthAttemptCurrent: _isBootAuthAttemptCurrent, _settleBootAuthAttempt: _settleBootAuthAttempt, _createBootAuthAttempt: _createBootAuthAttempt, _isCommunityStreamVisible: _isCommunityStreamVisible, _isVisibleCommunityRequestCurrent: _isVisibleCommunityRequestCurrent, _isBackgroundCommunityRequestCurrent: _isBackgroundCommunityRequestCurrent, _hasActiveVisibleCommunityLoad: _hasActiveVisibleCommunityLoad, _isCommunityWriterCurrent: _isCommunityWriterCurrent, _releaseCommunityUiControls: _releaseCommunityUiControls, _renderCommunityStateToDom: _renderCommunityStateToDom, _clearFeedLocalCaches: _clearFeedLocalCaches, _invalidatePendingFeedRequests: _invalidatePendingFeedRequests, _invalidateFeedSessionRequests: _invalidateFeedSessionRequests, _nextScopedChannelGen: _nextScopedChannelGen, _getScopedChannelGen: _getScopedChannelGen, _beginScopedAsyncRequest: _beginScopedAsyncRequest, _isScopedAsyncRequestCurrent: _isScopedAsyncRequestCurrent };'
+      ]
+    : [
+        'var window = env.window;',
+        'var document = env.document;',
+        'var localStorage = env.localStorage;',
+        'var sessionStorage = env.sessionStorage;',
+        'var apiRequest = env.apiRequest;',
+        ...stateBinding,
+        GET_ACTIVE_UID,
+        'var kandidCloudinaryFeedUrl = env.kandidCloudinaryFeedUrl;',
+        'var KANDID_FEED_MAIN_MAX_WIDTH = env.KANDID_FEED_MAIN_MAX_WIDTH;',
+        'var KANDID_FEED_PIP_MAX_WIDTH = env.KANDID_FEED_PIP_MAX_WIDTH;',
+        'var escapeHtml = env.escapeHtml;',
+        'var jsAttr = env.jsAttr;',
+        'var formatTimeAgoClean = env.formatTimeAgoClean;',
+        'var updateAllMomentTimestamps = env.updateAllMomentTimestamps;',
+        'var attachCardInteractions = env.attachCardInteractions;',
+        'var switchScreenView = env.switchScreenView;',
+        'var switchScreen = env.switchScreen;',
+        'var loadCampusScreen = env.loadCampusScreen;',
+        'var loadYouScreen = env.loadYouScreen;',
+        'var loadGlobalScreen = env.loadGlobalScreen;',
+        'var loadCommunityScreen = env.loadCommunityScreen;',
+        'var loadNotifications = env.loadNotifications;',
+        'var loadChatConversations = env.loadChatConversations;',
+        'var closeYouSettings = env.closeYouSettings;',
+        'var closeGoogleAuthModal = env.closeGoogleAuthModal;',
+        'var closeResetPasswordModal = env.closeResetPasswordModal;',
+        'var showToast = env.showToast;',
+        'var clearChatCachesForUser = env.clearChatCachesForUser;',
+        'var IntersectionObserver = env.IntersectionObserver;',
+        'var setTimeout = env.setTimeout;',
+        'var clearTimeout = env.clearTimeout;',
+        HELPERS,
+        LOAD_FEED,
+        SETUP_SCROLL,
+        LOAD_MORE,
+        SELECT_SUB_TAB,
+        options.useFirstNearby ? LOAD_NEARBY_FIRST : LOAD_NEARBY,
+        LIVE_PULSE,
+        RENDER_COMM,
+        OPEN_CLUSTER_MODAL,
+        SWITCH_ACCOUNT,
+        HANDLE_GOOGLE,
+        SUBMIT_ONBOARDING,
+        CHECK_ONBOARDING,
+        SUBMIT_LOGIN,
+        SUBMIT_RESET,
+        'function renderFeedCards_marker() {}',
+        RENDER,
+        LOGOUT,
+        'env._invalidateFeedFn = _invalidatePendingFeedRequests;',
+        'return { window: window, state: state, doc: document, storage: localStorage, sessionStorage: sessionStorage, calls: env.calls, timers: env.timers, setApi: env.setApi, getActiveUserId: getActiveUserId, getStoredAuthToken: getStoredAuthToken, switchScreenView: switchScreenView, selectSubTab: selectSubTab, loadFeedMoments: loadFeedMoments, loadMoreFeedMoments: loadMoreFeedMoments, loadNearbyScreen: loadNearbyScreen, openLivePulse: openLivePulse, renderCommunityCards: renderCommunityCards, openMomentClusterModal: openMomentClusterModal, switchUserAccount: switchUserAccount, checkOnboarding: checkOnboarding, renderFeedCards: renderFeedCards, logoutUser: logoutUser, _feedEnsureState: _feedEnsureState, _isCommunityClusterMeta: _isCommunityClusterMeta, _buildClusterLookup: _buildClusterLookup, _isCommunityAssociatedPost: _isCommunityAssociatedPost, _filterNonCommunityFeedPosts: _filterNonCommunityFeedPosts, _feedCacheOwnerId: _feedCacheOwnerId, _hasActiveAuthToken: _hasActiveAuthToken, _syncFeedSessionOwner: _syncFeedSessionOwner, _clearFeedLocalCaches: _clearFeedLocalCaches, _invalidateFeedSessionRequests: _invalidateFeedSessionRequests };'
+      ];
+
+  const factory = new Function('env', factoryParts.join('\n'));
 
   return factory(env);
 }
@@ -1486,6 +1719,7 @@ function makeSandbox(initialCircle, opts) {
       const s = makeSandbox(initialCircle, opts);
       s.state.currentUser = userId ? { id: userId } : null;
       s.state.token = token || null;
+      s.state._activeFeedSessionOwnerKey = userId ? ('user:' + userId) : (token ? 'auth_pending' : 'anon');
       if (token) s.storage.setItem('kandid_token', token);
       if (userId) s.storage.setItem('kandid_user', JSON.stringify({ id: userId }));
       const pending = [];
@@ -1820,6 +2054,1617 @@ function makeSandbox(initialCircle, opts) {
     };
   }
 
+  // Scenarios I - L: M-1 / M-2 Non-Feed Async, You Loaders (Y1-Y3), Connection Requests, Modals, Campus/Pulse/Community Exact Match, and Bucket Isolation
+  {
+    const flushMicrotasks = async (n = 8) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
+
+    function makeDeferredExt(initialCircle, userId, token) {
+      const s = makeSandbox(initialCircle, { includeExtendedScreens: true });
+      s.state.currentUser = userId ? { id: userId, name: userId === 'u_alice' ? 'Alice' : 'Bob', handle: userId === 'u_alice' ? 'alice' : 'bob', campus: userId === 'u_alice' ? 'Alice Campus' : 'Bob Campus' } : null;
+      s.state.token = token || null;
+      s.state._activeFeedSessionOwnerKey = userId ? ('user:' + userId) : (token ? 'auth_pending' : 'anon');
+      if (token) s.storage.setItem('kandid_token', token);
+      if (userId) {
+        s.storage.setItem('kandid_user', JSON.stringify(s.state.currentUser));
+        s.storage.setItem('kandid_active_uid', userId);
+      }
+      const pending = [];
+      s.setApi((url, reqOpts) => new Promise(resolve => pending.push({ url, reqOpts, resolve })));
+      return { s, pending };
+    }
+
+    function transitionSessionToBob(envObj, opts) {
+      const o = opts || {};
+      envObj.s.logoutUser();
+      envObj.s.state.currentUser = { id: 'u_bob', name: 'Bob', handle: 'bob', campus: o.campus || 'Bob Campus' };
+      envObj.s.state.token = 'tok_bob';
+      envObj.s.storage.setItem('kandid_token', 'tok_bob');
+      envObj.s.storage.setItem('kandid_user', JSON.stringify(envObj.s.state.currentUser));
+      envObj.s.storage.setItem('kandid_active_uid', 'u_bob');
+    }
+
+    // ---------------- SCENARIO I: You Screen, Y1-Y3, and Standalone Connection Requests (Test 19) ----------------
+    // I1: loadYouScreen /api/me -> /api/user/profile fallback -> transition to Bob -> delayed Alice fallback rejected
+    const iYou = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pYouAlice = iYou.s.loadYouScreen();
+    await flushMicrotasks();
+    iYou.pending[0].resolve({ success: false }); // trigger /api/user/profile fallback
+    await flushMicrotasks();
+    transitionSessionToBob(iYou);
+    iYou.pending[1].resolve({
+      success: true,
+      user: { id: 'u_alice', name: 'Alice Leaked', handle: 'alice_leaked', campus: 'Alice Campus', pending_requests_count: 9 }
+    });
+    await pYouAlice;
+    const iYouAfterStaleFallback = {
+      uid: iYou.s.state.currentUser && iYou.s.state.currentUser.id,
+      activeUidStorage: iYou.s.storage.getItem('kandid_active_uid'),
+      profileName: iYou.s.doc.getElementById('youProfileName').textContent,
+      pendingCount: iYou.s.state.pendingRequestsCount
+    };
+
+    // I2: loadYouScreen resolves /api/me for Alice (kicking off background /api/friend/requests & loadMyMoments), then switches to Bob -> neither callback nor subsequent subloaders leak
+    const iYouMid = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pYouMid = iYouMid.s.loadYouScreen();
+    await flushMicrotasks();
+    iYouMid.pending[0].resolve({
+      success: true,
+      user: { id: 'u_alice', name: 'Alice', handle: 'alice', campus: 'Alice Campus', pending_requests_count: 4 }
+    });
+    await flushMicrotasks();
+    // pending[1] is background /api/friend/requests, pending[2] is loadMyMoments (/api/me/moments)
+    const midUrls = iYouMid.pending.map(p => p.url);
+    transitionSessionToBob(iYouMid);
+    iYouMid.pending[1].resolve({ success: true, requests: [{ id: 'req_a1' }, { id: 'req_a2' }, { id: 'req_a3' }, { id: 'req_a4' }] });
+    iYouMid.pending[2].resolve({ success: true, moments: [{ id: 'alice_mid_m1', main_img: 'a.jpg', campus: 'Alice Campus' }] });
+    await pYouMid;
+    const callsAfterMid = iYouMid.pending.map(p => p.url);
+    const iYouMidState = {
+      initialUrls: midUrls,
+      callsAfterTransition: callsAfterMid,
+      didNotCallMemoriesOrProgress: !callsAfterMid.includes('/api/me/memories') && !callsAfterMid.includes('/api/me/progress'),
+      pendingCountAfterStaleReq: iYouMid.s.state.pendingRequestsCount,
+      momentsChildCount: iYouMid.s.doc.getElementById('youMomentsHorizontalContainer').children.length
+    };
+
+    // Y1: Standalone loadMyMoments() Alice -> Bob -> stale rejected, Bob positive control renders
+    const y1 = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pY1Alice = y1.s.loadMyMoments();
+    await flushMicrotasks();
+    transitionSessionToBob(y1);
+    y1.pending[0].resolve({
+      success: true,
+      moments: [{ id: 'alice_my_1', main_img: 'a.jpg', campus: 'ALICE_SECRET_CAMPUS' }]
+    });
+    await pY1Alice;
+    const y1AfterStaleHtml = y1.s.doc.getElementById('youMomentsHorizontalContainer').children.map(c => c.innerHTML).join('|');
+    const y1GridAfterStaleHtml = y1.s.doc.getElementById('youMomentsGrid').children.map(c => c.innerHTML).join('|');
+    const pY1Bob = y1.s.loadMyMoments();
+    await flushMicrotasks();
+    y1.pending[1].resolve({
+      success: true,
+      moments: [{ id: 'bob_my_1', main_img: 'b.jpg', campus: 'BOB_POSITIVE_CAMPUS' }]
+    });
+    await pY1Bob;
+    const y1BobHtml = y1.s.doc.getElementById('youMomentsHorizontalContainer').children.map(c => c.innerHTML).join('|');
+    const y1BobGridHtml = y1.s.doc.getElementById('youMomentsGrid').children.map(c => c.innerHTML).join('|');
+
+    // Y2: Standalone loadYouJournalThumbnails() Alice -> Bob -> stale rejected (both populated and empty fallback), Bob positive control renders
+    const y2 = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    y2.s.state.myMoments = [{ id: 'alice_fallback_mem', main_img: 'https://cdn.test/alice_mem.jpg' }];
+    const pY2Alice = y2.s.loadYouJournalThumbnails();
+    await flushMicrotasks();
+    transitionSessionToBob(y2);
+    y2.pending[0].resolve({
+      success: true,
+      memories: [{ id: 'mem_alice_secret', main_img: 'https://cdn.test/alice_secret_journal.jpg' }]
+    });
+    await pY2Alice;
+    const y2ChildrenAfterStale = y2.s.doc.getElementById('youJournalThumbnailsStrip').children.length;
+    const y2HtmlAfterStale = y2.s.doc.getElementById('youJournalThumbnailsStrip').innerHTML;
+    const pY2Bob = y2.s.loadYouJournalThumbnails();
+    await flushMicrotasks();
+    y2.pending[1].resolve({
+      success: true,
+      memories: [{ id: 'mem_bob_ok', main_img: 'https://cdn.test/bob_journal.jpg' }]
+    });
+    await pY2Bob;
+    const y2BobHtml = y2.s.doc.getElementById('youJournalThumbnailsStrip').children.map(c => c.innerHTML).join('|');
+
+    // Y3: Standalone loadProgressScreen() Alice -> Bob -> stale rejected, Bob positive control renders
+    const y3 = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    y3.s.doc.getElementById('youXpSnippet').textContent = '0 XP';
+    const pY3Alice = y3.s.loadProgressScreen();
+    await flushMicrotasks();
+    transitionSessionToBob(y3);
+    y3.s.doc.getElementById('youXpSnippet').textContent = '0 XP';
+    y3.pending[0].resolve({
+      success: true,
+      xp: 9999,
+      quests: { moment_captured: true },
+      history: [{ amount: 9999, reason: 'Alice Secret Quest' }]
+    });
+    await pY3Alice;
+    const y3AfterStale = {
+      youXp: y3.s.doc.getElementById('youXpSnippet').textContent,
+      progressXp: y3.s.doc.getElementById('progressXpTxt').textContent,
+      historyLen: y3.s.doc.getElementById('progressHistoryList').children.length
+    };
+    const pY3Bob = y3.s.loadProgressScreen();
+    await flushMicrotasks();
+    y3.pending[1].resolve({
+      success: true,
+      xp: 100,
+      quests: { moment_captured: true },
+      history: [{ amount: 100, reason: 'Bob First Moment' }]
+    });
+    await pY3Bob;
+    const y3Bob = {
+      youXp: y3.s.doc.getElementById('youXpSnippet').textContent,
+      progressLevel: y3.s.doc.getElementById('progressLevelTxt').textContent,
+      historyHtml: y3.s.doc.getElementById('progressHistoryList').children.map(c => c.innerHTML).join('|')
+    };
+
+    // Standalone loadConnectionRequests() + loadNotifications() + overlapping + action click stale protection
+    const cr = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pCrAlice = cr.s.loadConnectionRequests();
+    await flushMicrotasks();
+    transitionSessionToBob(cr);
+    cr.pending[0].resolve({
+      success: true,
+      requests: [{ id: 'req_alice_1', name: 'Alice Caller', handle: 'alice_caller', campus: 'North City' }]
+    });
+    await pCrAlice;
+    const crAfterStaleSession = {
+      pendingCount: cr.s.state.pendingRequestsCount,
+      secDisplay: cr.s.doc.getElementById('notificationsRequestsSection').style.display || '',
+      containerCount: cr.s.doc.getElementById('notificationsRequestsContainer').children.length
+    };
+
+    // Same-user overlapping via loadNotifications() + direct loadConnectionRequests()
+    const pCrViaNotif = cr.s.loadNotifications();
+    await flushMicrotasks();
+    const pCrDirectNewer = cr.s.loadConnectionRequests();
+    await flushMicrotasks();
+    // Resolve newer direct call FIRST, then older call from loadNotifications()
+    cr.pending[2].resolve({
+      success: true,
+      requests: [{ id: 'req_bob_fresh', name: 'Bob Fresh', handle: 'bob_fresh', campus: 'Bob Campus' }]
+    });
+    await pCrDirectNewer;
+    cr.pending[1].resolve({
+      success: true,
+      requests: [{ id: 'req_bob_stale', name: 'Bob Stale', handle: 'bob_stale', campus: 'Old Campus' }]
+    });
+    await flushMicrotasks();
+    // Finish /api/notifications call spawned after loadConnectionRequests() in pCrViaNotif
+    const notifReq = cr.pending.find(p => p.url === '/api/notifications');
+    if (notifReq) notifReq.resolve({ notifications: [], unreadCount: 0 });
+    await pCrViaNotif;
+    const crRenderedHtml = cr.s.doc.getElementById('notificationsRequestsContainer').children.map(c => c.innerHTML).join('|');
+    const crFreshCount = cr.s.state.pendingRequestsCount;
+
+    // Stale Accept button click when user logs out while POST /api/friend/accept is in flight
+    const firstItem = cr.s.doc.getElementById('notificationsRequestsContainer').children[0];
+    const acceptBtn = firstItem && firstItem.querySelector('.accept-btn');
+    const pAccept = acceptBtn._listeners.click[0]({ stopPropagation() {} });
+    await flushMicrotasks();
+    // Transition away from Bob -> logout and switch back to Alice
+    cr.s.logoutUser();
+    cr.s.state.currentUser = { id: 'u_alice', name: 'Alice', handle: 'alice', campus: 'Alice Campus' };
+    cr.s.state.token = 'tok_alice';
+    cr.s.storage.setItem('kandid_token', 'tok_alice');
+    cr.s.storage.setItem('kandid_user', JSON.stringify(cr.s.state.currentUser));
+    cr.s.storage.setItem('kandid_active_uid', 'u_alice');
+    const acceptReq = cr.pending.find(p => p.url === '/api/friend/accept');
+    if (acceptReq) acceptReq.resolve({ success: true });
+    await pAccept;
+    const acceptDidNotReloadForBob = !cr.pending.slice(cr.pending.indexOf(acceptReq) + 1).some(p => p.url === '/api/friend/requests');
+
+    out.scenarioI = {
+      iYouAfterStaleFallback,
+      iYouMidState,
+      y1AfterStaleHtml,
+      y1GridAfterStaleHtml,
+      y1BobHtml,
+      y1BobGridHtml,
+      y2ChildrenAfterStale,
+      y2HtmlAfterStale,
+      y2BobHtml,
+      y3AfterStale,
+      y3Bob,
+      crAfterStaleSession,
+      crRenderedHtml,
+      crFreshCount,
+      acceptDidNotReloadForBob
+    };
+
+    // ---------------- SCENARIO J: Detail Modal, Cluster Modal (all 3 awaits), Campus Page + Callbacks, Live Pulse, Global Feed (Test 20) ----------------
+    // J1: openMomentDetailModal session transition, closeMomentDetail, AND isolated snippet fallback
+    const jm = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    jm.s.openMomentDetailModal('m_shared_1');
+    await flushMicrotasks();
+    transitionSessionToBob(jm);
+    // Bob requests the SAME moment ID immediately -> must NOT be blocked by Alice's stale _momentDetailInflight!
+    jm.s.openMomentDetailModal('m_shared_1');
+    await flushMicrotasks();
+    const bobIssuedSecondRequest = jm.pending.length === 2;
+    // Delayed Alice resolves first -> rejected
+    jm.pending[0].resolve({ success: true, moment: { id: 'm_shared_1', caption: 'ALICE_SECRET_CAPTION', main_img: 'a.jpg', pip_img: 'b.jpg' } });
+    await flushMicrotasks();
+    const afterAliceDetail = {
+      activeDetailId: jm.s.state.activeDetailMoment && jm.s.state.activeDetailMoment.id,
+      cachedAlice: Boolean(jm.s.state.momentCache && jm.s.state.momentCache.m_shared_1),
+      openedCount: jm.s.openedDetails.length
+    };
+    // Bob's legitimate response resolves
+    jm.pending[1].resolve({ success: true, moment: { id: 'm_shared_1', caption: 'BOB_LEGIT_CAPTION', main_img: 'b.jpg', pip_img: 'b2.jpg' } });
+    await flushMicrotasks();
+    const afterBobDetail = {
+      caption: jm.s.state.activeDetailMoment && jm.s.state.activeDetailMoment.caption,
+      cachedCaption: jm.s.state.momentCache && jm.s.state.momentCache.m_shared_1 && jm.s.state.momentCache.m_shared_1.caption
+    };
+    // closeMomentDetail mid-flight rejects in-flight detail response
+    jm.s.openMomentDetailModal('m_closed_mid');
+    await flushMicrotasks();
+    jm.s.closeMomentDetail();
+    jm.pending[2].resolve({ success: true, moment: { id: 'm_closed_mid', caption: 'SHOULD_NOT_OPEN', main_img: 'x.jpg' } });
+    await flushMicrotasks();
+    const detailClosedMidRejected = jm.s.state.activeDetailMoment === null && !(jm.s.state.momentCache && jm.s.state.momentCache.m_closed_mid);
+
+    // Isolated snippet test (exact test_reaction_notification_click_frontend pattern WITHOUT HELPERS) verifies non-permissive fallback
+    const isoState = { currentUser: { id: 'u_alice' }, token: 'tok_alice', _feedSessionEpoch: 1, momentCache: {} };
+    const isoPending = [];
+    const isoOpened = [];
+    const isoEnv = {
+      window: {},
+      state: isoState,
+      apiRequest: (url) => new Promise(resolve => isoPending.push({ url, resolve })),
+      findCachedMomentById: () => null,
+      openMomentDetail: (m) => isoOpened.push(m),
+      switchScreenView: () => {},
+      showToast: () => {}
+    };
+    const isoFn = new Function('env', [
+      'var window = env.window, state = env.state, apiRequest = env.apiRequest, findCachedMomentById = env.findCachedMomentById, openMomentDetail = env.openMomentDetail, switchScreenView = env.switchScreenView, showToast = env.showToast;',
+      OPEN_DETAIL_MODAL,
+      'return { openMomentDetailModal: openMomentDetailModal };'
+    ].join('\n'))(isoEnv);
+    isoFn.openMomentDetailModal('m_iso_1');
+    isoState.currentUser = { id: 'u_bob' };
+    isoState.token = 'tok_bob';
+    isoState._feedSessionEpoch = 2;
+    isoPending[0].resolve({ success: true, moment: { id: 'm_iso_1', caption: 'ALICE_ISO_SECRET' } });
+    await flushMicrotasks();
+    const isolatedFallbackRejected = isoOpened.length === 0 && !isoState.momentCache.m_iso_1;
+
+    // J2: openMomentClusterModal across all 3 await boundaries + closeMomentClusterModal + positive control
+    // Await 1 (/api/cluster/:id) -> transition to Bob -> rejected + no /eligibility fallback call
+    const cm1 = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pCm1 = cm1.s.openMomentClusterModal('cls_alice_1', 'm_a1');
+    await flushMicrotasks();
+    transitionSessionToBob(cm1);
+    cm1.pending[0].resolve({
+      success: true,
+      cluster: { id: 'cls_alice_1', cluster_type: 'community', community_id: 'comm_alice', perspectives_count: 1, primary_moment: { author_handle: 'alice', caption: 'Alice 1' }, perspectives: [] }
+    });
+    await pCm1;
+    const cm1RejectedAll = cm1.s.state.currentViewingCluster === null && cm1.pending.length === 1 && !cm1.s.state.clusterMetadataById.cls_alice_1;
+
+    // Await 2 (/api/moment/:id/eligibility) -> transition to Bob -> stops before 3rd await (/api/cluster/:eligId)
+    const cm2 = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pCm2 = cm2.s.openMomentClusterModal('', 'm_elig_2');
+    await flushMicrotasks();
+    transitionSessionToBob(cm2);
+    cm2.pending[0].resolve({ success: true, cluster_id: 'cls_from_elig_2' });
+    await pCm2;
+    const cm2StoppedBeforeThirdAwait = cm2.pending.length === 1 && cm2.s.state.currentViewingCluster === null;
+
+    // Await 3 (/api/cluster/:eligId) -> eligibility passes while Alice active -> transition to Bob before 3rd await resolves -> rejected
+    const cm3 = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pCm3 = cm3.s.openMomentClusterModal('', 'm_elig_3');
+    await flushMicrotasks();
+    cm3.pending[0].resolve({ success: true, cluster_id: 'cls_from_elig_3' });
+    await flushMicrotasks();
+    transitionSessionToBob(cm3);
+    cm3.pending[1].resolve({
+      success: true,
+      cluster: { id: 'cls_from_elig_3', cluster_type: 'context', originating_context: 'Alice Late', perspectives_count: 1, primary_moment: { author_handle: 'alice' }, perspectives: [{ id: 'p3', author_handle: 'alice', main_img: 'a.jpg' }] }
+    });
+    await pCm3;
+    const cm3ThirdAwaitRejected = cm3.pending.length === 2 && cm3.s.state.currentViewingCluster === null && !cm3.s.state.clusterMetadataById.cls_from_elig_3;
+
+    // Close mid-flight + Positive control for Bob
+    const pCmClose = cm3.s.openMomentClusterModal('cls_bob_closed');
+    await flushMicrotasks();
+    cm3.s.closeMomentClusterModal();
+    cm3.pending[2].resolve({
+      success: true,
+      cluster: { id: 'cls_bob_closed', cluster_type: 'context', perspectives_count: 0, perspectives: [] }
+    });
+    await pCmClose;
+    const cmCloseMidRejected = cm3.s.state.currentViewingCluster === null;
+
+    const pCmBobOk = cm3.s.openMomentClusterModal('cls_bob_ok');
+    await flushMicrotasks();
+    cm3.pending[3].resolve({
+      success: true,
+      cluster: {
+        id: 'cls_bob_ok',
+        cluster_type: 'context',
+        originating_context: 'Bob Sunset Walk',
+        perspectives_count: 1,
+        primary_moment: { author_handle: 'bob', main_img: 'b.jpg', caption: 'Bob primary' },
+        perspectives: [{ id: 'bp1', user_id: 'u_bob', author_handle: 'bob_persp', main_img: 'bp.jpg', caption: 'Bob angle' }]
+      }
+    });
+    await pCmBobOk;
+    const cmBobOk = {
+      clusterId: cm3.s.state.currentViewingCluster && cm3.s.state.currentViewingCluster.id,
+      perspHtml: cm3.s.doc.getElementById('momentClusterPerspectivesList').children.map(c => c.innerHTML).join('|')
+    };
+
+    // J3: openCampusPage initial + /context & /return-context callbacks across switch A -> B & session transition
+    const cp = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pCpAlpha = cp.s.openCampusPage('Alpha Hub');
+    await flushMicrotasks();
+    const pCpBeta = cp.s.openCampusPage('Beta Hub');
+    await flushMicrotasks();
+    // Resolve Beta FIRST
+    cp.pending[1].resolve({
+      success: true,
+      campus: { id: 'comm_beta', name: 'Beta Hub', tag: 'TECH', location: 'BLR', is_joined: true },
+      areas: [],
+      moments: [{ id: 'm_beta_1', primary_community_id: 'comm_beta', community_name: 'Beta Hub', main_img: 'b.jpg', pip_img: 'p.jpg' }],
+      collective_memories: [],
+      people: []
+    });
+    await pCpBeta;
+    // Now delayed Alpha detail settles -> must NOT clobber Beta!
+    cp.pending[0].resolve({
+      success: true,
+      campus: { id: 'comm_alpha', name: 'Alpha Hub', tag: 'ART', location: 'DEL' },
+      areas: [],
+      moments: [{ id: 'm_alpha_stale', primary_community_id: 'comm_alpha', main_img: 'a.jpg', pip_img: 'p.jpg' }]
+    });
+    await pCpAlpha;
+    const cpAfterStaleDetail = {
+      activeCommId: cp.s.state.activeCommunityId,
+      activeCommName: cp.s.state.activeCommunity,
+      headerTitle: cp.s.doc.getElementById('headerCampusTitle').textContent
+    };
+
+    // Context & return-context callback isolation across A -> B
+    const cpCb = makeDeferredExt('foryou', 'u_bob', 'tok_bob');
+    const pCp1 = cpCb.s.openCampusPage('Alpha Hub');
+    await flushMicrotasks();
+    cpCb.pending[0].resolve({
+      success: true,
+      campus: { id: 'comm_alpha', name: 'Alpha Hub', location: 'DEL', is_joined: true },
+      moments: []
+    });
+    await pCp1;
+    // Now Alpha spawned pending[1] (/context) and pending[2] (/return-context). Switch to Beta Hub!
+    const pCp2 = cpCb.s.openCampusPage('Beta Hub');
+    await flushMicrotasks();
+    cpCb.pending[3].resolve({
+      success: true,
+      campus: { id: 'comm_beta', name: 'Beta Hub', location: 'BLR', is_joined: true },
+      moments: []
+    });
+    await pCp2;
+    // Reset Beta headline & status to sentinel, then resolve Beta context (pending[4],[5]) AND stale Alpha callbacks (pending[1],[2]) OUT OF ORDER!
+    cpCb.pending[4].resolve({ success: true, community_id: 'comm_beta', membership_status: 'member', is_member: true, participation: { moments_contributed: 7 } });
+    cpCb.pending[5].resolve({ success: true, community_id: 'comm_beta', calm_headline: 'Beta calm headline' });
+    await flushMicrotasks();
+    cpCb.pending[1].resolve({ success: true, community_id: 'comm_alpha', membership_status: 'owner', is_member: true, participation: { moments_contributed: 99 } });
+    cpCb.pending[2].resolve({ success: true, community_id: 'comm_alpha', calm_headline: 'ALPHA STALE HEADLINE' });
+    await flushMicrotasks();
+    const cpCallbackResult = {
+      status: cpCb.s.doc.getElementById('campusPageConnectionStatus').textContent,
+      contributed: cpCb.s.doc.getElementById('campusPageContributedCount').textContent,
+      headline: cpCb.s.doc.getElementById('campusPageReturnContextHeadline').textContent
+    };
+
+    // J4: openLivePulse screen-leave / session transition + closeLivePulse + positive control
+    const lp = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    const pLp1 = lp.s.openLivePulse('Alpha Hub');
+    await flushMicrotasks();
+    lp.s.switchScreenView('feed');
+    lp.pending[0].resolve({
+      success: true,
+      community: { id: 'comm_alpha', name: 'Alpha Hub', location: 'DEL', active_count: 5 },
+      moments: [{ id: 'pulse_stale_1', primary_community_id: 'comm_alpha', main_img: 'a.jpg', pip_img: 'p.jpg' }]
+    });
+    await pLp1;
+    const lpAfterLeaveLen = lp.s.doc.getElementById('livePulseMomentsContainer').children.length;
+
+    const pLpBob = lp.s.openLivePulse('Beta Hub');
+    await flushMicrotasks();
+    lp.pending[1].resolve({
+      success: true,
+      community: { id: 'comm_beta', name: 'Beta Hub', location: 'BLR', active_count: 2 },
+      moments: [{ id: 'pulse_bob_ok', primary_community_id: 'comm_beta', community_name: 'Beta Hub', main_img: 'b.jpg', pip_img: 'p.jpg' }]
+    });
+    await pLpBob;
+    const lpBobIds = lp.s.doc.getElementById('livePulseMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    // J5: loadGlobalScreen rapid region filter race, sub-tab leave, session transition
+    const gf = makeDeferredExt('global', 'u_alice', 'tok_alice');
+    const pGfSlow = gf.s.loadGlobalScreen('europe');
+    await flushMicrotasks();
+    const pGfFast = gf.s.loadGlobalScreen('asia');
+    await flushMicrotasks();
+    gf.pending[1].resolve({ success: true, moments: [{ id: 'asia_ok_1', main_img: 'a.jpg', pip_img: 'p.jpg' }] });
+    await pGfFast;
+    gf.pending[0].resolve({ success: true, moments: [{ id: 'europe_stale_1', main_img: 'e.jpg', pip_img: 'p.jpg' }] });
+    await pGfSlow;
+    const gfRegionRaceIds = gf.s.doc.getElementById('globalMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    // Leave global tab before response
+    const pGfLeave = gf.s.loadGlobalScreen('all');
+    await flushMicrotasks();
+    gf.s.selectSubTab('foryou');
+    gf.pending[2].resolve({ success: true, moments: [{ id: 'global_after_leave', main_img: 'g.jpg', pip_img: 'p.jpg' }] });
+    await pGfLeave;
+    const gfAfterTabLeaveIds = gf.s.doc.getElementById('globalMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    // Session transition on global tab
+    gf.s.state.activeCircle = 'global';
+    const pGfSess = gf.s.loadGlobalScreen('all');
+    await flushMicrotasks();
+    transitionSessionToBob(gf);
+    gf.s.state.activeCircle = 'global';
+    gf.pending[4].resolve({ success: true, moments: [{ id: 'alice_global_stale', main_img: 'a.jpg', pip_img: 'p.jpg' }] });
+    await pGfSess;
+    const gfAfterSessionIds = gf.s.doc.getElementById('globalMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    out.scenarioJ = {
+      bobIssuedSecondRequest,
+      afterAliceDetail,
+      afterBobDetail,
+      detailClosedMidRejected,
+      isolatedFallbackRejected,
+      cm1RejectedAll,
+      cm2StoppedBeforeThirdAwait,
+      cm3ThirdAwaitRejected,
+      cmCloseMidRejected,
+      cmBobOk,
+      cpAfterStaleDetail,
+      cpCallbackResult,
+      lpAfterLeaveLen,
+      lpBobIds,
+      gfRegionRaceIds,
+      gfAfterTabLeaveIds,
+      gfAfterSessionIds
+    };
+
+    // ---------------- SCENARIO K: Exact Community Matching, loadCommunityScreen, loadMoreCampusMoments & loadMoreAroundYou (Test 21) ----------------
+    const ck = makeDeferredExt('community', 'u_alice', 'tok_alice');
+    ck.s.state.activeCommunityId = 'comm_a';
+    ck.s.state.activeCommunity = 'Alpha';
+    const pCommA = ck.s.loadCommunityScreen();
+    await flushMicrotasks();
+    const callsBeforeSwitch = ck.pending.length;
+    // User switches Community A -> Community B via switchCommunity (must NOT trigger duplicate loadCommunityScreen!)
+    ck.s.switchCommunity('comm_b', 'Beta');
+    await flushMicrotasks();
+    const publicFeedRequestsFromSwitch = ck.pending.slice(callsBeforeSwitch).filter(p => p.url.startsWith('/api/community/public-feed')).length;
+
+    // Resolve stale A's detail (pending[0]) and stale A's public-feed (pending[1]) AFTER switching to B -> BOTH rejected!
+    ck.pending[0].resolve({ success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+    ck.pending[1].resolve({
+      success: true,
+      moments: [{ id: 'comm_a_stale', primary_community_id: 'comm_a', community_name: 'Alpha', main_img: 'a.jpg', pip_img: 'p.jpg' }],
+      next_cursor: 'cur_a_stale',
+      has_more: true
+    });
+    await pCommA;
+    const afterStaleCommA = {
+      activeCommId: ck.s.state.activeCommunityId,
+      activeCommName: ck.s.state.activeCommunity,
+      momentsCount: ck.s.doc.getElementById('campusMomentsContainer').children.length,
+      stillLoadingB: ck.s.state.campusFeedLoading
+    };
+
+    // Now test exact Community detail payload mismatch protection on Community B: server erroneously returns comm_wrong
+    const detailB = ck.pending[callsBeforeSwitch];
+    const feedB = ck.pending[callsBeforeSwitch + 1];
+    detailB.resolve({ success: true, campus: { id: 'comm_wrong', name: 'Wrong Hub', location: 'NOWHERE' } });
+    await flushMicrotasks();
+    const mismatchedDetailRejected = ck.s.state.activeCommunityId === 'comm_b' && ck.s.state.activeCommunity === 'Beta';
+
+    // Resolve legitimate Community B feed + check loadMoreAroundYou exact community matching
+    feedB.resolve({
+      success: true,
+      moments: [{ id: 'comm_b_post_1', primary_community_id: 'comm_b', community_name: 'Beta', main_img: 'b.jpg', pip_img: 'p.jpg' }],
+      next_cursor: 'cur_b_page2',
+      has_more: true
+    });
+    await flushMicrotasks();
+    // feedB finished -> loadMoreAroundYou started for comm_b (discover?...)
+    const aroundB = ck.pending[ck.pending.length - 1];
+    // Test loadMoreCampusMoments overlap guard + switchCommunity stale finally & DOM guard
+    const pMoreB1 = ck.s.loadMoreCampusMoments();
+    const pMoreB2 = ck.s.loadMoreCampusMoments(); // overlapping must NO-OP
+    await flushMicrotasks();
+    const loadMoreRequestsCount = ck.pending.filter(p => p.url.includes('cursor=cur_b_page2')).length;
+    const moreBReq = ck.pending.find(p => p.url.includes('cursor=cur_b_page2'));
+
+    // Switch to Community C BEFORE aroundB and moreBReq settle!
+    ck.s.switchCommunity('comm_c', 'Gamma');
+    await flushMicrotasks();
+    aroundB.resolve({ success: true, near_you: [{ name: 'Beta Neighbor Stale', visibility: 'public' }] });
+    moreBReq.resolve({
+      success: true,
+      moments: [{ id: 'comm_b_page2_stale', primary_community_id: 'comm_b', community_name: 'Beta', main_img: 'b2.jpg', pip_img: 'p.jpg' }],
+      next_cursor: 'cur_b_page3',
+      has_more: false
+    });
+    await pMoreB1;
+    await pMoreB2;
+    const afterSwitchToC = {
+      activeCommId: ck.s.state.activeCommunityId,
+      campusFeedLoadingStillTrueForC: ck.s.state.campusFeedLoading === true,
+      aroundYouNotClobberedByB: !ck.s.doc.getElementById('moreAroundYouContainer').innerHTML.includes('Beta Neighbor Stale'),
+      momentsNotClobberedByB: ck.s.doc.getElementById('campusMomentsContainer').children.length === 0
+    };
+
+    // Resolve Community C legitimate detail, feed, and aroundYou
+    const detailC = ck.pending.find((p, idx) => idx >= ck.pending.indexOf(moreBReq) + 1 && p.url.startsWith('/api/community/detail'));
+    const feedC = ck.pending.find((p, idx) => idx >= ck.pending.indexOf(moreBReq) + 1 && p.url.startsWith('/api/community/public-feed'));
+    detailC.resolve({ success: true, campus: { id: 'comm_c', name: 'Gamma', location: 'IND' } });
+    feedC.resolve({
+      success: true,
+      moments: [{ id: 'comm_c_post_1', primary_community_id: 'comm_c', community_name: 'Gamma', main_img: 'c.jpg', pip_img: 'p.jpg' }],
+      next_cursor: 'cur_c_2',
+      has_more: true
+    });
+    await flushMicrotasks();
+    const aroundC = ck.pending[ck.pending.length - 1];
+    aroundC.resolve({ success: true, near_you: [{ name: 'Gamma Neighbor OK', visibility: 'public' }] });
+    await flushMicrotasks();
+    const commCPositive = {
+      cardIds: ck.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
+      aroundHtml: ck.s.doc.getElementById('moreAroundYouContainer').innerHTML
+    };
+
+    // Test loadMoreCampusMoments leave-and-return on same community
+    const pMoreC = ck.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    const moreCReq = ck.pending[ck.pending.length - 1];
+    ck.s.switchScreenView('you');
+    ck.s.switchScreenView('feed');
+    ck.s.state.activeCircle = 'community';
+    moreCReq.resolve({
+      success: true,
+      moments: [{ id: 'comm_c_leave_return_stale', primary_community_id: 'comm_c', main_img: 'c2.jpg', pip_img: 'p.jpg' }],
+      next_cursor: '',
+      has_more: false
+    });
+    await pMoreC;
+    const moreAfterLeaveIds = ck.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    out.scenarioK = {
+      publicFeedRequestsFromSwitch,
+      afterStaleCommA,
+      mismatchedDetailRejected,
+      loadMoreRequestsCount,
+      afterSwitchToC,
+      commCPositive,
+      moreAfterLeaveIds
+    };
+
+    // ---------------- SCENARIO L: Bidirectional Bucket Isolation & Fail-Closed Unknown Buckets (Test 22) ----------------
+    const bk = makeDeferredExt('foryou', 'u_alice', 'tok_alice');
+    // 1. Unknown buckets fail closed
+    const badBucketCtx = bk.s._beginScopedAsyncRequest({ bucket: 'unknown_bucket', channel: 'youScreen' });
+    const badReloadBucketCtx = bk.s._beginScopedAsyncRequest({ bucket: 'tab', channel: 'feed', reloadChannel: 'parent', reloadBucket: 'unknown_reload' });
+    const spoofedCtxValid = bk.s._isScopedAsyncRequestCurrent({
+      bucket: 'other',
+      channel: 'test',
+      requestGen: 0,
+      sessionEpoch: bk.s.state._feedSessionEpoch || 0,
+      ownerKey: 'user:u_alice'
+    });
+    const nextNeg = bk.s._nextScopedChannelGen('unknown_bucket', 'c1');
+    const getNeg = bk.s._getScopedChannelGen('unknown_bucket', 'c1');
+
+    // 2. 'scoped' is immune to 'tab' invalidation (_invalidatePendingFeedRequests & _nextScopedChannelGen('tab', ...))
+    const scopedCtx = bk.s._beginScopedAsyncRequest({ bucket: 'scoped', channel: 'youScreen' });
+    bk.s._invalidatePendingFeedRequests();
+    bk.s._nextScopedChannelGen('tab', 'feed');
+    bk.s._nextScopedChannelGen('tab', 'youScreen'); // same channel name in 'tab' must NOT touch 'scoped'!
+    const scopedSurvivesTabSweep = bk.s._isScopedAsyncRequestCurrent(scopedCtx);
+
+    // Also verify end-to-end: start loadYouScreen while tab switches sweep 'tab' bucket -> loadYouScreen STILL completes!
+    const pYouDuringTabSwitch = bk.s.loadYouScreen();
+    await flushMicrotasks();
+    const yTabIdx = bk.pending.length - 1;
+    bk.s.selectSubTab('global');
+    bk.s.selectSubTab('foryou');
+    bk.pending[yTabIdx].resolve({ success: true, user: { id: 'u_alice', name: 'Alice Isolated', handle: 'alice' } });
+    // Sequentially resolve awaited sub-loaders spawned by loadYouScreen (/api/me/moments -> /memories -> /progress)
+    for (let step = 0; step < 5; step++) {
+      await flushMicrotasks();
+      for (const p of bk.pending.slice(yTabIdx + 1)) {
+        if (!p._resolved && p.url.startsWith('/api/me/')) {
+          p._resolved = true;
+          p.resolve({ success: true, moments: [], memories: [], xp: 50, history: [] });
+        }
+      }
+    }
+    await pYouDuringTabSwitch;
+    const youCompletedAcrossTabSwitches = bk.s.doc.getElementById('youProfileName').textContent === 'Alice Isolated';
+
+    // 3. 'tab' is immune to 'scoped' invalidation
+    bk.s.state.activeScreen = 'feed';
+    bk.s.state.activeCircle = 'community';
+    bk.s.state.activeCommunityId = 'comm_1';
+    bk.s.state.activeCommunity = 'Alpha';
+    const tabCtx = bk.s._beginScopedAsyncRequest({ bucket: 'tab', channel: 'communityFeed', activeScreen: 'feed', activeCircles: ['community'], commId: 'comm_1', commName: 'Alpha' });
+    bk.s._nextScopedChannelGen('scoped', 'communityFeed'); // same channel name in 'scoped' must NOT touch 'tab'!
+    bk.s._nextScopedChannelGen('scoped', 'youScreen');
+    bk.s.closeMomentDetail();
+    bk.s.closeMomentClusterModal();
+    bk.s.closeLivePulse();
+    const tabSurvivesScopedOps = bk.s._isScopedAsyncRequestCurrent(tabCtx);
+
+    // 4. Session invalidation sweeps BOTH buckets
+    bk.s._invalidateFeedSessionRequests();
+    const bothInvalidatedOnSession = !bk.s._isScopedAsyncRequestCurrent(scopedCtx) && !bk.s._isScopedAsyncRequestCurrent(tabCtx);
+
+    out.scenarioL = {
+      unknownBucketInvalidFlag: badBucketCtx.invalidBucket === true && badBucketCtx.requestGen === -1,
+      unknownBucketRejected: bk.s._isScopedAsyncRequestCurrent(badBucketCtx) === false,
+      unknownReloadBucketRejected: badReloadBucketCtx.invalidBucket === true && bk.s._isScopedAsyncRequestCurrent(badReloadBucketCtx) === false,
+      spoofedCtxValid,
+      nextNeg,
+      getNeg,
+      scopedSurvivesTabSweep,
+      youCompletedAcrossTabSwitches,
+      tabSurvivesScopedOps,
+      bothInvalidatedOnSession
+    };
+  }
+
+  // ---------------- SCENARIO M: F-1 Boot Identity, Watchdog Cases A-D, and Settlement Contract ----------------
+  {
+    const flushMicrotasks = async (n = 10) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
+    const takePending = (pending, prefix) => {
+      const idx = pending.findIndex(p => !p._resolved && p.url.indexOf(prefix) === 0);
+      return idx >= 0 ? pending[idx] : null;
+    };
+    const resolveUrl = (pending, prefix, payload) => {
+      const req = takePending(pending, prefix);
+      if (req) {
+        req._resolved = true;
+        req.resolve(payload);
+      }
+      return req;
+    };
+    function makeRealBoot(preSeedStorage, opts) {
+      const s = makeSandbox('foryou', Object.assign({
+        includeExtendedScreens: true,
+        useRealBootState: true,
+        trackFollowOnCalls: true,
+        captureTimers: true,
+        preSeedStorage: preSeedStorage || {}
+      }, opts || {}));
+      const pending = [];
+      s.setApi((url, reqOpts) => new Promise(resolve => pending.push({ url, reqOpts, resolve, _resolved: false })));
+      return { s, pending };
+    }
+
+    // M1: No token + stale kandid_user & kandid_active_uid -> zero trust, anon, 0 /api/auth/me calls
+    const m1 = makeRealBoot({
+      kandid_user: JSON.stringify({ id: 'u_stale_alice', name: 'Stale Alice' }),
+      kandid_active_uid: 'u_stale_alice',
+      kandid_feed_cache_foryou: JSON.stringify({ success: true, user_id: 'u_stale_alice', feed: [{ id: 'stale_alice_post', main_img: 'a.jpg', pip_img: 'b.jpg' }] })
+    });
+    const m1Boot = {
+      currentUserNull: m1.s.state.currentUser === null,
+      ownerKey: m1.s.state._activeFeedSessionOwnerKey,
+      attemptNull: m1.s.state._bootAuthAttempt === null,
+      activeUidEmpty: m1.s.getActiveUserId() === '' && m1.s._feedCacheOwnerId() === ''
+    };
+    await m1.s.checkOnboarding();
+    const m1AuthMeCalls = m1.pending.filter(p => p.url.indexOf('/api/auth/me') === 0).length;
+    const pM1Feed = m1.s.loadFeedMoments('foryou');
+    await flushMicrotasks();
+    resolveUrl(m1.pending, '/api/feed', { success: true, feed: [{ id: 'public_ok_1', location_city: 'Delhi', main_img: 'a.jpg', pip_img: 'b.jpg' }], next_cursor: '', has_more: false });
+    await pM1Feed;
+    const m1PostIds = m1.s.doc.getElementById('feedStreamContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    // M2: Token + matching legacy kandid_user + cached Alice feed -> dormant until /api/auth/me 200, then promotes in epoch 0
+    const m2 = makeRealBoot({
+      kandid_token: 'tok_alice',
+      kandid_user: JSON.stringify({ id: 'u_alice', name: 'Alice Old' }),
+      kandid_active_uid: 'u_alice',
+      kandid_feed_cache_foryou: JSON.stringify({ success: true, user_id: 'u_alice', feed: [{ id: 'alice_cached_m2', location_city: 'Patna', main_img: 'a.jpg', pip_img: 'b.jpg' }] })
+    });
+    const m2BootOwner = m2.s.state._activeFeedSessionOwnerKey;
+    const m2PreActiveUid = m2.s.getActiveUserId();
+    await m2.s.loadFeedMoments('foryou');
+    const m2PreAuth = {
+      feedRequestsDuringPending: m2.pending.filter(p => p.url.indexOf('/api/feed') === 0).length,
+      dormantCacheKept: m2.s.storage.getItem('kandid_feed_cache_foryou') !== null,
+      preAuthCardsLen: m2.s.doc.getElementById('feedStreamContainer').children.length,
+      skeletonShown: m2.s.doc.getElementById('feedStreamContainer').innerHTML.includes('animate-pulse')
+    };
+    const pM2Onb = m2.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(m2.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice Fresh', handle: 'alice' } });
+    await pM2Onb;
+    const pM2AfterFeed = m2.s.loadFeedMoments('foryou'); // offline fallback uses preserved u_alice cache after promotion
+    await flushMicrotasks();
+    resolveUrl(m2.pending, '/api/feed', { success: false, error: 'offline' });
+    await pM2AfterFeed;
+    const m2PostPromote = {
+      ownerKey: m2.s.state._activeFeedSessionOwnerKey,
+      epoch: m2.s._getFeedSessionEpoch(),
+      postIds: m2.s.doc.getElementById('feedStreamContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean)
+    };
+
+    // M3: Token for Bob + mismatched stale Alice kandid_user & cache -> evicts Alice, renders Bob only
+    const m3 = makeRealBoot({
+      kandid_token: 'tok_bob',
+      kandid_user: JSON.stringify({ id: 'u_alice', name: 'Stale Alice' }),
+      kandid_active_uid: 'u_alice',
+      kandid_feed_cache_foryou: JSON.stringify({ success: true, user_id: 'u_alice', feed: [{ id: 'alice_stale_m3', main_img: 'a.jpg', pip_img: 'b.jpg' }] })
+    });
+    const pM3Onb = m3.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(m3.pending, '/api/auth/me', { user: { id: 'u_bob', name: 'Bob', handle: 'bob' } });
+    await pM3Onb;
+    const pM3Feed = m3.s.loadFeedMoments('foryou');
+    await flushMicrotasks();
+    const m3AliceEvicted = m3.s.storage.getItem('kandid_feed_cache_foryou') === null;
+    resolveUrl(m3.pending, '/api/feed', { success: true, feed: [{ id: 'bob_live_m3', location_city: 'Jaipur', main_img: 'a.jpg', pip_img: 'b.jpg' }], next_cursor: '', has_more: false });
+    await pM3Feed;
+    const m3BobIds = m3.s.doc.getElementById('feedStreamContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    // M4: Watchdog Case A — settles Attempt #1 unresolved; delayed 200 u_alice arrives & is REJECTED
+    const ma = makeRealBoot({ kandid_token: 'tok_alice' });
+    const attemptA1 = ma.s.state._bootAuthAttempt;
+    const pAOnb = ma.s.checkOnboarding();
+    const pAYou = ma.s.loadYouScreen();
+    await flushMicrotasks();
+    const wdA = ma.s.timers.find(t => !t.cleared && t.ms === 15000);
+    wdA.fn();
+    await flushMicrotasks();
+    const wdASettled = attemptA1.settled === true && attemptA1.outcome.status === 'unresolved';
+    resolveUrl(ma.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice Late', handle: 'alice' } });
+    resolveUrl(ma.pending, '/api/me', { success: true, user: { id: 'u_alice', name: 'Alice Late', handle: 'alice' } });
+    await Promise.all([pAOnb, pAYou]);
+    const wdAOutcome = {
+      settled: wdASettled,
+      currentCheckFalse: ma.s._isBootAuthAttemptCurrent(attemptA1) === false,
+      ownerKey: ma.s.state._activeFeedSessionOwnerKey,
+      currentUserNull: ma.s.state.currentUser === null,
+      kandidUserNull: ma.s.storage.getItem('kandid_user') === null,
+      kandidUidNull: ma.s.storage.getItem('kandid_active_uid') === null,
+      tokenPreserved: ma.s.storage.getItem('kandid_token') === 'tok_alice',
+      youDomEmpty: ma.s.doc.getElementById('youProfileName').textContent === ''
+    };
+
+    // M5: Watchdog Cases B & C — Attempt #1 times out; Retry Attempt #2 succeeds Alice; Attempt #1 late 401 (B) & late 200 Bob (C) rejected
+    const mb = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pB1 = mb.s.checkOnboarding();
+    await flushMicrotasks();
+    const reqB1 = mb.pending.find(p => p.url.indexOf('/api/auth/me') === 0);
+    mb.s.timers.find(t => !t.cleared && t.ms === 15000).fn();
+    await flushMicrotasks();
+    const pB2 = mb.s.checkOnboarding();
+    await flushMicrotasks();
+    const attemptB2 = mb.s.state._bootAuthAttempt;
+    const reqB2 = mb.pending.find(p => p !== reqB1 && p.url.indexOf('/api/auth/me') === 0);
+    reqB2._resolved = true;
+    reqB2.resolve({ user: { id: 'u_alice', name: 'Alice Attempt2', handle: 'alice' } });
+    await pB2;
+    reqB1._resolved = true;
+    reqB1.resolve({ success: false, _status: 401, error: 'Unauthenticated' });
+    await pB1;
+    const wdBOutcome = {
+      attemptId2: attemptB2.attemptId === 2,
+      aliceStaysUser: mb.s.state.currentUser && mb.s.state.currentUser.id === 'u_alice',
+      ownerAlice: mb.s.state._activeFeedSessionOwnerKey === 'user:u_alice',
+      tokenKept: mb.s.storage.getItem('kandid_token') === 'tok_alice'
+    };
+
+    const mc = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pC1 = mc.s.checkOnboarding();
+    await flushMicrotasks();
+    const reqC1 = mc.pending.find(p => p.url.indexOf('/api/auth/me') === 0);
+    mc.s.timers.find(t => !t.cleared && t.ms === 15000).fn();
+    await flushMicrotasks();
+    const pC2 = mc.s.checkOnboarding();
+    await flushMicrotasks();
+    const reqC2 = mc.pending.find(p => p !== reqC1 && p.url.indexOf('/api/auth/me') === 0);
+    reqC2._resolved = true;
+    reqC2.resolve({ user: { id: 'u_alice', name: 'Alice Safe', handle: 'alice' } });
+    await pC2;
+    reqC1._resolved = true;
+    reqC1.resolve({ user: { id: 'u_bob', name: 'Bob Evil', handle: 'bob' } });
+    await pC1;
+    const wdCOutcome = {
+      aliceOnly: mc.s.state.currentUser && mc.s.state.currentUser.id === 'u_alice',
+      ownerAlice: mc.s.state._activeFeedSessionOwnerKey === 'user:u_alice',
+      storedUidAlice: mc.s.storage.getItem('kandid_active_uid') === 'u_alice'
+    };
+
+    // M6: Watchdog Case D1 (logout settles anonymous) & D2 (switch settles superseded) + delayed 200 u_alice rejected
+    const md1 = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pD1Onb = md1.s.checkOnboarding();
+    const pD1You = md1.s.loadYouScreen();
+    await flushMicrotasks();
+    md1.s.logoutUser();
+    resolveUrl(md1.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice Ghost' } });
+    resolveUrl(md1.pending, '/api/me', { success: true, user: { id: 'u_alice', name: 'Alice Ghost' } });
+    await Promise.all([pD1Onb, pD1You]);
+    const wdD1Outcome = {
+      currentUserNull: md1.s.state.currentUser === null,
+      ownerAnon: md1.s.state._activeFeedSessionOwnerKey === 'anon',
+      noToken: md1.s.storage.getItem('kandid_token') === null,
+      noYouDom: md1.s.doc.getElementById('youProfileName').textContent === ''
+    };
+
+    const md2 = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pD2Onb = md2.s.checkOnboarding();
+    const pD2You = md2.s.loadYouScreen();
+    await flushMicrotasks();
+    const d2AliceAuthReq = takePending(md2.pending, '/api/auth/me');
+    const d2AliceMeReq = takePending(md2.pending, '/api/me');
+    let d2SwDone = false;
+    const pD2Sw = md2.s.switchUserAccount('bob').then(() => { d2SwDone = true; });
+    for (let i = 0; i < 40 && !d2SwDone; i++) {
+      await flushMicrotasks();
+      for (const p of md2.pending) {
+        if (p._resolved || p === d2AliceAuthReq || p === d2AliceMeReq) continue;
+        p._resolved = true;
+        if (p.url.startsWith('/api/auth/switch')) {
+          p.resolve({ success: true, token: 'tok_bob', user: { id: 'u_bob', name: 'Bob Sw', handle: 'bob' } });
+        } else if (p.url.startsWith('/api/me?')) {
+          p.resolve({ success: true, user: { id: 'u_bob', name: 'Bob Sw', handle: 'bob' } });
+        } else if (p.url === '/api/me') {
+          p.resolve({ success: true, user: { id: 'u_bob', name: 'Bob Sw', handle: 'bob' } });
+        } else {
+          p.resolve({ success: true, feed: [], moments: [], memories: [], xp: 10, history: [], campus: { id: 'comm_a', name: 'Alpha' } });
+        }
+      }
+    }
+    await pD2Sw;
+    if (d2AliceAuthReq && !d2AliceAuthReq._resolved) {
+      d2AliceAuthReq._resolved = true;
+      d2AliceAuthReq.resolve({ user: { id: 'u_alice', name: 'Alice Late' } });
+    }
+    if (d2AliceMeReq && !d2AliceMeReq._resolved) {
+      d2AliceMeReq._resolved = true;
+      d2AliceMeReq.resolve({ success: true, user: { id: 'u_alice', name: 'Alice Late' } });
+    }
+    await Promise.all([pD2Onb, pD2You]);
+    const wdD2Outcome = {
+      bobPreserved: md2.s.state.currentUser && md2.s.state.currentUser.id === 'u_bob',
+      bobTokenPreserved: md2.s.storage.getItem('kandid_token') === 'tok_bob',
+      bobYouDom: md2.s.doc.getElementById('youProfileName').textContent === 'Bob Sw'
+    };
+
+    // M7: Settlement edge cases (transient fail preserves token, /api/me 401 after 200 auth/me, /api/me 500 fallback, UID conflict, raw token swap, undefined->user fail-closed, Listener 1->2 & 2->1 orders)
+    const ms1 = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pS1L1 = ms1.s.runBootListener1();
+    const pS1Onb = ms1.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(ms1.pending, '/api/auth/me', { success: false, _timeout: true, error: 'Timeout' });
+    resolveUrl(ms1.pending, '/api/me', { success: true, user: { id: 'u_alice', name: 'Alice You', handle: 'alice' } });
+    await Promise.all([pS1L1, pS1Onb]);
+    const timeoutUnresolved = {
+      ownerPending: ms1.s.state._activeFeedSessionOwnerKey === 'auth_pending',
+      tokenKept: ms1.s.storage.getItem('kandid_token') === 'tok_alice',
+      currentUserNull: ms1.s.state.currentUser === null,
+      waitDone: ms1.s.state._bootListenerWaitCompleted === true,
+      noFollowOnCalls: ms1.s.followOnCalls.filter(c => c === 'notifications' || c === 'chat').length === 0
+    };
+    const pS1Retry = ms1.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(ms1.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice Retry', handle: 'alice' } });
+    await flushMicrotasks();
+    const feedRetryReq = resolveUrl(ms1.pending, '/api/feed', { success: true, feed: [{ id: 'alice_retry_feed_1', location_city: 'Delhi', main_img: 'a.jpg', pip_img: 'b.jpg' }], next_cursor: '', has_more: false });
+    await pS1Retry;
+    await flushMicrotasks();
+    const retryAfterTimeout = {
+      feedRequested: Boolean(feedRetryReq),
+      attempt2Ok: ms1.s.state.currentUser && ms1.s.state.currentUser.id === 'u_alice',
+      feedIds: ms1.s.doc.getElementById('feedStreamContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
+      notifAndChatDispatched: ms1.s.followOnCalls.includes('notifications') && ms1.s.followOnCalls.includes('chat'),
+      youScreenRetried: ms1.pending.some(p => p.url.indexOf('/api/me') === 0)
+    };
+
+    // /api/me 401 after /api/auth/me 200 -> preserves verified session & token, skips /api/user/profile fallback, writes zero You aggregates
+    const msMe401 = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pMe401Onb = msMe401.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(msMe401.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice Core', handle: 'alice' } });
+    await pMe401Onb;
+    const callsBeforeYou = msMe401.pending.length;
+    const pMe401You = msMe401.s.loadYouScreen();
+    await flushMicrotasks();
+    resolveUrl(msMe401.pending, '/api/me', { success: false, _status: 401, error: 'Unauthenticated' });
+    await pMe401You;
+    const youUrls401 = msMe401.pending.slice(callsBeforeYou).map(p => p.url);
+    const me401Outcome = {
+      skippedProfileFallback: !youUrls401.some(u => u.indexOf('/api/user/profile') === 0 || u.indexOf('/api/me/moments') === 0),
+      tokenPreserved: msMe401.s.storage.getItem('kandid_token') === 'tok_alice',
+      ownerPreserved: msMe401.s.state._activeFeedSessionOwnerKey === 'user:u_alice'
+    };
+
+    // /api/me 500 + /api/user/profile 500 after /api/auth/me 200 -> core name rendered, no logout, no loadMyMoments
+    const msMe500 = makeRealBoot({ kandid_token: 'tok_alice' });
+    const p500Onb = msMe500.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(msMe500.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice Verified Core', handle: 'alice' } });
+    await p500Onb;
+    const callsBefore500 = msMe500.pending.length;
+    const p500You = msMe500.s.loadYouScreen();
+    await flushMicrotasks();
+    resolveUrl(msMe500.pending, '/api/me', { success: false, _status: 500, error: 'DB err' });
+    await flushMicrotasks();
+    resolveUrl(msMe500.pending, '/api/user/profile', { success: false, _status: 500, error: 'DB err' });
+    await p500You;
+    const me500Outcome = {
+      coreNameShown: msMe500.s.doc.getElementById('youProfileName').textContent === 'Alice Verified Core',
+      noMomentsSubCall: !msMe500.pending.slice(callsBefore500).some(p => p.url.indexOf('/api/me/moments') === 0),
+      stillAuthed: msMe500.s.state._activeFeedSessionOwnerKey === 'user:u_alice'
+    };
+
+    // UID conflict on /api/me (u_bob after /api/auth/me u_alice) & raw token swap rejection
+    const msConf = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pConfOnb = msConf.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(msConf.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice Real', handle: 'alice' } });
+    await pConfOnb;
+    const pConfYou = msConf.s.loadYouScreen();
+    await flushMicrotasks();
+    resolveUrl(msConf.pending, '/api/me', { success: true, user: { id: 'u_bob', name: 'Bob Spoof', handle: 'bob' } });
+    await pConfYou;
+    const uidConflictRejected = msConf.s.state.currentUser.id === 'u_alice' && msConf.s.doc.getElementById('youProfileName').textContent !== 'Bob Spoof';
+
+    const msSwap = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pSwapOnb = msSwap.s.checkOnboarding();
+    await flushMicrotasks();
+    msSwap.s.storage.setItem('kandid_token', 'tok_bob');
+    msSwap.s.state.token = 'tok_bob';
+    resolveUrl(msSwap.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice OldTok' } });
+    await pSwapOnb;
+    const tokenSwapRejected = msSwap.s.state.currentUser === null && msSwap.s.state._activeFeedSessionOwnerKey === 'auth_pending';
+
+    // undefined -> user:<id> fail-closed reset
+    const sUndef = makeSandbox('foryou', { includeExtendedScreens: true, currentUser: { id: 'u_alice' }, token: 'tok_alice', initialOwnerKey: undefined });
+    sUndef.storage.setItem('kandid_feed_cache_foryou', JSON.stringify({ success: true, user_id: 'u_alice', feed: [{ id: 'stale_undef', main_img: 'a.jpg', pip_img: 'b.jpg' }] }));
+    sUndef.setApi(async () => ({ success: false, error: 'offline' }));
+    await sUndef.loadFeedMoments('foryou');
+    const undefinedOwnerReset = sUndef.storage.getItem('kandid_feed_cache_foryou') === null && sUndef.doc.getElementById('feedStreamContainer').children.length === 0;
+
+    // Listener #1 -> Listener #2 (slow /api/me doesn't block notifications/chat once /api/auth/me 200 succeeds!)
+    const ml12 = makeRealBoot({ kandid_token: 'tok_alice' });
+    let l12Done = false;
+    const pL12_1 = ml12.s.runBootListener1().then(() => { l12Done = true; });
+    const pL12_2 = ml12.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(ml12.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice L12', handle: 'alice' } });
+    await flushMicrotasks();
+    const l12CallsAfterAuthMe = {
+      notifCount: ml12.s.followOnCalls.filter(x => x === 'notifications').length,
+      chatCount: ml12.s.followOnCalls.filter(x => x === 'chat').length,
+      feedReloadDispatched: ml12.pending.filter(p => p.url.indexOf('/api/feed') === 0).length === 1
+    };
+    for (let i = 0; i < 40 && !l12Done; i++) {
+      await flushMicrotasks();
+      for (const p of ml12.pending) {
+        if (p._resolved) continue;
+        p._resolved = true;
+        if (p.url.indexOf('/api/feed') === 0) {
+          p.resolve({ success: true, feed: [{ id: 'alice_l12_1', main_img: 'a.jpg', pip_img: 'b.jpg' }], next_cursor: '', has_more: false });
+        } else if (p.url === '/api/me') {
+          p.resolve({ success: true, user: { id: 'u_alice', name: 'Alice L12', handle: 'alice' } });
+        } else {
+          p.resolve({ success: true, moments: [], memories: [], xp: 20, history: [] });
+        }
+      }
+    }
+    await Promise.all([pL12_1, pL12_2]);
+
+    // Listener #2 -> Listener #1 order & 401 aborts /api/me
+    const ml21 = makeRealBoot({ kandid_token: 'tok_alice' });
+    let l21Done = false;
+    const pL21_2 = ml21.s.checkOnboarding();
+    const pL21_1 = ml21.s.runBootListener1().then(() => { l21Done = true; });
+    await flushMicrotasks();
+    resolveUrl(ml21.pending, '/api/auth/me', { user: { id: 'u_alice', name: 'Alice L21', handle: 'alice' } });
+    for (let i = 0; i < 40 && !l21Done; i++) {
+      await flushMicrotasks();
+      for (const p of ml21.pending) {
+        if (p._resolved) continue;
+        p._resolved = true;
+        if (p.url.indexOf('/api/feed') === 0) {
+          p.resolve({ success: true, feed: [{ id: 'alice_l21_1', main_img: 'a.jpg', pip_img: 'b.jpg' }], next_cursor: '', has_more: false });
+        } else if (p.url === '/api/me') {
+          p.resolve({ success: true, user: { id: 'u_alice', name: 'Alice L21', handle: 'alice' } });
+        } else {
+          p.resolve({ success: true, moments: [], memories: [], xp: 20, history: [] });
+        }
+      }
+    }
+    await Promise.all([pL21_1, pL21_2]);
+
+    // Explicit login after anonymous boot -> bumps epoch 0 -> >=1, sets user:u_bob
+    const mAnonLogin = makeRealBoot({});
+    await mAnonLogin.s.checkOnboarding();
+    mAnonLogin.s.doc.getElementById('loginIdentifier').value = 'bob';
+    mAnonLogin.s.doc.getElementById('loginPassword').value = 'secret';
+    let anonLoginDone = false;
+    const pAnonLogin = mAnonLogin.s.submitUserLogin().then(() => { anonLoginDone = true; });
+    for (let i = 0; i < 40 && !anonLoginDone; i++) {
+      await flushMicrotasks();
+      for (const p of mAnonLogin.pending) {
+        if (p._resolved) continue;
+        p._resolved = true;
+        if (p.url.indexOf('/api/auth/login') === 0) {
+          p.resolve({ success: true, token: 'tok_bob_login', user: { id: 'u_bob_login', name: 'Bob Login', handle: 'bob' } });
+        } else if (p.url === '/api/me') {
+          p.resolve({ success: true, user: { id: 'u_bob_login', name: 'Bob Login', handle: 'bob' } });
+        } else {
+          p.resolve({ success: true, feed: [], moments: [], memories: [], xp: 10, history: [], campus: { id: 'comm_a', name: 'Alpha' } });
+        }
+      }
+    }
+    await pAnonLogin;
+    const anonLoginOutcome = {
+      epochBumped: mAnonLogin.s._getFeedSessionEpoch() >= 1,
+      ownerBob: mAnonLogin.s.state._activeFeedSessionOwnerKey === 'user:u_bob_login',
+      uidBob: mAnonLogin.s.getActiveUserId() === 'u_bob_login'
+    };
+
+    const ml401 = makeRealBoot({ kandid_token: 'tok_bad' });
+    const p401_1 = ml401.s.runBootListener1();
+    const p401_2 = ml401.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(ml401.pending, '/api/auth/me', { success: false, _status: 401, error: 'Unauthenticated' });
+    await flushMicrotasks();
+    resolveUrl(ml401.pending, '/api/me', { success: true, user: { id: 'u_alice', name: 'Late Me After 401' } });
+    await Promise.all([p401_1, p401_2]);
+
+    // Finding A1: Switching Feed sub-tab to 'community' before boot auth settles reloads Community (not hidden For You)
+    const mSub = makeRealBoot({ kandid_token: 'tok_alice' });
+    let subL1Done = false;
+    const pSubL1 = mSub.s.runBootListener1().then(() => { subL1Done = true; });
+    const pSubOnb = mSub.s.checkOnboarding();
+    await flushMicrotasks();
+    mSub.s.selectSubTab('community');
+    await flushMicrotasks();
+    const pendingBeforeSubSettle = mSub.pending.length;
+    resolveUrl(mSub.pending, '/api/auth/me', { success: true, user: { id: 'u_alice', name: 'Alice Sub', campus: 'Alpha' } });
+    await flushMicrotasks();
+    const callsAfterSubSettle = mSub.pending.slice(pendingBeforeSubSettle).map(p => p.url);
+    for (let i = 0; i < 40 && !subL1Done; i++) {
+      await flushMicrotasks();
+      for (const p of mSub.pending) {
+        if (p._resolved) continue;
+        p._resolved = true;
+        if (p.url.indexOf('/api/community/detail') === 0) {
+          p.resolve({ success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+        } else if (p.url.indexOf('/api/community/public-feed') === 0) {
+          p.resolve({ success: true, moments: [{ id: 'sub_comm_1', primary_community_id: 'comm_a', main_img: 'a.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
+        } else if (p.url.indexOf('/api/community/discover') === 0) {
+          p.resolve({ success: true, near_you: [] });
+        } else if (p.url === '/api/me') {
+          p.resolve({ success: true, user: { id: 'u_alice', name: 'Alice Sub', campus: 'Alpha' } });
+        } else {
+          p.resolve({ success: true, moments: [], memories: [], xp: 20, history: [] });
+        }
+      }
+    }
+    await Promise.all([pSubL1, pSubOnb]);
+    const subTabBeforeAuth = {
+      communityDispatched: callsAfterSubSettle.some(u => u.indexOf('/api/community/') === 0),
+      noForYouReloadOnCommunity: !callsAfterSubSettle.some(u => u.indexOf('/api/feed?circle=all') === 0),
+      notifChatOk: mSub.s.followOnCalls.includes('notifications') && mSub.s.followOnCalls.includes('chat'),
+      communityDomRendered: mSub.s.doc.getElementById('campusMomentsContainer').children.some(n => n.dataset && n.dataset.postId === 'sub_comm_1')
+    };
+
+    // Finding A2: Watchdog/unresolved boot -> switch to 'nearby' -> explicit retry reloads Nearby + notifications + chat + You
+    const mRetryNearby = makeRealBoot({ kandid_token: 'tok_alice' });
+    const pRnL1 = mRetryNearby.s.runBootListener1();
+    const pRnOnb = mRetryNearby.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(mRetryNearby.pending, '/api/auth/me', { success: false, _timeout: true, error: 'Timeout' });
+    for (let i = 0; i < 40; i++) {
+      await flushMicrotasks();
+      const meReq = resolveUrl(mRetryNearby.pending, '/api/me', { success: true, user: { id: 'u_alice', name: 'Alice Before' } });
+      if (!meReq && !mRetryNearby.pending.some(p => !p._resolved && p.url.indexOf('/api/auth/me') !== 0)) break;
+      for (const p of mRetryNearby.pending) {
+        if (p._resolved || p.url.indexOf('/api/auth/me') === 0) continue;
+        p._resolved = true;
+        p.resolve({ success: true, moments: [], memories: [], xp: 20, history: [] });
+      }
+    }
+    await Promise.all([pRnL1, pRnOnb]);
+    mRetryNearby.s.selectSubTab('nearby');
+    await flushMicrotasks();
+    const pendingBeforeRetryNearby = mRetryNearby.pending.length;
+    const pRnRetry = mRetryNearby.s.checkOnboarding();
+    await flushMicrotasks();
+    resolveUrl(mRetryNearby.pending, '/api/auth/me', { success: true, user: { id: 'u_alice', name: 'Alice Retry Nearby' } });
+    await flushMicrotasks();
+    const callsAfterRetryNearby = mRetryNearby.pending.slice(pendingBeforeRetryNearby).map(p => p.url);
+    for (let i = 0; i < 40; i++) {
+      await flushMicrotasks();
+      let didWork = false;
+      for (const p of mRetryNearby.pending) {
+        if (p._resolved) continue;
+        p._resolved = true;
+        didWork = true;
+        if (p.url.indexOf('/api/feed?circle=nearby') === 0) {
+          p.resolve({ success: true, feed: [{ id: 'nearby_retry_1', location_city: 'Delhi', main_img: 'n.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
+        } else if (p.url === '/api/me') {
+          p.resolve({ success: true, user: { id: 'u_alice', name: 'Alice Retry Nearby' } });
+        } else {
+          p.resolve({ success: true, moments: [], memories: [], xp: 20, history: [] });
+        }
+      }
+      if (!didWork && i > 2) break;
+    }
+    await pRnRetry;
+    await flushMicrotasks();
+    const retryNearbyOutcome = {
+      nearbyDispatched: callsAfterRetryNearby.some(u => u.indexOf('/api/feed?circle=nearby') === 0),
+      noForYouReload: !callsAfterRetryNearby.some(u => u.indexOf('/api/feed?circle=all') === 0),
+      notifChatYouDispatched:
+        mRetryNearby.s.followOnCalls.includes('notifications') &&
+        mRetryNearby.s.followOnCalls.includes('chat') &&
+        callsAfterRetryNearby.some(u => u.indexOf('/api/me') === 0),
+      youDomUpdated: mRetryNearby.s.doc.getElementById('youProfileName').textContent === 'Alice Retry Nearby'
+    };
+
+    // Finding A3: User switches to Search before auth settles -> keeps feed blocked flag until user returns to Feed
+    const mSrch = makeRealBoot({ kandid_token: 'tok_alice' });
+    let srL1Done = false;
+    const pSrL1 = mSrch.s.runBootListener1().then(() => { srL1Done = true; });
+    const pSrOnb = mSrch.s.checkOnboarding();
+    await flushMicrotasks();
+    mSrch.s.switchScreenView('search');
+    const pendingBeforeSrSettle = mSrch.pending.length;
+    resolveUrl(mSrch.pending, '/api/auth/me', { success: true, user: { id: 'u_alice', name: 'Alice Search' } });
+    await flushMicrotasks();
+    const callsWhileOnSearch = mSrch.pending.slice(pendingBeforeSrSettle).map(p => p.url);
+    for (let i = 0; i < 40 && !srL1Done; i++) {
+      await flushMicrotasks();
+      for (const p of mSrch.pending) {
+        if (p._resolved) continue;
+        p._resolved = true;
+        if (p.url === '/api/me') {
+          p.resolve({ success: true, user: { id: 'u_alice', name: 'Alice Search' } });
+        } else {
+          p.resolve({ success: true, moments: [], memories: [], xp: 20, history: [] });
+        }
+      }
+    }
+    await Promise.all([pSrL1, pSrOnb]);
+    const blockedFlagStillSetOnSearch = mSrch.s.state._feedBlockedByAuthPending === true;
+    const pendingBeforeReturnFeed = mSrch.pending.length;
+    mSrch.s.switchScreenView('feed');
+    await flushMicrotasks();
+    const callsAfterReturnFeed = mSrch.pending.slice(pendingBeforeReturnFeed).map(p => p.url);
+    resolveUrl(mSrch.pending, '/api/feed?circle=all', { success: true, feed: [{ id: 'feed_after_search_1', main_img: 'a.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
+    await flushMicrotasks();
+    const searchThenFeedOutcome = {
+      noHiddenFeedWhileOnSearch: !callsWhileOnSearch.some(u => u.indexOf('/api/feed') === 0),
+      searchAndNotifChatRan:
+        mSrch.s.followOnCalls.includes('search') &&
+        mSrch.s.followOnCalls.includes('notifications') &&
+        mSrch.s.followOnCalls.includes('chat'),
+      blockedFlagStillSetOnSearch,
+      reloadedOnReturnToFeed: callsAfterReturnFeed.some(u => u.indexOf('/api/feed?circle=all') === 0),
+      feedDomRenderedAfterReturn: mSrch.s.doc.getElementById('feedStreamContainer').children.some(n => n.dataset && n.dataset.postId === 'feed_after_search_1')
+    };
+
+    out.scenarioM = {
+      m1Boot,
+      m1AuthMeCalls,
+      m1PostIds,
+      m2BootOwner,
+      m2PreActiveUid,
+      m2PreAuth,
+      m2PostPromote,
+      m3AliceEvicted,
+      m3BobIds,
+      wdAOutcome,
+      wdBOutcome,
+      wdCOutcome,
+      wdD1Outcome,
+      wdD2Outcome,
+      timeoutUnresolved,
+      retryAfterTimeout,
+      me401Outcome,
+      me500Outcome,
+      uidConflictRejected,
+      tokenSwapRejected,
+      undefinedOwnerReset,
+      l12Done,
+      l12CallsAfterAuthMe,
+      l12YouOk: ml12.s.doc.getElementById('youProfileName').textContent === 'Alice L12',
+      l21SingleAuthMe: ml21.pending.filter(p => p.url.indexOf('/api/auth/me') === 0).length === 1,
+      l21SingleNotifChat: ml21.s.followOnCalls.filter(x => x === 'notifications').length === 1 && ml21.s.followOnCalls.filter(x => x === 'chat').length === 1,
+      l401BlockedNotifChat: ml401.s.followOnCalls.filter(x => x === 'notifications' || x === 'chat').length === 0 && ml401.s.state._activeFeedSessionOwnerKey === 'anon' && ml401.s.doc.getElementById('youProfileName').textContent === '',
+      anonLoginOutcome,
+      subTabBeforeAuth,
+      retryNearbyOutcome,
+      searchThenFeedOutcome
+    };
+  }
+
+  // ---------------- SCENARIO N: F-2 Visible vs Background Community Writers, Mutations, and Dock Scenario A/B ----------------
+  {
+    const flushMicrotasks = async (n = 10) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
+    const makeCommEnv = (circle, screen) => {
+      const s = makeSandbox(circle, { includeExtendedScreens: true, currentUser: { id: 'u_alice', name: 'Alice', campus: 'Alpha' }, token: 'tok_alice' });
+      s.state.activeScreen = screen || 'feed';
+      s.state.activeCommunityId = 'comm_a';
+      s.state.activeCommunity = 'Alpha';
+      const pending = [];
+      s.setApi((url, reqOpts) => new Promise(resolve => pending.push({ url, reqOpts, resolve, _resolved: false })));
+      return { s, pending };
+    };
+    const resNext = (pending, substr, payload) => {
+      const r = pending.find(p => !p._resolved && p.url.includes(substr));
+      if (r) { r._resolved = true; r.resolve(payload); }
+      return r;
+    };
+
+    // N1 Order A: Background starts off-tab ('foryou') -> user opens visible 'community' -> visible wins, late background ignored
+    const na = makeCommEnv('foryou', 'feed');
+    const pBgA = na.s.loadCommunityScreen();
+    await flushMicrotasks();
+    const bgFeedReqA = na.pending.find(p => p.url.includes('public-feed'));
+    na.s.selectSubTab('community');
+    await flushMicrotasks();
+    const visFeedReqA = na.pending.filter(p => p.url.includes('public-feed') && p !== bgFeedReqA)[0];
+    visFeedReqA._resolved = true;
+    visFeedReqA.resolve({ success: true, moments: [{ id: 'vis_a1', primary_community_id: 'comm_a', main_img: 'v.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_vis_2', has_more: true });
+    await flushMicrotasks();
+    resNext(na.pending, '/api/community/detail', { success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+    resNext(na.pending, '/api/community/detail', { success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+    resNext(na.pending, '/api/community/discover', { success: true, near_you: [] });
+    bgFeedReqA._resolved = true;
+    bgFeedReqA.resolve({ success: true, moments: [{ id: 'bg_stale_a', primary_community_id: 'comm_a', main_img: 'b.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_bg_stale', has_more: false });
+    const bgAResult = await pBgA;
+    const orderAIds = na.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    // N2 Order B + Completed Snapshot: Visible active or completed refuses explicit { background: true } pre-fetch cleanly
+    const nb = makeCommEnv('community', 'feed');
+    const pVisB = nb.s.loadCommunityScreen();
+    await flushMicrotasks();
+    const callsDuringVis = nb.pending.length;
+    const revBeforeBgRefuse = nb.s.state._communityAuthoritativeWriterRev;
+    const bgSkipActive = await nb.s.loadCommunityScreen({ background: true });
+    const zeroCallsOnActiveRefuse = nb.pending.length === callsDuringVis && nb.s.state._communityAuthoritativeWriterRev === revBeforeBgRefuse;
+    resNext(nb.pending, '/api/community/detail', { success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+    resNext(nb.pending, 'public-feed', { success: true, moments: [{ id: 'vis_b1', primary_community_id: 'comm_a', main_img: 'v.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_b_2', has_more: true });
+    await pVisB;
+    resNext(nb.pending, '/api/community/discover', { success: true, near_you: [] });
+    await flushMicrotasks();
+    const callsAfterComplete = nb.pending.length;
+    const bgSkipCompleted = await nb.s.loadCommunityScreen({ background: true });
+    const completedSnapshotIntact = (
+      nb.pending.length === callsAfterComplete &&
+      nb.s.state.campusFeedCursor === 'cur_b_2' &&
+      nb.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean)[0] === 'vis_b1'
+    );
+
+    // N3 Dock Scenario A (preserve Page 1+2 DOM & cursor) vs Dock Scenario B (background replaces Page 1 off-screen & renders on return, invalidating old Page 2)
+    const nd = makeCommEnv('community', 'feed');
+    nd.s.loadCommunityScreen();
+    await flushMicrotasks();
+    resNext(nd.pending, '/api/community/detail', { success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+    resNext(nd.pending, 'public-feed', { success: true, moments: [{ id: 'm1', primary_community_id: 'comm_a', main_img: '1.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_2', has_more: true });
+    await flushMicrotasks();
+    resNext(nd.pending, '/api/community/discover', { success: true, near_you: [] });
+    const pNdMore = nd.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    resNext(nd.pending, 'cursor=cur_2', { success: true, moments: [{ id: 'm2', primary_community_id: 'comm_a', main_img: '2.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_3', has_more: true });
+    await pNdMore;
+    nd.s.switchScreenView('you');
+    nd.s.switchScreenView('feed');
+    const dockScenarioA = {
+      ids: nd.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
+      cursor: nd.s.state.campusFeedCursor,
+      btnDisabled: nd.s.doc.getElementById('campusMomentsLoadMoreBtn').disabled
+    };
+
+    // Scenario B: go off-screen to 'you', run background loadCommunityScreen, keep DOM untouched until returning to 'feed'
+    nd.s.switchScreenView('you');
+    const pBgB = nd.s.loadCommunityScreen({ background: true });
+    await flushMicrotasks();
+    const domBeforeBgSettle = nd.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+    resNext(nd.pending, '/api/community/detail', { success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'MUM' } });
+    resNext(nd.pending, 'public-feed', {
+      success: true,
+      moments: [
+        { id: 'm_f1', primary_community_id: 'comm_a', main_img: 'f1.jpg', pip_img: 'p.jpg' },
+        { id: 'm_f1', primary_community_id: 'comm_a', main_img: 'f1.jpg', pip_img: 'p.jpg' }
+      ],
+      next_cursor: 'cur_f_2',
+      has_more: true
+    });
+    const bgBRes = await pBgB;
+    const domAfterBgSettleStillOld = nd.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+    const netCountBeforeReturn = nd.pending.length;
+    nd.s.switchScreenView('feed');
+    const netCountAfterReturn = nd.pending.length;
+    const domAfterScenarioBReturn = nd.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+    const pMoreB2 = nd.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    resNext(nd.pending, 'cursor=cur_f_2', { success: true, moments: [{ id: 'm_f2', primary_community_id: 'comm_a', main_img: 'f2.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
+    await pMoreB2;
+    const domAfterBPage2 = nd.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+    nd.s.toggleAllCampusMomentsView();
+    const seqIdsAfterToggle = nd.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    // Failed background pre-fetch must NOT clobber good cached state or mark _campusNeedsDomSync
+    nd.s.switchScreenView('you');
+    const bgFailRes = await (() => {
+      const p = nd.s.loadCommunityScreen({ background: true });
+      return flushMicrotasks().then(() => {
+        resNext(nd.pending, '/api/community/detail', { success: false });
+        resNext(nd.pending, 'public-feed', { success: false, _status: 500 });
+        return p;
+      });
+    })();
+    const failedBgNoWipe = bgFailRes.error === true && nd.s.state._campusNeedsDomSync === false && nd.s.state.campusLastLoadedMoments.length === 2;
+
+    // N4 Mutation callers: publishCapturedMoment / handleDeleteCurrentMoment / handleDeletePerspectiveMoment & mutEpoch logout guard
+    const nm = makeCommEnv('foryou', 'feed');
+    nm.s.doc.getElementById('reviewCaptionInput').value = 'New moment';
+    let pubDone = false;
+    const pPub = nm.s.publishCapturedMoment().then(() => { pubDone = true; });
+    for (let i = 0; i < 40 && !pubDone; i++) {
+      await flushMicrotasks();
+      for (const p of nm.pending) {
+        if (p._resolved) continue;
+        p._resolved = true;
+        if (p.url.startsWith('/api/moments/capture')) {
+          p.resolve({ success: true, post: { id: 'p_new_1' } });
+        } else if (p.url.startsWith('/api/feed')) {
+          p.resolve({ success: true, feed: [], next_cursor: '', has_more: false });
+        } else if (p.url.startsWith('/api/community/detail')) {
+          p.resolve({ success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+        } else if (p.url.includes('public-feed')) {
+          p.resolve({ success: true, moments: [{ id: 'pub_bg_1', main_img: '1.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
+        } else if (p.url === '/api/me') {
+          p.resolve({ success: true, user: { id: 'u_alice', name: 'Alice' } });
+        } else {
+          p.resolve({ success: true, moments: [], memories: [], xp: 10, history: [] });
+        }
+      }
+    }
+    await pPub;
+    const pubBgNeedsSync = nm.s.state._campusNeedsDomSync === true && nm.s.state.campusLastLoadedMoments.some(m => m.id === 'pub_bg_1');
+
+    // handleDeletePerspectiveMoment while Community visible updates DOM directly
+    const nmp = makeCommEnv('community', 'feed');
+    nmp.s.state.currentViewingCluster = { id: 'cls_1', primary_moment: { id: 'pm_1' } };
+    const pDelPersp = nmp.s.handleDeletePerspectiveMoment('p_persp_1');
+    await flushMicrotasks();
+    resNext(nmp.pending, '/api/moments/delete', { success: true });
+    for (let i = 0; i < 20; i++) {
+      await flushMicrotasks();
+      for (const p of nmp.pending) {
+        if (p._resolved) continue;
+        p._resolved = true;
+        if (p.url.includes('public-feed')) {
+          p.resolve({ success: true, moments: [{ id: 'after_persp_del', primary_community_id: 'comm_a', main_img: '1.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
+        } else if (p.url.startsWith('/api/community/detail')) {
+          p.resolve({ success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+        } else {
+          p.resolve({ success: true, feed: [], cluster: { id: 'cls_1', perspectives: [] }, moments: [], memories: [], near_you: [] });
+        }
+      }
+    }
+    await pDelPersp;
+    const perspDelVisibleIds = nmp.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    // Logout mid-delete stops post-mutation reloads via mutEpoch
+    const nmd = makeCommEnv('community', 'feed');
+    nmd.s.state.activeDetailMoment = { id: 'p_del_1' };
+    const pDel = nmd.s.handleDeleteCurrentMoment();
+    await flushMicrotasks();
+    const callsBeforeLogoutDel = nmd.pending.length;
+    nmd.s.logoutUser();
+    resNext(nmd.pending, '/api/moments/delete', { success: true });
+    await pDel;
+    const deleteAfterLogoutNoReload = nmd.pending.length === callsBeforeLogoutDel;
+
+    out.scenarioN = {
+      orderABgSkipped: bgAResult && bgAResult.skipped === true,
+      orderAIds,
+      orderBBgSkipped: bgSkipActive && bgSkipActive.skipped === true && zeroCallsOnActiveRefuse,
+      completedSnapshotIntact: bgSkipCompleted && bgSkipCompleted.skipped === true && completedSnapshotIntact,
+      dockScenarioA,
+      dockScenarioB: {
+        bgOk: bgBRes && bgBRes.updated === true && bgBRes.count === 1,
+        domBeforeBgSettle,
+        domAfterBgSettleStillOld,
+        noExtraFetchOnReturn: netCountBeforeReturn === netCountAfterReturn,
+        domAfterScenarioBReturn,
+        domAfterBPage2,
+        seqIdsAfterToggle
+      },
+      failedBgNoWipe,
+      pubBgNeedsSync,
+      perspDelVisibleIds,
+      deleteAfterLogoutNoReload
+    };
+  }
+
+  // ---------------- SCENARIO O: F-3 Pending Page-2 Dock Leave/Return, Immediate Retry M2, Stale finally Alpha->Beta ----------------
+  {
+    const flushMicrotasks = async (n = 10) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
+    const resNext = (pending, substr, payload) => {
+      const r = pending.find(p => !p._resolved && p.url.includes(substr));
+      if (r) { r._resolved = true; r.resolve(payload); }
+      return r;
+    };
+    const makeF3Env = () => {
+      const s = makeSandbox('community', { includeExtendedScreens: true, currentUser: { id: 'u_alice', name: 'Alice' }, token: 'tok_alice' });
+      s.state.activeCommunityId = 'comm_a';
+      s.state.activeCommunity = 'Alpha';
+      const pending = [];
+      s.setApi((url, reqOpts) => new Promise(resolve => pending.push({ url, reqOpts, resolve, _resolved: false })));
+      return { s, pending };
+    };
+
+    // O1: Page 1 done -> Page 2 pending (M1) -> Dock You -> Dock Feed before M1 settles -> Immediate Retry (M2) -> M1 settles first -> M2 wins
+    const o1 = makeF3Env();
+    await (() => {
+      const p = o1.s.loadCommunityScreen();
+      return flushMicrotasks().then(() => {
+        resNext(o1.pending, '/api/community/detail', { success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+        resNext(o1.pending, 'public-feed', { success: true, moments: [{ id: 'a_m1', primary_community_id: 'comm_a', main_img: '1.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_2', has_more: true });
+        return p;
+      });
+    })();
+    resNext(o1.pending, '/api/community/discover', { success: true, near_you: [] });
+
+    const btn = o1.s.doc.getElementById('campusMomentsLoadMoreBtn');
+    const pM1 = o1.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    const m1Req = o1.pending.find(p => !p._resolved && p.url.includes('cursor=cur_2'));
+    const btnLockedDuringM1 = btn.disabled === true && btn.textContent === 'LOADING...';
+
+    o1.s.switchScreenView('you');
+    o1.s.switchScreenView('feed');
+    const dockReturnRecoverable = (
+      btn.disabled === false &&
+      btn.textContent === 'LOAD MORE MOMENTS ↓' &&
+      o1.s.state.campusFeedLoading === false &&
+      o1.s.state.campusFeedCursor === 'cur_2'
+    );
+
+    const pM2 = o1.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    const m2Req = o1.pending.find(p => !p._resolved && p !== m1Req && p.url.includes('cursor=cur_2'));
+    m1Req._resolved = true;
+    m1Req.resolve({ success: true, moments: [{ id: 'a_m1_stale', primary_community_id: 'comm_a', main_img: 's.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_bad', has_more: false });
+    await pM1;
+    const afterM1SettledM2StillLocked = (
+      btn.disabled === true &&
+      btn.textContent === 'LOADING...' &&
+      o1.s.state.campusFeedLoading === true &&
+      !o1.s.doc.getElementById('campusMomentsContainer').children.some(n => n.dataset && n.dataset.postId === 'a_m1_stale')
+    );
+
+    m2Req._resolved = true;
+    m2Req.resolve({ success: true, moments: [{ id: 'a_m2_ok', primary_community_id: 'comm_a', main_img: '2.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_3', has_more: false });
+    await pM2;
+    const afterM2Normalized = {
+      ids: o1.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
+      hasMoreNormalized: o1.s.state.campusFeedHasMore === false,
+      paginationHidden: o1.s.doc.getElementById('campusMomentsPagination').style.display === 'none',
+      btnRestored: btn.disabled === false && btn.textContent === 'LOAD MORE MOMENTS ↓'
+    };
+
+    // O2: Stale Alpha Page 2 finally while Beta Page 1/Page 2 loads + empty next_cursor normalization + network reject recovery
+    const o2 = makeF3Env();
+    await (() => {
+      const p = o2.s.loadCommunityScreen();
+      return flushMicrotasks().then(() => {
+        resNext(o2.pending, '/api/community/detail', { success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+        resNext(o2.pending, 'public-feed', { success: true, moments: [{ id: 'alpha_1', primary_community_id: 'comm_a', main_img: '1.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_a_2', has_more: true });
+        return p;
+      });
+    })();
+    resNext(o2.pending, '/api/community/discover', { success: true, near_you: [] });
+    const pAlphaMore = o2.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    const reqAlphaMore = o2.pending.find(p => !p._resolved && p.url.includes('cursor=cur_a_2'));
+
+    o2.s.switchCommunity('comm_b', 'Beta');
+    await flushMicrotasks();
+    // Test stale Alpha Page 2 finally while Beta Page 1 is still loading -> Beta spinner & campusFeedLoading stay active
+    const reqBetaFeed = o2.pending.find(p => !p._resolved && p !== reqAlphaMore && p.url.includes('public-feed'));
+    reqAlphaMore._resolved = true;
+    reqAlphaMore.resolve({ success: false, _network: true, error: 'Aborted' });
+    await pAlphaMore;
+    const betaPage1StillLoadingAfterAlphaMore = o2.s.state.campusFeedLoading === true;
+
+    resNext(o2.pending, '/api/community/detail', { success: true, campus: { id: 'comm_b', name: 'Beta', location: 'MUM' } });
+    reqBetaFeed._resolved = true;
+    reqBetaFeed.resolve({ success: true, moments: [{ id: 'beta_1', primary_community_id: 'comm_b', main_img: 'b1.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_b_2', has_more: true });
+    await flushMicrotasks();
+    resNext(o2.pending, '/api/community/discover', { success: true, near_you: [] });
+    const pBetaMore = o2.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    const reqBetaMore = o2.pending.find(p => !p._resolved && p.url.includes('cursor=cur_b_2'));
+    const o2Btn = o2.s.doc.getElementById('campusMomentsLoadMoreBtn');
+    const betaLockedAfterStaleAlphaFinally = (
+      betaPage1StillLoadingAfterAlphaMore &&
+      o2Btn.disabled === true &&
+      o2Btn.textContent === 'LOADING...' &&
+      o2.s.state.campusFeedLoading === true
+    );
+    // Test empty next_cursor with has_more:true normalizes to hasMore=false & toggle keeps View All parity
+    reqBetaMore._resolved = true;
+    reqBetaMore.resolve({ success: true, moments: [{ id: 'beta_2', primary_community_id: 'comm_b', main_img: 'b2.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: true });
+    await pBetaMore;
+    o2.s.toggleAllCampusMomentsView();
+    o2.s.toggleAllCampusMomentsView();
+    const emptyCursorHiddenEvenAfterToggle = (
+      o2.s.state.campusFeedHasMore === false &&
+      o2.s.doc.getElementById('campusMomentsPagination').style.display === 'none'
+    );
+
+    // O3: Active network reject recovers button cleanly so retry succeeds
+    const o3 = makeF3Env();
+    await (() => {
+      const p = o3.s.loadCommunityScreen();
+      return flushMicrotasks().then(() => {
+        resNext(o3.pending, '/api/community/detail', { success: true, campus: { id: 'comm_a', name: 'Alpha', location: 'DEL' } });
+        resNext(o3.pending, 'public-feed', { success: true, moments: [{ id: 'o3_1', primary_community_id: 'comm_a', main_img: '1.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_o3_2', has_more: true });
+        return p;
+      });
+    })();
+    resNext(o3.pending, '/api/community/discover', { success: true, near_you: [] });
+    const o3Btn = o3.s.doc.getElementById('campusMomentsLoadMoreBtn');
+    const pO3Fail = o3.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    resNext(o3.pending, 'cursor=cur_o3_2', { success: false, _network: true });
+    await pO3Fail;
+    const recoveredAfterReject = o3Btn.disabled === false && o3Btn.textContent === 'LOAD MORE MOMENTS ↓' && !o3.s.state.campusFeedLoading && o3.s.state.campusFeedCursor === 'cur_o3_2';
+    const pO3Retry = o3.s.loadMoreCampusMoments();
+    await flushMicrotasks();
+    resNext(o3.pending, 'cursor=cur_o3_2', { success: true, moments: [{ id: 'o3_2', primary_community_id: 'comm_a', main_img: '2.jpg', pip_img: 'p.jpg' }], next_cursor: 'cur_o3_3', has_more: true });
+    await pO3Retry;
+    const o3RetryIds = o3.s.doc.getElementById('campusMomentsContainer').children.map(n => n.dataset && n.dataset.postId).filter(Boolean);
+
+    out.scenarioO = {
+      btnLockedDuringM1,
+      dockReturnRecoverable,
+      afterM1SettledM2StillLocked,
+      afterM2Normalized,
+      betaLockedAfterStaleAlphaFinally,
+      emptyCursorHiddenEvenAfterToggle,
+      recoveredAfterReject,
+      o3RetryIds
+    };
+  }
+
   process.stdout.write(JSON.stringify(out));
 })().catch(function(err) {
   console.error(err && err.stack ? err.stack : err);
@@ -1949,6 +3794,220 @@ class FeedCommunitySeparationFrontendTest(unittest.TestCase):
         self.assertEqual(h["supersededRefreshDomIds"], ["newer_refresh_post"])
         self.assertTrue(h["screenLeaveRejected"])
         self.assertTrue(h["invalidTokenRejected"])
+
+    def test_19_frontend_you_screen_y1_y2_y3_and_standalone_connection_requests(self):
+        i = self.res["scenarioI"]
+        # loadYouScreen fallback & mid-flight session transitions
+        self.assertEqual(i["iYouAfterStaleFallback"]["uid"], "u_bob")
+        self.assertEqual(i["iYouAfterStaleFallback"]["activeUidStorage"], "u_bob")
+        self.assertNotEqual(i["iYouAfterStaleFallback"]["profileName"], "Alice Leaked")
+        self.assertNotEqual(i["iYouAfterStaleFallback"]["pendingCount"], 9)
+
+        self.assertTrue(i["iYouMidState"]["didNotCallMemoriesOrProgress"])
+        self.assertEqual(i["iYouMidState"]["pendingCountAfterStaleReq"], 0)
+        self.assertEqual(i["iYouMidState"]["momentsChildCount"], 0)
+
+        # Y1: standalone loadMyMoments
+        self.assertNotIn("ALICE_SECRET_CAMPUS", i["y1AfterStaleHtml"])
+        self.assertNotIn("ALICE_SECRET_CAMPUS", i["y1GridAfterStaleHtml"])
+        self.assertIn("BOB_POSITIVE_CAMPUS", i["y1BobHtml"])
+        self.assertIn("BOB_POSITIVE_CAMPUS", i["y1BobGridHtml"])
+
+        # Y2: standalone loadYouJournalThumbnails
+        self.assertEqual(i["y2ChildrenAfterStale"], 0)
+        self.assertEqual(i["y2HtmlAfterStale"], "")
+        self.assertIn("https://cdn.test/bob_journal.jpg", i["y2BobHtml"])
+
+        # Y3: standalone loadProgressScreen
+        self.assertEqual(i["y3AfterStale"]["youXp"], "0 XP")
+        self.assertEqual(i["y3AfterStale"]["historyLen"], 0)
+        self.assertEqual(i["y3Bob"]["youXp"], "100 XP")
+        self.assertEqual(i["y3Bob"]["progressLevel"], "01")
+        self.assertIn("Bob First Moment", i["y3Bob"]["historyHtml"])
+
+        # Standalone loadConnectionRequests & loadNotifications
+        self.assertEqual(i["crAfterStaleSession"]["pendingCount"], 0)
+        self.assertNotEqual(i["crAfterStaleSession"]["secDisplay"], "block")
+        self.assertEqual(i["crAfterStaleSession"]["containerCount"], 0)
+        self.assertEqual(i["crFreshCount"], 1)
+        self.assertIn("BOB_FRESH", i["crRenderedHtml"])
+        self.assertNotIn("BOB_STALE", i["crRenderedHtml"])
+        self.assertTrue(i["acceptDidNotReloadForBob"])
+
+    def test_20_frontend_detail_cluster_campus_pulse_and_global_races(self):
+        j = self.res["scenarioJ"]
+        # Detail modal + close + isolated non-permissive fallback
+        self.assertTrue(j["bobIssuedSecondRequest"])
+        self.assertIsNone(j["afterAliceDetail"]["activeDetailId"])
+        self.assertFalse(j["afterAliceDetail"]["cachedAlice"])
+        self.assertEqual(j["afterAliceDetail"]["openedCount"], 0)
+        self.assertEqual(j["afterBobDetail"]["caption"], "BOB_LEGIT_CAPTION")
+        self.assertEqual(j["afterBobDetail"]["cachedCaption"], "BOB_LEGIT_CAPTION")
+        self.assertTrue(j["detailClosedMidRejected"])
+        self.assertTrue(j["isolatedFallbackRejected"])
+
+        # Cluster modal across all 3 awaits + close + positive control
+        self.assertTrue(j["cm1RejectedAll"])
+        self.assertTrue(j["cm2StoppedBeforeThirdAwait"])
+        self.assertTrue(j["cm3ThirdAwaitRejected"])
+        self.assertTrue(j["cmCloseMidRejected"])
+        self.assertEqual(j["cmBobOk"]["clusterId"], "cls_bob_ok")
+        self.assertIn("bob_persp", j["cmBobOk"]["perspHtml"])
+
+        # Campus page + context/return-context callbacks
+        self.assertEqual(j["cpAfterStaleDetail"]["activeCommId"], "comm_beta")
+        self.assertEqual(j["cpAfterStaleDetail"]["activeCommName"], "Beta Hub")
+        self.assertEqual(j["cpAfterStaleDetail"]["headerTitle"], "Beta Hub")
+        self.assertEqual(j["cpCallbackResult"]["status"], "Member")
+        self.assertEqual(j["cpCallbackResult"]["contributed"], "7 moments")
+        self.assertEqual(j["cpCallbackResult"]["headline"], "Beta calm headline")
+
+        # Live pulse & global feed
+        self.assertEqual(j["lpAfterLeaveLen"], 0)
+        self.assertEqual(j["lpBobIds"], ["pulse_bob_ok"])
+        self.assertEqual(j["gfRegionRaceIds"], ["asia_ok_1"])
+        self.assertEqual(j["gfAfterTabLeaveIds"], ["asia_ok_1"])
+        self.assertEqual(j["gfAfterSessionIds"], ["asia_ok_1"])
+
+    def test_21_frontend_exact_community_match_pagination_and_around_you(self):
+        k = self.res["scenarioK"]
+        self.assertEqual(k["publicFeedRequestsFromSwitch"], 1)
+        self.assertEqual(k["afterStaleCommA"]["activeCommId"], "comm_b")
+        self.assertEqual(k["afterStaleCommA"]["activeCommName"], "Beta")
+        self.assertEqual(k["afterStaleCommA"]["momentsCount"], 0)
+        self.assertTrue(k["afterStaleCommA"]["stillLoadingB"])
+        self.assertTrue(k["mismatchedDetailRejected"])
+        self.assertEqual(k["loadMoreRequestsCount"], 1)
+        self.assertEqual(k["afterSwitchToC"]["activeCommId"], "comm_c")
+        self.assertTrue(k["afterSwitchToC"]["campusFeedLoadingStillTrueForC"])
+        self.assertTrue(k["afterSwitchToC"]["aroundYouNotClobberedByB"])
+        self.assertTrue(k["afterSwitchToC"]["momentsNotClobberedByB"])
+        self.assertEqual(k["commCPositive"]["cardIds"], ["comm_c_post_1"])
+        self.assertIn("Gamma Neighbor OK", k["commCPositive"]["aroundHtml"])
+        self.assertEqual(k["moreAfterLeaveIds"], ["comm_c_post_1"])
+
+    def test_22_frontend_strict_bucket_isolation_and_fail_closed_unknown_buckets(self):
+        l = self.res["scenarioL"]
+        self.assertTrue(l["unknownBucketInvalidFlag"])
+        self.assertTrue(l["unknownBucketRejected"])
+        self.assertTrue(l["unknownReloadBucketRejected"])
+        self.assertFalse(l["spoofedCtxValid"])
+        self.assertEqual(l["nextNeg"], -1)
+        self.assertEqual(l["getNeg"], -1)
+        self.assertTrue(l["scopedSurvivesTabSweep"])
+        self.assertTrue(l["youCompletedAcrossTabSwitches"])
+        self.assertTrue(l["tabSurvivesScopedOps"])
+        self.assertTrue(l["bothInvalidatedOnSession"])
+
+    def test_23_frontend_f1_boot_auth_watchdog_and_settlement(self):
+        m = self.res["scenarioM"]
+        # M1: No token + stale storage
+        self.assertTrue(m["m1Boot"]["currentUserNull"])
+        self.assertEqual(m["m1Boot"]["ownerKey"], "anon")
+        self.assertTrue(m["m1Boot"]["attemptNull"])
+        self.assertTrue(m["m1Boot"]["activeUidEmpty"])
+        self.assertEqual(m["m1AuthMeCalls"], 0)
+        self.assertEqual(m["m1PostIds"], ["public_ok_1"])
+
+        # M2: Token + matching legacy kandid_user -> auth_pending dormant -> promotes on /api/auth/me 200
+        self.assertEqual(m["m2BootOwner"], "auth_pending")
+        self.assertEqual(m["m2PreActiveUid"], "")
+        self.assertEqual(m["m2PreAuth"]["feedRequestsDuringPending"], 0)
+        self.assertTrue(m["m2PreAuth"]["dormantCacheKept"])
+        self.assertEqual(m["m2PreAuth"]["preAuthCardsLen"], 0)
+        self.assertTrue(m["m2PreAuth"]["skeletonShown"])
+        self.assertEqual(m["m2PostPromote"]["ownerKey"], "user:u_alice")
+        self.assertEqual(m["m2PostPromote"]["epoch"], 0)
+        self.assertEqual(m["m2PostPromote"]["postIds"], ["alice_cached_m2"])
+
+        # M3: Mismatched Bob token + stale Alice cache -> evicts Alice cache, renders Bob
+        self.assertTrue(m["m3AliceEvicted"])
+        self.assertEqual(m["m3BobIds"], ["bob_live_m3"])
+
+        # Watchdog Cases A-D
+        wd_a = m["wdAOutcome"]
+        self.assertTrue(wd_a["settled"])
+        self.assertTrue(wd_a["currentCheckFalse"])
+        self.assertEqual(wd_a["ownerKey"], "auth_pending")
+        self.assertTrue(wd_a["currentUserNull"])
+        self.assertTrue(wd_a["kandidUserNull"])
+        self.assertTrue(wd_a["kandidUidNull"])
+        self.assertTrue(wd_a["tokenPreserved"])
+        self.assertTrue(wd_a["youDomEmpty"])
+
+        wd_b = m["wdBOutcome"]
+        self.assertTrue(wd_b["attemptId2"])
+        self.assertTrue(wd_b["aliceStaysUser"])
+        self.assertTrue(wd_b["ownerAlice"])
+        self.assertTrue(wd_b["tokenKept"])
+
+        wd_c = m["wdCOutcome"]
+        self.assertTrue(wd_c["aliceOnly"])
+        self.assertTrue(wd_c["ownerAlice"])
+        self.assertTrue(wd_c["storedUidAlice"])
+
+        self.assertTrue(all(m["wdD1Outcome"].values()), m["wdD1Outcome"])
+        self.assertTrue(all(m["wdD2Outcome"].values()), m["wdD2Outcome"])
+
+        # Settlement matrix: transient timeout, retry, /api/me 401/500, UID conflict, token swap, undefined, Listener order
+        self.assertTrue(all(m["timeoutUnresolved"].values()), m["timeoutUnresolved"])
+        self.assertTrue(m["retryAfterTimeout"]["attempt2Ok"])
+        self.assertEqual(m["retryAfterTimeout"]["feedIds"], ["alice_retry_feed_1"])
+        self.assertTrue(m["retryAfterTimeout"]["notifAndChatDispatched"])
+        self.assertTrue(m["retryAfterTimeout"]["youScreenRetried"])
+        self.assertTrue(all(m["subTabBeforeAuth"].values()), m["subTabBeforeAuth"])
+        self.assertTrue(all(m["retryNearbyOutcome"].values()), m["retryNearbyOutcome"])
+        self.assertTrue(all(m["searchThenFeedOutcome"].values()), m["searchThenFeedOutcome"])
+        self.assertTrue(all(m["me401Outcome"].values()), m["me401Outcome"])
+        self.assertTrue(all(m["me500Outcome"].values()), m["me500Outcome"])
+        self.assertTrue(m["uidConflictRejected"])
+        self.assertTrue(m["tokenSwapRejected"])
+        self.assertTrue(m["undefinedOwnerReset"])
+        self.assertTrue(m["l12Done"])
+        self.assertTrue(all(m["l12CallsAfterAuthMe"].values()), m["l12CallsAfterAuthMe"])
+        self.assertTrue(m["l12YouOk"])
+        self.assertTrue(m["l21SingleAuthMe"])
+        self.assertTrue(m["l21SingleNotifChat"])
+        self.assertTrue(m["l401BlockedNotifChat"])
+        self.assertTrue(all(m["anonLoginOutcome"].values()), m["anonLoginOutcome"])
+
+    def test_24_frontend_f2_community_background_visible_and_mutations(self):
+        n = self.res["scenarioN"]
+        self.assertTrue(n["orderABgSkipped"])
+        self.assertEqual(n["orderAIds"], ["vis_a1"])
+        self.assertTrue(n["orderBBgSkipped"])
+        self.assertTrue(n["completedSnapshotIntact"])
+        self.assertEqual(n["dockScenarioA"]["ids"], ["m1", "m2"])
+        self.assertEqual(n["dockScenarioA"]["cursor"], "cur_3")
+        self.assertFalse(n["dockScenarioA"]["btnDisabled"])
+
+        sb = n["dockScenarioB"]
+        self.assertTrue(sb["bgOk"])
+        self.assertEqual(sb["domBeforeBgSettle"], ["m1", "m2"])
+        self.assertEqual(sb["domAfterBgSettleStillOld"], ["m1", "m2"])
+        self.assertTrue(sb["noExtraFetchOnReturn"])
+        self.assertEqual(sb["domAfterScenarioBReturn"], ["m_f1"])
+        self.assertEqual(sb["domAfterBPage2"], ["m_f1", "m_f2"])
+        self.assertEqual(sb["seqIdsAfterToggle"], ["m_f1", "m_f2"])
+
+        self.assertTrue(n["failedBgNoWipe"])
+        self.assertTrue(n["pubBgNeedsSync"])
+        self.assertEqual(n["perspDelVisibleIds"], ["after_persp_del"])
+        self.assertTrue(n["deleteAfterLogoutNoReload"])
+
+    def test_25_frontend_f3_pagination_controls_and_dock_recovery(self):
+        o = self.res["scenarioO"]
+        self.assertTrue(o["btnLockedDuringM1"])
+        self.assertTrue(o["dockReturnRecoverable"])
+        self.assertTrue(o["afterM1SettledM2StillLocked"])
+        self.assertEqual(o["afterM2Normalized"]["ids"], ["a_m1", "a_m2_ok"])
+        self.assertTrue(o["afterM2Normalized"]["hasMoreNormalized"])
+        self.assertTrue(o["afterM2Normalized"]["paginationHidden"])
+        self.assertTrue(o["afterM2Normalized"]["btnRestored"])
+        self.assertTrue(o["betaLockedAfterStaleAlphaFinally"])
+        self.assertTrue(o["emptyCursorHiddenEvenAfterToggle"])
+        self.assertTrue(o["recoveredAfterReject"])
+        self.assertEqual(o["o3RetryIds"], ["o3_1", "o3_2"])
 
 
 class FeedCommunitySeparationPostgresTest(unittest.TestCase):
