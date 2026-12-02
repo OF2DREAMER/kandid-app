@@ -1266,11 +1266,11 @@ function makeSandbox(initialCircle, opts) {
 (async () => {
   const out = {};
 
-  // Scenario A: Personal post label sanitization & non-clickable header (Test 10)
+  // Scenario A: Personal post label sanitization & non-clickable header across For You (stripped label per #63) + Nearby (plain location per #60) (Test 10)
   {
     const s = makeSandbox('foryou');
     const c = s.doc.getElementById('feedStreamContainer');
-    s.renderFeedCards([
+    const personalSamplePosts = [
       {
         id: 'p_placeholder',
         author_handle: 'alice',
@@ -1301,11 +1301,18 @@ function makeSandbox(initialCircle, opts) {
         main_img: 'a.jpg',
         pip_img: 'b.jpg'
       }
-    ], c, { append: false, circle: 'foryou' });
+    ];
+    s.renderFeedCards(personalSamplePosts, c, { append: false, circle: 'foryou' });
+
+    const sNearby = makeSandbox('nearby');
+    const cNearby = sNearby.doc.getElementById('nearbyMomentsContainer');
+    sNearby.renderFeedCards(personalSamplePosts, cNearby, { append: false, circle: 'nearby' });
 
     out.scenarioA = {
       ids: c.children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
-      htmls: c.children.map(n => n.innerHTML)
+      htmls: c.children.map(n => n.innerHTML),
+      nearbyIds: cNearby.children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
+      nearbyHtmls: cNearby.children.map(n => n.innerHTML)
     };
   }
 
@@ -3694,9 +3701,18 @@ class FeedCommunitySeparationFrontendTest(unittest.TestCase):
             self.assertNotIn("openCampusPage", html)
             self.assertNotIn("Open Community Page", html)
             self.assertNotIn("NORTH CITY COMMUNITY", html)
-        self.assertIn("AROUND YOU", a["htmls"][0])
-        self.assertIn("INDIRANAGAR, BENGALURU", a["htmls"][1])
-        self.assertIn("NORTH CITY UNIVERSITY", a["htmls"][2])
+        self.assertNotIn("AROUND YOU", a["htmls"][0])
+        self.assertNotIn("INDIRANAGAR, BENGALURU", a["htmls"][1])
+        self.assertNotIn("NORTH CITY UNIVERSITY", a["htmls"][2])
+
+        self.assertEqual(a["nearbyIds"], ["p_placeholder", "p_city_plus_campus", "p_coincide_comm_name"])
+        for html in a["nearbyHtmls"]:
+            self.assertNotIn("openCampusPage", html)
+            self.assertNotIn("Open Community Page", html)
+            self.assertNotIn("NORTH CITY COMMUNITY", html)
+        self.assertIn("AROUND YOU", a["nearbyHtmls"][0])
+        self.assertIn("INDIRANAGAR, BENGALURU", a["nearbyHtmls"][1])
+        self.assertIn("NORTH CITY UNIVERSITY", a["nearbyHtmls"][2])
 
     def test_11_frontend_community_and_live_pulse_keep_navigation(self):
         d = self.res["scenarioD"]
