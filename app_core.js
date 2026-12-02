@@ -5484,13 +5484,27 @@ function formatTimeAgoClean(createdStr) {
 }
 window.formatTimeAgoClean = formatTimeAgoClean;
 
+// Compact, lowercase timestamp used beside the author handle on For You cards:
+// "just now", "2m ago", "2h ago", "3d ago". Reuses the relative math in
+// formatTimeAgoClean so both formatters always agree.
+function formatFeedCardTime(createdStr) {
+    var label = String(formatTimeAgoClean(createdStr) || '').toLowerCase();
+    if (!label) return 'just now';
+    if (label === 'just now') return 'just now';
+    var match = label.match(/^(\d+)\s+(min|hr|day|days|week|weeks|month|months)\s+ago$/);
+    var units = { min: 'm', hr: 'h', day: 'd', days: 'd', week: 'w', weeks: 'w', month: 'mo', months: 'mo' };
+    if (match && units[match[2]]) return match[1] + units[match[2]] + ' ago';
+    return label;
+}
+window.formatFeedCardTime = formatFeedCardTime;
+
 function updateAllMomentTimestamps() {
     var elements = document.querySelectorAll('.moment-live-timestamp[data-created-at]');
     if (!elements || elements.length === 0) return;
     elements.forEach(function(el) {
         var raw = el.getAttribute('data-created-at');
         if (raw) {
-            var next = formatTimeAgoClean(raw);
+            var next = el.getAttribute('data-time-style') === 'compact' ? formatFeedCardTime(raw) : formatTimeAgoClean(raw);
             if (el.textContent !== next) {
                 el.textContent = next;
             }
@@ -5535,6 +5549,64 @@ function captureCurrentGeoLocation() {
     }, { timeout: 3500, maximumAge: 60000 });
 }
 
+// =====================================================================
+// COUNT-FREE COLLECTIVE REACTIONS
+// Feed cards show who reacted (real user avatars) and the reaction emojis.
+// Numeric reaction counts are never rendered inside this component.
+// =====================================================================
+function collectiveReactionPillHtml(reactionUsers, reactionEmojis, myReaction) {
+  var people = Array.isArray(reactionUsers) ? reactionUsers : [];
+  if (!people.length) return '';
+
+  var emojis = [];
+  var sourceEmojis = Array.isArray(reactionEmojis) ? reactionEmojis : [];
+  var i;
+  for (i = 0; i < sourceEmojis.length; i++) {
+    var value = String(sourceEmojis[i] || '');
+    if (value && emojis.indexOf(value) === -1 && emojis.length < 3) emojis.push(value);
+  }
+  if (!emojis.length) {
+    for (i = 0; i < people.length; i++) {
+      var own = String((people[i] && people[i].emoji) || '');
+      if (own && emojis.indexOf(own) === -1 && emojis.length < 3) emojis.push(own);
+    }
+  }
+
+  var stackHtml = '';
+  for (i = 0; i < people.length; i++) {
+    var person = people[i] || {};
+    var handle = String(person.handle || '');
+    var initial = (handle.replace(/^@/, '').charAt(0) || 'K').toUpperCase();
+    var avatarInner = person.avatar_url
+      ? '<img src="' + escapeHtml(person.avatar_url) + '" alt="" loading="lazy">'
+      : '<span class="collective-reaction-avatar-initial">' + escapeHtml(initial) + '</span>';
+    stackHtml += '<span class="collective-reaction-avatar" title="' +
+      escapeHtml(handle ? '@' + handle : String(person.name || '')) + '">' + avatarInner + '</span>';
+  }
+
+  var emojiHtml = '';
+  for (i = 0; i < emojis.length; i++) {
+    emojiHtml += '<span class="collective-reaction-emoji">' + escapeHtml(emojis[i]) + '</span>';
+  }
+
+  return '<div class="collective-reaction-pill' + (myReaction ? ' is-reacted' : '') + '" role="img" aria-label="People reacted to this moment">' +
+    '<span class="collective-reaction-stack">' + stackHtml + '</span>' +
+    (emojiHtml ? '<span class="collective-reaction-emojis">' + emojiHtml + '</span>' : '') +
+  '</div>';
+}
+window.collectiveReactionPillHtml = collectiveReactionPillHtml;
+
+// Re-render every mounted card's pill for one post from server data.
+function updateCollectiveReactionPills(postId, payload) {
+  if (!postId || !payload) return;
+  var slots = document.querySelectorAll('[data-reaction-slot]');
+  for (var i = 0; i < slots.length; i++) {
+    if (slots[i].getAttribute('data-reaction-slot') !== String(postId)) continue;
+    slots[i].innerHTML = collectiveReactionPillHtml(payload.reaction_users, payload.reaction_emojis, payload.my_reaction);
+  }
+}
+window.updateCollectiveReactionPills = updateCollectiveReactionPills;
+
 function renderFeedCards(moments, container, options) {
   options = options || {};
   var append = options.append === true;
@@ -5542,10 +5614,19 @@ function renderFeedCards(moments, container, options) {
   var circle = explicitCircle || state.activeCircle || 'foryou';
   var containerId = (container && container.id) ? String(container.id) : '';
   var isCommunityContainer = (containerId === 'livePulseMomentsContainer' || containerId === 'collectiveMemoryMomentsContainer');
-  var isForYouCard = (circle === 'foryou' &&
+  // The count-free compact card is used by the personal feeds that ask for it
+  // explicitly: For You and Nearby. Option-less / legacy callers keep the
+  // community-aware layout below even when state.activeCircle is 'foryou', and
+  // a For You render must never compact the Nearby container.
+  var isCompactCard = Boolean(
     !options.communityContext &&
     !isCommunityContainer &&
-    containerId !== 'nearbyMomentsContainer');
+    (explicitCircle === 'nearby' ||
+      (explicitCircle === 'foryou' && containerId !== 'nearbyMomentsContainer'))
+  );
+  // Nearby shares the compact chrome and footer but keeps its own location line:
+  // #60 requires Nearby to render a plain, non-clickable location header.
+  var isNearbyCard = (explicitCircle === 'nearby');
   var isPersonalFeedContext = Boolean(
     !options.communityContext &&
     !isCommunityContainer &&
@@ -5581,7 +5662,11 @@ function renderFeedCards(moments, container, options) {
     var postId = m && m.id ? String(m.id) : '';
     if (postId && (feedState.loadedIds.has(postId) || knownIds.has(postId))) return;
     var card = document.createElement('article');
-    card.className = 'bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-3.5 flex flex-col gap-3 shadow-2xl relative kandid-card';
+    // Compact variant (For You and Nearby): tighter padding and card gap, no
+    // reserved label row, no divider above the footer.
+    card.className = isCompactCard
+      ? 'bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-2.5 flex flex-col gap-2 shadow-2xl relative kandid-card'
+      : 'bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-3.5 flex flex-col gap-3 shadow-2xl relative kandid-card';
     card.dataset.postId = m.id;
 
     var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'kindid.creator');
@@ -5621,6 +5706,11 @@ function renderFeedCards(moments, container, options) {
       commTarget = '';
     }
     var timeAgo = escapeHtml(m.created_at ? formatTimeAgoClean(m.created_at) : (m.timeAgo || m.time_ago || 'JUST NOW').toUpperCase());
+    // Compact card: no community label row at all (no reserved space); the
+    // lowercase timestamp lives in the footer, beside the author handle.
+    var cardTime = isCompactCard
+      ? escapeHtml(m.created_at ? formatFeedCardTime(m.created_at) : formatFeedCardTime(m.timeAgo || m.time_ago || ''))
+      : '';
     var captionText = escapeHtml(m.caption || 'Raw unfiltered moment.');
 
     var avatarSrc = m.avatar_url;
@@ -5628,16 +5718,13 @@ function renderFeedCards(moments, container, options) {
       ? '<img src="' + escapeHtml(avatarSrc) + '" class="w-full h-full object-cover">'
       : '<span class="text-[9px] font-mono-tag font-bold text-zinc-300">K</span>';
 
-    var realmojis = m.realmojis || {};
-    var reactionPillsHtml = '';
-    for (var emoji in realmojis) {
-      if (realmojis[emoji] > 0) {
-        reactionPillsHtml += '<button class="realmoji-btn inline-flex items-center gap-1 px-2 py-0.5 bg-zinc-900 border border-zinc-800 rounded-md text-[9px] font-mono-tag active:scale-95 transition-transform cursor-pointer" data-emoji="' + escapeHtml(emoji) + '">' +
-          '<span>' + escapeHtml(emoji) + '</span>' +
-          '<span class="emoji-count-num text-[8px] font-bold text-zinc-300">' + realmojis[emoji] + '</span>' +
-        '</button>';
-      }
+    // Count-free: real reactors and their emojis, never a numeric count.
+    if (!Array.isArray(m.reaction_users)) {
+      m.reaction_users = [];
+      m.reaction_emojis = [];
+      m.my_reaction = '';
     }
+    var reactionPillHtml = collectiveReactionPillHtml(m.reaction_users, m.reaction_emojis, m.my_reaction);
 
     var mainImgSrc = kandidCloudinaryFeedUrl(m.main_img || m.mainImg || '', KANDID_FEED_MAIN_MAX_WIDTH);
     var pipImgSrc = kandidCloudinaryFeedUrl(m.pip_img || m.pipImg || '', KANDID_FEED_PIP_MAX_WIDTH);
@@ -5672,8 +5759,12 @@ function renderFeedCards(moments, container, options) {
       state.momentCache[m.id] = m;
     }
 
+    var footerClass = isCompactCard
+      ? 'flex items-center justify-between gap-2'
+      : 'flex items-center justify-between pt-2 border-t border-zinc-900';
     var timestampHtml = '<span class="text-[10px] text-zinc-500 font-mono-tag uppercase select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' + timeAgo + '</span>';
-    var metaBannerHtml = isForYouCard
+    var compactTimestampHtml = '<span class="text-[10px] text-zinc-500 select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(m.created_at || '') + '">' + cardTime + '</span>';
+    var metaBannerHtml = (isCompactCard && !isNearbyCard)
       ? ''
       : '<div class="flex items-center justify-between text-[10px] font-mono-tag select-none">' +
           (commTarget
@@ -5683,19 +5774,20 @@ function renderFeedCards(moments, container, options) {
             : '<div class="font-medium tracking-wider uppercase text-zinc-400">' +
                 '<span class="inline-flex items-center gap-1"><span aria-hidden="true">⌖</span><span>' + headerLabelText + '</span></span>' +
               '</div>') +
-          timestampHtml +
+          (isCompactCard ? '' : timestampHtml) +
         '</div>';
     var authorLinkHtml =
-      '<div class="' + (isForYouCard ? 'min-w-0 ' : '') + 'flex items-center gap-2 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
-        '<div class="w-6 h-6 ' + (isForYouCard ? 'shrink-0 ' : '') + 'rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
+      '<div class="' + (isCompactCard ? 'min-w-0 flex-1 ' : '') + 'flex items-center gap-2 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
+        '<div class="w-6 h-6 ' + (isCompactCard ? 'shrink-0 ' : '') + 'rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
           avatarHtml +
         '</div>' +
-        '<span class="' + (isForYouCard ? 'min-w-0 truncate ' : '') + 'text-[11px] text-zinc-300 font-medium">@' + authorHandle + '</span>' +
+        '<span class="' + (isCompactCard ? 'min-w-0 truncate ' : '') + 'text-[11px] text-zinc-300 font-medium">@' + authorHandle + '</span>' +
       '</div>';
-    var footerAuthorHtml = isForYouCard
-      ? '<div class="min-w-0 flex-1 flex items-center justify-between gap-2">' +
+    var footerAuthorHtml = isCompactCard
+      ? '<div class="min-w-0 flex-1 flex items-center gap-1.5">' +
           authorLinkHtml +
-          timestampHtml +
+          '<span class="text-[10px] text-zinc-600 select-none shrink-0" aria-hidden="true">·</span>' +
+          compactTimestampHtml +
         '</div>'
       : authorLinkHtml;
 
@@ -5708,14 +5800,10 @@ function renderFeedCards(moments, container, options) {
           '<img src="' + escapeHtml(pipImgSrc) + '" class="w-full h-full object-cover pip-sub-img" alt="Selfie Photo">' +
         '</div>' +
         clusterBadgeHtml +
-        (reactionPillsHtml ?
-          '<div class="reaction-badge-group absolute bottom-2.5 right-2.5 z-10 flex items-center gap-1 bg-black/60 backdrop-blur-md px-1.5 py-1 rounded-xl border border-white/10 shadow-lg pointer-events-auto select-none" onclick="event.stopPropagation();">' +
-            reactionPillsHtml +
-          '</div>' : '') +
         '<div class="double-tap-burst">🔥</div>' +
       '</div>' +
 
-      '<div class="space-y-2 px-0.5">' +
+      '<div class="' + (isCompactCard ? 'space-y-1.5 px-0.5' : 'space-y-2 px-0.5') + '">' +
         metaBannerHtml +
 
         '<p class="text-[12px] text-zinc-200 font-normal leading-relaxed">' +
@@ -5724,10 +5812,11 @@ function renderFeedCards(moments, container, options) {
 
         audioPlayerBarHtml +
 
-        '<div class="flex items-center justify-between' + (isForYouCard ? ' gap-2' : '') + ' pt-2 border-t border-zinc-900">' +
+        '<div class="' + footerClass + '">' +
           footerAuthorHtml +
 
-          '<div class="' + (isForYouCard ? 'shrink-0 ' : '') + 'flex items-center gap-1.5">' +
+          '<div class="' + (isCompactCard ? 'shrink-0 ' : '') + 'flex items-center gap-1.5">' +
+            '<div class="collective-reaction-slot" data-reaction-slot="' + escapeHtml(String(m.id || '')) + '" onclick="event.stopPropagation();">' + reactionPillHtml + '</div>' +
             '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + m.id + '\')" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 text-[9px] font-mono-tag font-bold tracking-wider transition cursor-pointer active:scale-95 shadow-sm" title="Flex to Story">' +
               '<span>↗</span> <span>Share</span>' +
             '</button>' +
@@ -5972,10 +6061,15 @@ function attachCardInteractions(card, momentData) {
 async function triggerReaction(postId, emoji, btnEl) {
   playTactileFeedback('xp');
   showToast('Reacted ' + emoji + ' ✦');
-  await apiRequest('/api/react', {
+  var data = await apiRequest('/api/react', {
     method: 'POST',
     body: JSON.stringify({ postId: postId, emoji: emoji })
   });
+  // Same reaction request as before; the pill re-renders from the server's
+  // authoritative reactor list so the viewer's own state stays accurate.
+  if (data && data.success) {
+    updateCollectiveReactionPills(postId, data);
+  }
 }
 
 // =====================================================================

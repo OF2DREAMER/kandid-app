@@ -2115,6 +2115,65 @@ def validate_reaction_emoji(value):
     return value
 
 
+# --- Count-free collective reactions --------------------------------------
+# Feed cards show who reacted and with which emoji instead of a numeric count.
+# The stack stays small and the emoji row compact, so both lists are capped.
+REACTION_PILL_MAX_USERS = 5
+REACTION_PILL_MAX_EMOJIS = 3
+
+
+def load_reaction_pill(cursor, post_ids, viewer_id=""):
+    """Return (reactors, emojis, my_reaction) maps for the given posts.
+
+    `reactors[post_id]` is a list of real reacting users, newest reaction
+    first, one entry per user (a user may hold several emoji rows on the same
+    post, so later rows for that user are skipped). Counts are deliberately
+    NOT returned here: the reaction pill renders people and emojis only.
+    """
+    reactors = {}
+    emojis = {}
+    my_reaction = {}
+    ids = [pid for pid in (post_ids or []) if pid]
+    if not ids:
+        return reactors, emojis, my_reaction
+
+    placeholders = ",".join("?" for _ in ids)
+    cursor.execute(
+        "SELECT r.post_id, r.emoji, r.user_id, "
+        "COALESCE(u.handle, '') AS handle, "
+        "COALESCE(u.name, '') AS name, "
+        "COALESCE(u.avatar_url, '') AS avatar_url "
+        "FROM reactions r LEFT JOIN users u ON u.id = r.user_id "
+        "WHERE r.post_id IN (%s) "
+        "ORDER BY r.created_at DESC, r.id DESC" % placeholders,
+        tuple(ids),
+    )
+    seen = set()
+    for row in cursor.fetchall():
+        post_id = row["post_id"]
+        emoji_list = emojis.setdefault(post_id, [])
+        if row["emoji"] not in emoji_list and len(emoji_list) < REACTION_PILL_MAX_EMOJIS:
+            emoji_list.append(row["emoji"])
+        if viewer_id and row["user_id"] == viewer_id:
+            # Reactions are ordered newest first, so this is the viewer's
+            # current reaction for the post.
+            if post_id not in my_reaction:
+                my_reaction[post_id] = row["emoji"]
+        key = (post_id, row["user_id"])
+        stack = reactors.setdefault(post_id, [])
+        if key in seen or len(stack) >= REACTION_PILL_MAX_USERS:
+            continue
+        seen.add(key)
+        stack.append({
+            "user_id": row["user_id"],
+            "handle": row["handle"],
+            "name": row["name"],
+            "avatar_url": row["avatar_url"],
+            "emoji": row["emoji"],
+        })
+    return reactors, emojis, my_reaction
+
+
 # --- B2-SEC-14: avatar / cover / media URL attribute-injection hardening ---
 # Client code interpolates these values into HTML attributes, so only a
 # closed set of origins is accepted: empty, relative /uploads/... paths, and
@@ -8117,8 +8176,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 for r in cursor.fetchall():
                     realmoji_map.setdefault(r["post_id"], {})[r["emoji"]] = r["cnt"]
 
+            # Count-free reaction pill detail (real reactors + the viewer's
+            # own reaction). `realmojis` counts are unchanged for every other
+            # consumer; the feed card simply no longer renders them.
+            pill_users, pill_emojis, pill_mine = load_reaction_pill(
+                cursor, [p["id"] for p in posts], user_id
+            )
+
             for p in posts:
                 p["realmojis"] = realmoji_map.get(p["id"], {})
+                p["reaction_users"] = pill_users.get(p["id"], [])
+                p["reaction_emojis"] = pill_emojis.get(p["id"], [])
+                p["my_reaction"] = pill_mine.get(p["id"], "")
                 p["timeAgo"] = format_time_ago(p.get("created_at", ""))
 
                 # Feed posts are strictly Open Journal / non-community moments
@@ -16600,8 +16669,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (post_id,))
             tallies = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
+            # Same reaction response contract plus the count-free pill detail
+            # so the card can re-render without a second request.
+            pill_users, pill_emojis, pill_mine = load_reaction_pill(cursor, [post_id], user_id)
             conn.close()
-            return self.send_json(200, {"success": True, "realmojis": tallies, "photoUrl": photo_url})
+            return self.send_json(200, {
+                "success": True,
+                "realmojis": tallies,
+                "photoUrl": photo_url,
+                "reaction_users": pill_users.get(post_id, []),
+                "reaction_emojis": pill_emojis.get(post_id, []),
+                "my_reaction": pill_mine.get(post_id, emoji),
+            })
 
         if path == "/api/register":
             name = body.get("name", "Student").strip()

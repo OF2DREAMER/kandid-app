@@ -252,7 +252,10 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
       caption: 'Sunset over the quad',
       created_at: twoHoursAgo,
       audio_url: 'https://cdn.example.com/ambient-101.webm',
-      realmojis: { '🔥': 3, '✨': 1 }
+      realmojis: { '🔥': 3, '✨': 1 },
+      reaction_users: [{ user_id: 'u-7', handle: 'maya.lens', name: 'Maya', avatar_url: 'https://cdn.example.com/a7.jpg', emoji: '🔥' }],
+      reaction_emojis: ['🔥', '✨'],
+      my_reaction: '🔥'
     }
   ], feedContainer, { append: false, circle: 'foryou' });
 
@@ -265,10 +268,10 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
   check('For You card omits openCampusPage button/link', !html.includes('openCampusPage') && !html.includes('Open Community Page'));
 
   const detailsBox = env.findAllNodes(tree, (n) =>
-    n.tag === 'div' && n.classes.includes('space-y-2') && n.classes.includes('px-0.5')
+    n.tag === 'div' && n.classes.includes('space-y-1.5') && n.classes.includes('px-0.5')
   )[0];
-  check('For You card has space-y-2 px-0.5 details container', Boolean(detailsBox));
-  check('First child inside space-y-2 details box is caption <p> (no reserved community row)',
+  check('For You card has compact space-y-1.5 px-0.5 details container', Boolean(detailsBox));
+  check('First child inside compact details box is caption <p> (no reserved community row)',
     Boolean(detailsBox && detailsBox.children[0] && detailsBox.children[0].tag === 'p' &&
       env.collectText(detailsBox.children[0]).includes('Sunset over the quad'))
   );
@@ -280,33 +283,37 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
 
   const timestamps = env.findAllNodes(tree, (n) => n.classes.includes('moment-live-timestamp'));
   check('For You card contains exactly 1 .moment-live-timestamp element', timestamps.length === 1);
-  check('For You card timestamp renders formatted time ago (2 HR AGO)',
-    timestamps.length === 1 && env.collectText(timestamps[0]) === '2 HR AGO'
+  check('For You card timestamp renders the compact lowercase time ago (2h ago)',
+    timestamps.length === 1 && env.collectText(timestamps[0]) === '2h ago'
   );
 
   const footerRow = env.findAllNodes(tree, (n) =>
-    n.tag === 'div' && n.classes.includes('border-t') && n.classes.includes('border-zinc-900')
+    n.tag === 'div' &&
+    n.classes.includes('justify-between') &&
+    n.classes.includes('gap-2') &&
+    !n.classes.includes('border-t')
   )[0];
-  check('For You card footer row exists', Boolean(footerRow && footerRow.children.length === 2));
+  check('For You card footer row exists without the divider', Boolean(footerRow && footerRow.children.length === 2));
 
   const authorArea = footerRow && footerRow.children[0];
-  check('Footer left author area uses flex-1 flex items-center justify-between on same horizontal line',
+  check('Footer left author area groups author, separator and compact timestamp on one line',
     Boolean(authorArea &&
       authorArea.classes.includes('flex-1') &&
       authorArea.classes.includes('flex') &&
       authorArea.classes.includes('items-center') &&
-      authorArea.classes.includes('justify-between') &&
-      authorArea.children.length === 2)
+      authorArea.classes.includes('gap-1.5') &&
+      authorArea.children.length === 3)
   );
   check('Author area first child is avatar + @maya.lens profile link',
     Boolean(authorArea &&
       String(authorArea.children[0].attrs.onclick || '').includes("openUserProfile('u-42')") &&
       env.collectText(authorArea.children[0]).includes('@maya.lens'))
   );
-  check('Author area second child is .moment-live-timestamp immediately to the right of username',
+  check('Author area places a separator then the compact timestamp beside the username',
     Boolean(authorArea &&
-      authorArea.children[1].classes.includes('moment-live-timestamp') &&
-      env.collectText(authorArea.children[1]) === '2 HR AGO')
+      env.collectText(authorArea.children[1]).trim() === '·' &&
+      authorArea.children[2].classes.includes('moment-live-timestamp') &&
+      env.collectText(authorArea.children[2]) === '2h ago')
   );
 
   const actionsArea = footerRow && footerRow.children[1];
@@ -318,14 +325,17 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
       html.includes("openStoryShareModal('m-101')") &&
       reactBtns.length === 1)
   );
-  check('For You card preserves reaction badge group and realmoji pills',
-    env.findAllNodes(tree, (n) => n.classes.includes('reaction-badge-group')).length === 1 &&
-    env.findAllNodes(tree, (n) => n.classes.includes('realmoji-btn')).length === 2
+  check('For You card renders the count-free collective pill and no numeric reaction badges',
+    env.findAllNodes(tree, (n) => n.classes.includes('collective-reaction-pill')).length === 1 &&
+    env.findAllNodes(tree, (n) => n.classes.includes('collective-reaction-avatar')).length === 1 &&
+    env.findAllNodes(tree, (n) => n.classes.includes('collective-reaction-emoji')).length === 2 &&
+    env.findAllNodes(tree, (n) => n.classes.includes('reaction-badge-group')).length === 0 &&
+    env.findAllNodes(tree, (n) => n.classes.includes('realmoji-btn')).length === 0
   );
 
   const liveMatches = env.context.document.querySelectorAll('.moment-live-timestamp[data-created-at]');
   check('updateAllMomentTimestamps selector resolves footer timestamp element',
-    liveMatches.length === 1 && liveMatches[0].textContent === '2 HR AGO'
+    liveMatches.length === 1 && liveMatches[0].textContent === '2h ago'
   );
 }
 
@@ -346,25 +356,29 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
   const html = card.innerHTML;
   const tree = env.parseHtmlTree(html);
   const detailsBox = env.findAllNodes(tree, (n) =>
-    n.tag === 'div' && n.classes.includes('space-y-2') && n.classes.includes('px-0.5')
+    n.tag === 'div' && n.classes.includes('space-y-1.5') && n.classes.includes('px-0.5')
   )[0];
   const footerRow = env.findAllNodes(tree, (n) =>
-    n.tag === 'div' && n.classes.includes('border-t') && n.classes.includes('border-zinc-900')
+    n.tag === 'div' &&
+    n.classes.includes('justify-between') &&
+    n.classes.includes('gap-2') &&
+    !n.classes.includes('border-t')
   )[0];
 
   check('Fallback For You card hides default CENTRAL CAMPUS and places timestamp on author row',
     !html.includes('CENTRAL CAMPUS') &&
     Boolean(detailsBox && detailsBox.children[0] && detailsBox.children[0].tag === 'p') &&
-    Boolean(footerRow && footerRow.children[0].children[1].classes.includes('moment-live-timestamp'))
+    Boolean(footerRow && footerRow.children[0].children[2].classes.includes('moment-live-timestamp'))
   );
 }
 
 // ---------------------------------------------------------------------------
-// 3. Non-ForYou callers of renderFeedCards keep community label & original layout
+// 3. Option-less / community callers keep community label & original layout
 // ---------------------------------------------------------------------------
 {
   const nonForYouCases = [
-    { containerId: 'nearbyMomentsContainer', options: undefined, label: 'Nearby', expectClickableCommunity: false },
+    { containerId: 'nearbyMomentsContainer', options: undefined, label: 'Option-less render in the Nearby container', expectClickableCommunity: false },
+    { containerId: 'nearbyMomentsContainer', options: { circle: 'foryou' }, label: 'Nearby container with a For You circle', expectClickableCommunity: false },
     { containerId: 'livePulseMomentsContainer', options: undefined, label: 'Live Pulse', expectClickableCommunity: true },
     { containerId: 'collectiveMemoryMomentsContainer', options: undefined, label: 'Collective Memory', expectClickableCommunity: true },
     { containerId: 'feedStreamContainer', options: { circle: 'campus' }, label: 'Campus circle', expectClickableCommunity: true }
@@ -406,6 +420,114 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
       Boolean(footerRow && env.findAllNodes(footerRow, (n) => n.classes.includes('moment-live-timestamp')).length === 0)
     );
   }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Nearby (explicit circle:'nearby') uses the same compact target layout
+// ---------------------------------------------------------------------------
+{
+  const env = createMockEnvironment();
+  env.context.state.activeCircle = 'nearby';
+  // Production Nearby renders into an unnamed momentsBox inside
+  // nearbyMomentsContainer, so the container id cannot be what gates compact.
+  const nearbyBox = env.makeContainer('');
+  const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+
+  env.context.renderFeedCards([
+    {
+      id: 'n-401',
+      user_id: 'u-11',
+      author_handle: 'nearby.creator',
+      campus: 'North Quad',
+      location_city: 'North Quad',
+      caption: 'Coffee on the corner',
+      created_at: twoHoursAgo,
+      audio_url: 'https://cdn.example.com/ambient-401.webm',
+      realmojis: { '❤️': 2 },
+      reaction_users: [
+        { user_id: 'u-2', handle: 'aria', name: 'Aria', avatar_url: 'https://cdn.example.com/a2.jpg', emoji: '❤️' },
+        { user_id: 'u-3', handle: 'sam', name: 'Sam', avatar_url: 'https://cdn.example.com/a3.jpg', emoji: '🔥' }
+      ],
+      reaction_emojis: ['❤️', '🔥'],
+      my_reaction: '❤️'
+    }
+  ], nearbyBox, { append: false, circle: 'nearby' });
+
+  const card = nearbyBox.children[0];
+  const html = card.innerHTML;
+  const tree = env.parseHtmlTree(html);
+
+  check('Nearby card uses the compact padding and card gap',
+    card.className.indexOf('p-2.5') >= 0 && card.className.indexOf('gap-2') >= 0);
+  check('Nearby card keeps its plain location line and drops the community/divider chrome',
+    html.includes('NORTH QUAD') && !html.includes('openCampusPage') && !html.includes('border-t border-zinc-900'));
+
+  const detailsBox = env.findAllNodes(tree, (n) =>
+    n.tag === 'div' && n.classes.includes('space-y-1.5') && n.classes.includes('px-0.5')
+  )[0];
+  const metaRow = detailsBox && detailsBox.children[0];
+  check('Nearby location row carries no duplicate uppercase timestamp',
+    Boolean(metaRow && metaRow.tag === 'div' &&
+      env.collectText(metaRow).includes('NORTH QUAD') &&
+      env.findAllNodes(metaRow, (n) => n.classes.includes('moment-live-timestamp')).length === 0));
+  check('Nearby caption follows the location row inside the compact details box',
+    Boolean(detailsBox && detailsBox.children[1] && detailsBox.children[1].tag === 'p' &&
+      env.collectText(detailsBox.children[1]).includes('Coffee on the corner')));
+
+  const allTimestamps = env.findAllNodes(tree, (n) => n.classes.includes('moment-live-timestamp'));
+  check('Nearby card renders exactly one timestamp, the compact footer one',
+    allTimestamps.length === 1 &&
+      allTimestamps[0].classes.includes('moment-live-timestamp') &&
+      env.collectText(allTimestamps[0]) === '2h ago');
+
+  const footerRow = env.findAllNodes(tree, (n) =>
+    n.tag === 'div' && n.classes.includes('justify-between') && n.classes.includes('gap-2') && !n.classes.includes('border-t')
+  )[0];
+  check('Nearby footer holds the author group and the action group',
+    Boolean(footerRow && footerRow.children.length === 2));
+
+  const authorArea = footerRow && footerRow.children[0];
+  check('Nearby footer author group can shrink (min-w-0 flex-1) with a truncating handle',
+    Boolean(authorArea &&
+      authorArea.classes.includes('min-w-0') &&
+      authorArea.classes.includes('flex-1') &&
+      authorArea.children[0].classes.includes('min-w-0') &&
+      authorArea.children[0].classes.includes('flex-1') &&
+      env.findAllNodes(authorArea.children[0], (n) => n.classes.includes('truncate')).length === 1));
+  check('Nearby footer action group is shrink-0 so Share stays visible at 360px',
+    Boolean(footerRow && footerRow.children[1].classes.includes('shrink-0')));
+  check('Nearby footer shows @handle · compact timestamp on the left',
+    Boolean(authorArea &&
+      authorArea.children.length === 3 &&
+      env.collectText(authorArea.children[0]).includes('@nearby.creator') &&
+      env.collectText(authorArea.children[1]).trim() === '·' &&
+      env.collectText(authorArea.children[2]) === '2h ago' &&
+      authorArea.children[2].classes.includes('moment-live-timestamp')));
+
+  const actionsArea = footerRow && footerRow.children[1];
+  check('Nearby actions keep the collective pill, Share and reaction trigger',
+    Boolean(actionsArea &&
+      env.findAllNodes(actionsArea, (n) => n.classes.includes('collective-reaction-pill')).length === 1 &&
+      env.findAllNodes(actionsArea, (n) => n.classes.includes('collective-reaction-avatar')).length === 2 &&
+      env.findAllNodes(actionsArea, (n) => n.classes.includes('collective-reaction-emoji')).length === 2 &&
+      env.findAllNodes(actionsArea, (n) => n.classes.includes('mood-react-btn')).length === 1 &&
+      env.collectText(actionsArea).includes('Share')));
+
+  check('Nearby card shows overlapping real avatars and emojis with no numeric count',
+    env.findAllNodes(tree, (n) => n.classes.includes('collective-reaction-stack')).length === 1 &&
+    env.findAllNodes(tree, (n) => n.classes.includes('reaction-badge-group')).length === 0 &&
+    env.findAllNodes(tree, (n) => n.classes.includes('realmoji-btn')).length === 0 &&
+    !html.includes('emoji-count-num'));
+
+  check('Nearby card keeps the large 4/5 media stage, top-left PiP and ambient audio row',
+    html.indexOf('<div class="w-full aspect-[4/5]') === 0 &&
+    html.includes('sub-camera-pip absolute top-3 left-3') &&
+    html.includes('3.0s · Ambient Sound'));
+
+  check('Nearby timestamp is marked compact for the live updater',
+    html.includes('data-time-style="compact"'));
+  check('Nearby Share handler is the real story-share call',
+    html.includes("openStoryShareModal('n-401')"));
 }
 
 // ---------------------------------------------------------------------------

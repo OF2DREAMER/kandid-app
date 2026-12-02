@@ -294,17 +294,28 @@ class TestCStaticSinks(unittest.TestCase):
 
     def test_21_moment_detail_sink_uses_escapehtml(self):
         src = _app_js_source()
-        # Both identical pill construction sites (feed ~399, detail ~1890)
-        # must escape the emoji label span.
-        self.assertEqual(
-            src.count("'<span>' + escapeHtml(emoji) + '</span>'"),
-            2,
-            "both moment reaction pill label sinks must use escapeHtml",
+        # The global/detail reaction pill still builds its label span this way.
+        self.assertIn(
+            "'<span>' + escapeHtml(emoji) + '</span>'",
+            src,
+            "moment reaction pill label sink must use escapeHtml",
+        )
+        # The feed's count-free collective pill replaced the duplicated feed
+        # sink and must escape every emoji it renders.
+        self.assertIn(
+            "'<span class=\"collective-reaction-emoji\">' + escapeHtml(emojis[i]) + '</span>'",
+            src,
+            "collective reaction pill must escape the emoji label",
         )
         self.assertNotIn(
             "'<span>' + emoji + '</span>'",
             src,
             "raw emoji concatenation must be gone from the pill label spans",
+        )
+        self.assertNotIn(
+            "<span class=\"collective-reaction-emoji\">' + emojis[i] +",
+            src,
+            "raw emoji concatenation must be gone from the collective pill label",
         )
 
     def test_22_chat_reaction_sink_uses_escapehtml(self):
