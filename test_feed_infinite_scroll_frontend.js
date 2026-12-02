@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /*
- * Behavioral coverage for the feed cursor / infinite-scroll frontend.
+ * Behavioral coverage for the feed cursor / infinite-scroll frontend and the
+ * For You card footer (no community label row; author, compact timestamp and
+ * reaction pill/Share on one row).
  *
  * The real renderFeedCards, loadFeedMoments, setupFeedInfiniteScroll and
  * loadMoreFeedMoments functions are sliced out of app_core.js and executed in
@@ -38,6 +40,10 @@ function sliceBetween(startMarker, endMarker) {
 const HELPERS = sliceBetween("function _feedApiCircle(circle) {", "async function loadFeedMoments(circle, isRefresh) {");
 const LOAD = sliceBetween("async function loadFeedMoments(circle, isRefresh) {", "function formatPostTime(createdStr) {");
 const RENDER = sliceBetween("function renderFeedCards(moments, container, options) {", "function attachCardInteractions(card, momentData) {");
+// The collection reaction pill helper and the compact card timestamp sit just
+// above the renderer and are required for it to run in the sandbox.
+const PILL = sliceBetween("function collectiveReactionPillHtml(reactionUsers", "function renderFeedCards(moments, container, options) {");
+const FORMAT_TIME = sliceBetween("function formatFeedCardTime(createdStr) {", "function updateAllMomentTimestamps() {");
 
 // ── Minimal DOM ─────────────────────────────────────────────────────────
 function makeElement(tag) {
@@ -202,6 +208,7 @@ function createEnv() {
   const state = { activeScreen: "feed", activeCircle: "foryou", momentCache: {} };
   const attachments = [];
   const windowObj = { KandidObservability: null };
+  let timeLabel = "JUST NOW";
 
   const env = {
     document: doc,
@@ -212,7 +219,7 @@ function createEnv() {
     IntersectionObserver: IOMock,
     escapeHtml: function(v) { return String(v == null ? "" : v); },
     jsAttr: function(v) { return String(v == null ? "" : v); },
-    formatTimeAgoClean: function() { return "JUST NOW"; },
+    formatTimeAgoClean: function() { return timeLabel; },
     updateAllMomentTimestamps: function() {},
     attachCardInteractions: function(card, moment) { attachments.push({ card: card, moment: moment }); },
   };
@@ -229,8 +236,14 @@ function createEnv() {
     "var formatTimeAgoClean = env.formatTimeAgoClean;",
     "var updateAllMomentTimestamps = env.updateAllMomentTimestamps;",
     "var attachCardInteractions = env.attachCardInteractions;",
+    // Card media delivery URLs are irrelevant to these DOM/layout assertions.
+    "var kandidCloudinaryFeedUrl = function(u) { return String(u == null ? '' : u); };",
+    "var KANDID_FEED_MAIN_MAX_WIDTH = 1080;",
+    "var KANDID_FEED_PIP_MAX_WIDTH = 640;",
     HELPERS,
     LOAD,
+    PILL,
+    FORMAT_TIME,
     RENDER,
     "return { renderFeedCards: renderFeedCards, loadFeedMoments: loadFeedMoments, loadMoreFeedMoments: loadMoreFeedMoments, setupFeedInfiniteScroll: setupFeedInfiniteScroll, _feedEnsureState: _feedEnsureState };",
   ].join("\n");
@@ -246,6 +259,7 @@ function createEnv() {
     IO: IOMock,
     window: windowObj,
     act: act,
+    setTimeLabel: function(v) { timeLabel = String(v); },
   };
 }
 
@@ -453,6 +467,125 @@ function createEnv() {
     check("empty first page keeps an empty state", t.container.innerHTML.indexOf("Your Canvas is Empty") >= 0);
     check("empty first page has no cursor", t.state.feedState.foryou.nextCursor === "");
     check("empty first page disables hasMore", t.state.feedState.foryou.hasMore === false);
+  }
+
+  // ── 10. For You footer: no community label, author + time on one row ──
+  console.log("\n--- 10. For You card footer layout ---");
+  {
+    const t = createEnv();
+    t.setTimeLabel("2 HR AGO");
+    const moment = post("p1");
+    moment.community_name = "CENTRAL CAMPUS";
+    moment.primary_community_name = "CENTRAL CAMPUS";
+    moment.campus = "Central Campus";
+    moment.reaction_users = [{ user_id: "u1", handle: "aria", name: "Aria", avatar_url: "/uploads/a.png", emoji: "🔥" }];
+    moment.reaction_emojis = ["🔥"];
+    moment.my_reaction = "";
+    t.act.renderFeedCards([moment], t.container, { append: false, circle: "foryou" });
+    const html = t.container.children[0].innerHTML;
+
+    check("community label is not rendered", html.indexOf("CENTRAL CAMPUS") === -1);
+    check("community link affordance is gone", html.indexOf("Open Community Page") === -1);
+    check("no amber community text row remains", html.indexOf("text-amber-400\\\">") === -1);
+    check("caption directly follows the media block with no label row between",
+      html.indexOf('<div class="space-y-1.5 px-0.5"><p class="text-[12px]') >= 0);
+    check("card uses the compact padding and card gap",
+      t.container.children[0].className.indexOf("p-2.5") >= 0 &&
+        t.container.children[0].className.indexOf("gap-2") >= 0,
+      t.container.children[0].className);
+    check("media stage still leads the card", html.indexOf('<div class="w-full aspect-[4/5]') === 0);
+    check("no divider row reserves space above the footer",
+      html.indexOf("border-t border-zinc-900") === -1);
+    check("author avatar present once",
+      html.split("w-6 h-6 shrink-0 rounded-full").length - 1 === 1);
+    check("username present", html.indexOf("@tester") >= 0);
+    check("dot separator present", html.indexOf('aria-hidden="true">·</span>') >= 0);
+    check("compact timestamp rendered", html.indexOf(">2h ago</span>") >= 0);
+    check("timestamp marked compact for the live updater",
+      html.indexOf('data-time-style="compact"') >= 0);
+
+    const idxUser = html.indexOf("@tester");
+    const idxDot = html.indexOf("·");
+    const idxTime = html.indexOf("2h ago");
+    const idxCaption = html.indexOf("caption p1");
+    check("username then dot then time", idxUser >= 0 && idxDot > idxUser && idxTime > idxDot);
+    check("time sits after the caption (footer, not header)", idxTime > idxCaption);
+
+    check("reaction pill still renders", html.indexOf("collective-reaction-pill") >= 0);
+    check("pill sits beside Share",
+      html.indexOf("collective-reaction-pill") < html.indexOf("openStoryShareModal"));
+    check("Share action preserved", html.indexOf("openStoryShareModal") >= 0);
+    check("footer action group does not shrink",
+      html.indexOf("flex items-center gap-1.5 shrink-0") >= 0);
+
+    const plain = post("p2");
+    t.act.renderFeedCards([plain], t.container, { append: true, circle: "foryou" });
+    check("cards without reactions render no pill",
+      t.container.children[1].innerHTML.indexOf("collective-reaction-pill") === -1);
+    check("cards without reactions keep Share",
+      t.container.children[1].innerHTML.indexOf("openStoryShareModal") >= 0);
+  }
+
+  // ── 11. Compact card timestamp formatting ──────────────────────────────
+  console.log("\n--- 11. Compact card timestamps ---");
+  {
+    const t = createEnv();
+    const cases = [
+      ["JUST NOW", "just now"],
+      ["5 MIN AGO", "5m ago"],
+      ["2 HR AGO", "2h ago"],
+      ["1 DAYS AGO", "1d ago"],
+      ["3 WEEKS AGO", "3w ago"],
+      ["2 MONTHS AGO", "2mo ago"],
+    ];
+    cases.forEach(function(pair) {
+      t.setTimeLabel(pair[0]);
+      const moment = post("t_" + pair[0].replace(/\W+/g, ""));
+      moment.reaction_users = [];
+      t.act.renderFeedCards([moment], t.container, { append: false, circle: "foryou" });
+      const html = t.container.children[0].innerHTML;
+      check("time label \"" + pair[0] + "\" -> \"" + pair[1] + "\"",
+        html.indexOf(">" + pair[1] + "</span>") >= 0);
+    });
+  }
+
+  // ── 12. Community surfaces keep their label row (scope guard) ───────────
+  console.log("\n--- 12. Non-For-You cards keep community metadata ---");
+  {
+    const t = createEnv();
+    t.setTimeLabel("2 HR AGO");
+    const moment = post("n1");
+    moment.community_name = "CENTRAL CAMPUS";
+    moment.primary_community_name = "CENTRAL CAMPUS";
+    t.act.renderFeedCards([moment], t.container, { append: false, circle: "global" });
+    const html = t.container.children[0].innerHTML;
+    check("global card keeps the community label", html.indexOf("CENTRAL CAMPUS") >= 0);
+    check("global card keeps the community link affordance",
+      html.indexOf("openCampusPage") >= 0);
+    check("global card keeps the label-row timestamp",
+      html.indexOf("text-zinc-500 font-mono-tag uppercase moment-live-timestamp") >= 0);
+    check("global card has no compact footer timestamp",
+      html.indexOf('data-time-style="compact"') === -1);
+    check("global card keeps the original author-only footer",
+      html.indexOf('<div class="flex items-center gap-2 cursor-pointer"') >= 0);
+    check("global card keeps the original spacing",
+      t.container.children[0].className.indexOf("p-3.5") >= 0 &&
+        html.indexOf('<div class="space-y-2 px-0.5">') >= 0);
+
+    // Callers that render without options (Live Pulse, Collective Memory) must
+    // never lose community metadata.
+    const bare = createEnv();
+    bare.setTimeLabel("2 HR AGO");
+    const bareMoment = post("n2");
+    bareMoment.community_name = "CENTRAL CAMPUS";
+    bare.act.renderFeedCards([bareMoment], bare.container);
+    const bareHtml = bare.container.children[0].innerHTML;
+    check("option-less render keeps the community label",
+      bareHtml.indexOf("CENTRAL CAMPUS") >= 0);
+    check("option-less render keeps the community row timestamp",
+      bareHtml.indexOf("moment-live-timestamp") >= 0);
+    check("option-less render keeps the original author-only footer",
+      bareHtml.indexOf('<div class="flex items-center gap-2 cursor-pointer"') >= 0);
   }
 
   console.log("\n" + (checks - failures) + "/" + checks + " checks passed");
