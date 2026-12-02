@@ -165,6 +165,8 @@ function loadRenderer() {
     "attachCardInteractions",
     "updateAllMomentTimestamps",
     "state",
+    "_feedEnsureState",
+    "collectiveReactionPillHtml",
     extractFunction("renderFeedCards") + "\nreturn renderFeedCards;"
   )(
     { createElement: makeElement },
@@ -176,7 +178,9 @@ function loadRenderer() {
     PIP,
     () => {},
     () => {},
-    sandboxState
+    sandboxState,
+    () => (sandboxState.feed = sandboxState.feed || { nextCursor: "", hasMore: true, isLoading: false, loadedIds: new Set() }),
+    () => ""
   );
 }
 

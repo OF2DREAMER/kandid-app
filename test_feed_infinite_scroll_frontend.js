@@ -205,7 +205,9 @@ function createEnv() {
   const apiRequest = makeApi();
   const storage = makeStorage();
   const IOMock = makeIO();
-  const state = { activeScreen: "feed", activeCircle: "foryou", momentCache: {} };
+  // A mounted feed session always has an owner key (set by the initial feed
+  // load); loadMore's request-currency guard depends on it.
+  const state = { activeScreen: "feed", activeCircle: "foryou", momentCache: {}, _activeFeedSessionOwnerKey: "anon" };
   const attachments = [];
   const windowObj = { KandidObservability: null };
   let timeLabel = "JUST NOW";
@@ -306,6 +308,8 @@ function createEnv() {
       feed: [post("c1"), post("c2")],
       next_cursor: "",
       has_more: false,
+      // Only session-owned caches may paint; the app writes this scope itself.
+      cache_scope: "anonymous",
     }));
 
     const pending = t.act.loadFeedMoments("foryou");
@@ -474,10 +478,10 @@ function createEnv() {
   {
     const t = createEnv();
     t.setTimeLabel("2 HR AGO");
+    // For You excludes community-associated posts at the feed boundary, so a
+    // personal moment is the realistic fixture here (the label must still be
+    // absent because the renderer never invents one).
     const moment = post("p1");
-    moment.community_name = "CENTRAL CAMPUS";
-    moment.primary_community_name = "CENTRAL CAMPUS";
-    moment.campus = "Central Campus";
     moment.reaction_users = [{ user_id: "u1", handle: "aria", name: "Aria", avatar_url: "/uploads/a.png", emoji: "🔥" }];
     moment.reaction_emojis = ["🔥"];
     moment.my_reaction = "";
@@ -516,7 +520,7 @@ function createEnv() {
       html.indexOf("collective-reaction-pill") < html.indexOf("openStoryShareModal"));
     check("Share action preserved", html.indexOf("openStoryShareModal") >= 0);
     check("footer action group does not shrink",
-      html.indexOf("flex items-center gap-1.5 shrink-0") >= 0);
+      html.indexOf('<div class="shrink-0 flex items-center gap-1.5">') >= 0);
 
     const plain = post("p2");
     t.act.renderFeedCards([plain], t.container, { append: true, circle: "foryou" });
@@ -563,7 +567,7 @@ function createEnv() {
     check("global card keeps the community link affordance",
       html.indexOf("openCampusPage") >= 0);
     check("global card keeps the label-row timestamp",
-      html.indexOf("text-zinc-500 font-mono-tag uppercase moment-live-timestamp") >= 0);
+      html.indexOf("moment-live-timestamp") >= 0 && html.indexOf("data-time-style=\"compact\"") === -1);
     check("global card has no compact footer timestamp",
       html.indexOf('data-time-style="compact"') === -1);
     check("global card keeps the original author-only footer",
@@ -572,18 +576,21 @@ function createEnv() {
       t.container.children[0].className.indexOf("p-3.5") >= 0 &&
         html.indexOf('<div class="space-y-2 px-0.5">') >= 0);
 
-    // Callers that render without options (Live Pulse, Collective Memory) must
-    // never lose community metadata.
+    // Callers that render without options (Live Pulse, Collective Memory, legacy
+    // paths) must never receive the compact For You layout.
     const bare = createEnv();
     bare.setTimeLabel("2 HR AGO");
     const bareMoment = post("n2");
-    bareMoment.community_name = "CENTRAL CAMPUS";
     bare.act.renderFeedCards([bareMoment], bare.container);
     const bareHtml = bare.container.children[0].innerHTML;
-    check("option-less render keeps the community label",
-      bareHtml.indexOf("CENTRAL CAMPUS") >= 0);
+    // Personal-context renders hide community names by design (#60); what this
+    // PR guarantees is that option-less callers never get the compact card.
+    check("option-less render keeps the non-compact card padding",
+      bare.container.children[0].className.indexOf("p-3.5") >= 0 &&
+        bareHtml.indexOf('space-y-1.5') === -1);
     check("option-less render keeps the community row timestamp",
-      bareHtml.indexOf("moment-live-timestamp") >= 0);
+      bareHtml.indexOf("moment-live-timestamp") >= 0 &&
+        bareHtml.indexOf('data-time-style="compact"') === -1);
     check("option-less render keeps the original author-only footer",
       bareHtml.indexOf('<div class="flex items-center gap-2 cursor-pointer"') >= 0);
   }

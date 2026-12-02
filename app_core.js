@@ -3,11 +3,6 @@
  * Authentic Campus Moments Discovery
  */
 
-var savedUser = null;
-try {
-  savedUser = JSON.parse(localStorage.getItem('kandid_user') || 'null');
-} catch(e) {}
-
 function getStoredAuthToken() {
   try {
     return localStorage.getItem('kindid_jwt_token') ||
@@ -22,12 +17,69 @@ function getStoredAuthToken() {
   }
 }
 
+function _readBootAuthToken() {
+  var keys = ['kindid_jwt_token', 'kandid_jwt_token', 'kandid_token'];
+  var candidates = [typeof getStoredAuthToken === 'function' ? getStoredAuthToken() : ''];
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      for (var i = 0; i < keys.length; i++) candidates.push(localStorage.getItem(keys[i]));
+    }
+  } catch (e) {}
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      for (var j = 0; j < keys.length; j++) candidates.push(sessionStorage.getItem(keys[j]));
+    }
+  } catch (e) {}
+  for (var k = 0; k < candidates.length; k++) {
+    var v = candidates[k];
+    if (typeof v === 'string') {
+      var t = v.trim();
+      if (t && t !== 'null' && t !== 'undefined') return t;
+    }
+  }
+  return '';
+}
+
+var _bootToken = _readBootAuthToken();
+var _initialAttempt = null;
+if (_bootToken) {
+  var _initResolveFn;
+  var _initPromise = new Promise(function(resolve) { _initResolveFn = resolve; });
+  _initialAttempt = {
+    attemptId: 1,
+    sessionEpoch: 0,
+    authTokenSnapshot: _bootToken,
+    claimedByOnboarding: false,
+    settled: false,
+    outcome: null,
+    promise: _initPromise,
+    resolveFn: _initResolveFn,
+    timerId: null
+  };
+}
+
 var state = {
-  currentUser: savedUser,
-  token: getStoredAuthToken() || null,
+  currentUser: null,
+  token: _bootToken || null,
   activeCircle: 'foryou',
-  activeScreen: 'feed'
+  activeScreen: 'feed',
+  _feedSessionEpoch: 0,
+  _communityAuthoritativeWriterRev: 0,
+  _activeFeedSessionOwnerKey: _bootToken ? 'auth_pending' : 'anon',
+  _bootAuthSeq: _initialAttempt ? 1 : 0,
+  _bootAuthAttempt: _initialAttempt
 };
+
+if (_initialAttempt && typeof setTimeout === 'function') {
+  _initialAttempt.timerId = setTimeout(function() {
+    if (!_initialAttempt.settled) {
+      _initialAttempt.settled = true;
+      _initialAttempt.outcome = { status: 'unresolved', attemptId: 1, reason: 'watchdog_timeout' };
+      _initialAttempt.timerId = null;
+      _initialAttempt.resolveFn(_initialAttempt.outcome);
+    }
+  }, 15000);
+}
 
 function escapeHtml(str) {
   if (!str) return '';
@@ -211,17 +263,10 @@ function safeOpenMediaUrl(url) {
 window.safeOpenMediaUrl = safeOpenMediaUrl;
 
 function getActiveUserId() {
-  if (state.currentUser && state.currentUser.id) return state.currentUser.id;
-  var stored = null;
-  try {
-    stored = JSON.parse(localStorage.getItem('kandid_user') || 'null');
-  } catch(e) {}
-  if (stored && stored.id) {
-    state.currentUser = stored;
-    return stored.id;
+  if (typeof state !== 'undefined' && state && state.currentUser && state.currentUser.id) {
+    return state.currentUser.id;
   }
-  var activeUid = localStorage.getItem('kandid_active_uid');
-  return activeUid || '';
+  return '';
 }
 window.getActiveUserId = getActiveUserId;
 
@@ -837,7 +882,25 @@ window.hydrateChatPhotos = hydrateChatPhotos;
 
 // Sub-Tab Switcher (FOR YOU | NEARBY | CAMPUS | GLOBAL)
 function selectSubTab(circleName) {
+  var prevCircle = state.activeCircle || 'foryou';
+  var wasCommunityCircle = (prevCircle === 'campus' || prevCircle === 'community');
+  var isCommunityCircle = (circleName === 'campus' || circleName === 'community');
   state.activeCircle = circleName;
+  if (prevCircle !== circleName && typeof _invalidatePendingFeedRequests === 'function') {
+    _invalidatePendingFeedRequests();
+  }
+  if (prevCircle !== circleName && wasCommunityCircle) {
+    if (state._activeCommunityLoadToken) {
+      state._campusInterruptedVisibleLoad = true;
+    }
+    if (typeof _releaseCommunityUiControls === 'function') {
+      _releaseCommunityUiControls({ releaseLoad: true, releaseMore: true, force: true, preserveBgToken: true });
+    }
+  }
+  if (isCommunityCircle) {
+    state._campusNeedsDomSync = false;
+    state._campusInterruptedVisibleLoad = false;
+  }
 
   if (state.activeScreen !== 'feed') {
     switchScreenView('feed');
@@ -916,6 +979,7 @@ async function loadNearbyScreen() {
   var locStatus = localStorage.getItem('kandid_location_status') || 'needed';
 
   if (locStatus === 'needed') {
+    if (typeof _nextFeedRequestGen === 'function') _nextFeedRequestGen('nearby');
     if (banner) banner.style.display = 'none';
     if (container) container.style.display = 'none';
     if (emptyState) { emptyState.style.display = 'none'; emptyState.classList.add('hidden'); }
@@ -924,6 +988,7 @@ async function loadNearbyScreen() {
   }
 
   if (locStatus === 'denied') {
+    if (typeof _nextFeedRequestGen === 'function') _nextFeedRequestGen('nearby');
     if (banner) banner.style.display = 'none';
     if (container) container.style.display = 'none';
     if (locState) { locState.style.display = 'none'; locState.classList.add('hidden'); }
@@ -932,12 +997,25 @@ async function loadNearbyScreen() {
   }
 
   // Location Granted -> Fetch Data
+  var reqCtx = (typeof _beginFeedAsyncRequest === 'function')
+    ? _beginFeedAsyncRequest('nearby', 'nearby')
+    : null;
+  if (reqCtx && reqCtx.ownerChanged && container) {
+    container.innerHTML = '';
+  }
   var data = await apiRequest('/api/feed?circle=nearby');
-  if (data && data.success && Array.isArray(data.feed) && data.feed.length > 0) {
+  if (reqCtx && typeof _isFeedRequestCurrent === 'function' && !_isFeedRequestCurrent(reqCtx)) {
+    return;
+  }
+  var nearbyClusterCtx = (data && (data.clusters || data.clusters_by_id || data.clustersById)) || null;
+  var nearbyPosts = (data && data.success && Array.isArray(data.feed))
+    ? _filterNonCommunityFeedPosts(data.feed, nearbyClusterCtx)
+    : [];
+  if (data && data.success && nearbyPosts.length > 0) {
     if (banner) banner.style.display = 'flex';
     if (locState) { locState.style.display = 'none'; locState.classList.add('hidden'); }
     if (emptyState) { emptyState.style.display = 'none'; emptyState.classList.add('hidden'); }
-    if (container) { container.style.display = 'block'; renderFeedCards(data.feed, container); }
+    if (container) { container.style.display = 'block'; renderFeedCards(nearbyPosts, container, { append: false, circle: 'nearby', clusters: nearbyClusterCtx }); }
   } else {
     // Has location but no posts nearby
     if (banner) banner.style.display = 'none';
@@ -982,8 +1060,20 @@ async function loadGlobalScreen(region) {
   if (!globalContainer) return;
 
   region = region || state.activeRegion || 'all';
+  var reqCtx = _beginScopedAsyncRequest({
+    bucket: 'tab',
+    channel: 'globalFeed',
+    activeScreen: 'feed',
+    activeCircles: ['global']
+  });
   var endpoint = '/api/global?region=' + encodeURIComponent(region);
-  var data = await apiRequest(endpoint);
+  var data = null;
+  try {
+    data = await apiRequest(endpoint);
+  } catch (e) {
+    return;
+  }
+  if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
 
   if (data && data.success && Array.isArray(data.moments)) {
     if (data.moments.length > 0) {
@@ -1088,10 +1178,29 @@ window.renderGlobalCards = renderGlobalCards;
 function switchScreenView(screenName) {
   var prevScreen = state.activeScreen;
   state.activeScreen = screenName;
+  var curCircle = String(state.activeCircle || 'foryou').trim().toLowerCase();
+  var isCommunityCircle = (curCircle === 'campus' || curCircle === 'community');
 
   // Leaving Search abandons any search still in flight for that screen.
   if (prevScreen === 'search' && screenName !== 'search') {
     _invalidatePendingSearch();
+  }
+  if (prevScreen === 'feed' && screenName !== 'feed') {
+    if (isCommunityCircle && state._activeCommunityLoadToken) {
+      state._campusInterruptedVisibleLoad = true;
+    }
+    if (typeof _releaseCommunityUiControls === 'function') {
+      _releaseCommunityUiControls({ releaseLoad: isCommunityCircle, releaseMore: true, force: true, preserveBgToken: true });
+    }
+    if (typeof _invalidatePendingFeedRequests === 'function') {
+      _invalidatePendingFeedRequests();
+    }
+  }
+  if (prevScreen === 'campus-page' && screenName !== 'campus-page' && typeof _nextScopedChannelGen === 'function') {
+    _nextScopedChannelGen('scoped', 'campusPage');
+  }
+  if (prevScreen === 'live-pulse' && screenName !== 'live-pulse' && typeof _nextScopedChannelGen === 'function') {
+    _nextScopedChannelGen('scoped', 'livePulse');
   }
 
   if (prevScreen === 'chat-conversation' && screenName !== 'chat-conversation') {
@@ -1137,6 +1246,43 @@ function switchScreenView(screenName) {
   if (screenName === 'feed') {
     if (typeof handleNewUserFeedEntry === 'function') {
       handleNewUserFeedEntry();
+    }
+    if (prevScreen !== 'feed') {
+      var _wasBlockedFeedEntry = !!(
+        state._feedBlockedByAuthPending &&
+        state._activeFeedSessionOwnerKey &&
+        state._activeFeedSessionOwnerKey.indexOf('user:') === 0
+      );
+      if (_wasBlockedFeedEntry && !isCommunityCircle && typeof _reloadActiveFeedSubTab === 'function') {
+        _reloadActiveFeedSubTab();
+      } else if (_wasBlockedFeedEntry && !isCommunityCircle) {
+        state._feedBlockedByAuthPending = false;
+      }
+      if (isCommunityCircle) {
+        state._communityAuthoritativeWriterRev = (typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0) + 1;
+        if (typeof _nextScopedChannelGen === 'function') {
+          _nextScopedChannelGen('scoped', 'communityFeedBg');
+        }
+        state._activeCommunityBgToken = null;
+        if (state._campusNeedsDomSync && typeof _renderCommunityStateToDom === 'function') {
+          _renderCommunityStateToDom();
+          state._campusInterruptedVisibleLoad = false;
+          state._feedBlockedByAuthPending = false;
+        } else if (state._campusInterruptedVisibleLoad) {
+          state._campusInterruptedVisibleLoad = false;
+          state._feedBlockedByAuthPending = false;
+          if (typeof loadCommunityScreen === 'function') {
+            loadCommunityScreen();
+          }
+        } else if (_wasBlockedFeedEntry) {
+          state._feedBlockedByAuthPending = false;
+          if (typeof loadCommunityScreen === 'function') {
+            loadCommunityScreen();
+          }
+        } else if (typeof _releaseCommunityUiControls === 'function') {
+          _releaseCommunityUiControls({ releaseLoad: true, releaseMore: true, force: true, preserveBgToken: true });
+        }
+      }
     }
   } else {
     if (typeof handleNewUserFeedExit === 'function') {
@@ -1358,7 +1504,9 @@ function switchScreenView(screenName) {
 window.switchScreenView = switchScreenView;
 
 // Community Stream Loader (Unified Public Communities Live Pulse & Recent Moments)
-async function loadCommunityScreen() {
+async function loadCommunityScreen(opts) {
+  opts = opts || {};
+  var isVisible = !(opts && opts.background === true) && (typeof _isCommunityStreamVisible === 'function' ? _isCommunityStreamVisible() : true);
   var activeName = document.getElementById('communityActiveName');
   var activeLoc = document.getElementById('communityActiveLocation');
   var momentsContainer = document.getElementById('campusMomentsContainer');
@@ -1366,10 +1514,158 @@ async function loadCommunityScreen() {
   var emptyEl = document.getElementById('campusMomentsEmpty');
   var paginationEl = document.getElementById('campusMomentsPagination');
 
-  var currentCommId = state.activeCommunityId || '';
-  var currentCommName = (state.activeCommunity && state.activeCommunity.trim())
-    || (state.currentUser && state.currentUser.campus && state.currentUser.campus.trim())
-    || 'North City University';
+  var currentCommId = String(state.activeCommunityId || '').trim();
+  var currentCommName = _resolveActiveCommunityName();
+
+  function _applyDetailResponse(reqCtx, detailRes, updateDom) {
+    if (!_isCommunityWriterCurrent(reqCtx)) return;
+    if (!detailRes || !detailRes.success || !detailRes.campus) return;
+    var c = detailRes.campus;
+    var respCommId = String(c.id || '').trim();
+    var respCommName = String(c.name || '').trim();
+    var idDiffersFromName = Boolean(currentCommId && currentCommId.toLowerCase() !== currentCommName.toLowerCase());
+    var idMatches = Boolean(respCommId && currentCommId && respCommId === currentCommId);
+    var nameMatches = Boolean(!idDiffersFromName && respCommName && respCommName.toLowerCase() === currentCommName.toLowerCase());
+    if (respCommId || respCommName) {
+      if (currentCommId && !idMatches && !(nameMatches && !idDiffersFromName)) return;
+      if (!currentCommId && currentCommName && respCommName && respCommName.toLowerCase() !== currentCommName.toLowerCase()) return;
+    }
+    state.activeCommunityId = respCommId;
+    state.activeCommunity = respCommName || currentCommName;
+    state.activeCommunityLocation = c.location || 'Local Region';
+    reqCtx.resolvedCommId = respCommId;
+    reqCtx.resolvedCommName = state.activeCommunity;
+    if (reqCtx._childAroundCtx) {
+      reqCtx._childAroundCtx.resolvedCommId = reqCtx.resolvedCommId;
+      reqCtx._childAroundCtx.resolvedCommName = reqCtx.resolvedCommName;
+    }
+    if (updateDom) {
+      if (activeName) {
+        activeName.textContent = state.activeCommunity;
+        activeName.dataset.communityId = respCommId;
+      }
+      if (activeLoc) activeLoc.textContent = state.activeCommunityLocation;
+    }
+  }
+
+  function _dedupeMoments(list, targetSet) {
+    var out = [];
+    list.forEach(function(m) {
+      if (!m) return;
+      if (m.id !== undefined && m.id !== null) {
+        if (!targetSet.has(m.id)) {
+          targetSet.add(m.id);
+          out.push(m);
+        }
+      } else {
+        out.push(m);
+      }
+    });
+    return out;
+  }
+
+  if (!isVisible) {
+    if (
+      (typeof _isCommunityStreamVisible === 'function' && _isCommunityStreamVisible()) ||
+      (typeof _hasActiveVisibleCommunityLoad === 'function' && _hasActiveVisibleCommunityLoad())
+    ) {
+      return {
+        updated: false,
+        skipped: true,
+        reason: (typeof _isCommunityStreamVisible === 'function' && _isCommunityStreamVisible()) ? 'community_visible' : 'visible_load_active'
+      };
+    }
+
+    var bgWriterRev = (typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0) + 1;
+    state._communityAuthoritativeWriterRev = bgWriterRev;
+    var bgCtx = _beginScopedAsyncRequest({
+      bucket: 'scoped',
+      channel: 'communityFeedBg',
+      commId: currentCommId,
+      commName: currentCommName,
+      mode: 'background',
+      writerRev: bgWriterRev
+    });
+    var bgToken = {};
+    bgCtx.bgToken = bgToken;
+    state._activeCommunityBgToken = bgToken;
+
+    var bgTargetParam = currentCommId || currentCommName;
+    apiRequest('/api/community/detail?id=' + encodeURIComponent(bgTargetParam) + '&campus=' + encodeURIComponent(bgTargetParam))
+      .then(function(detailRes) {
+        _applyDetailResponse(bgCtx, detailRes, false);
+      }).catch(function() {});
+
+    var bgRes = null;
+    try {
+      bgRes = await apiRequest('/api/community/public-feed?view=moments&limit=20');
+    } catch (bgErr) {
+      bgRes = null;
+    } finally {
+      if (typeof state !== 'undefined' && state && state._activeCommunityBgToken === bgToken) {
+        state._activeCommunityBgToken = null;
+      }
+    }
+
+    if (!_isCommunityWriterCurrent(bgCtx)) {
+      return { updated: false, skipped: true };
+    }
+    if (!bgRes || !bgRes.success || !Array.isArray(bgRes.moments)) {
+      return { updated: false, skipped: false, error: true };
+    }
+
+    state.campusLastPulse = bgRes.pulse || null;
+    var bgLoadedSet = new Set();
+    var bgDedupedMoments = _dedupeMoments(bgRes.moments, bgLoadedSet);
+    if (typeof _recordKnownClustersFromPosts === 'function') {
+      _recordKnownClustersFromPosts(bgDedupedMoments, { communityContext: true });
+    }
+    var bgNextCursor = bgRes.next_cursor || '';
+    var bgHasMore = Boolean(bgRes.has_more && bgNextCursor);
+    state.campusLastLoadedMoments = bgDedupedMoments;
+    state.campusFeedLoadedIds = bgLoadedSet;
+    state.campusFeedCursor = bgNextCursor;
+    state.campusFeedHasMore = bgHasMore;
+    state.campusMomentsViewMode = 'stream';
+    _nextScopedChannelGen('tab', 'communityMore');
+    if (typeof _releaseCommunityUiControls === 'function') {
+      _releaseCommunityUiControls({ releaseMore: true, force: true, preserveBgToken: true });
+    }
+    state._campusNeedsDomSync = true;
+    state._campusInterruptedVisibleLoad = false;
+    return { updated: true, count: bgDedupedMoments.length };
+  }
+
+  // Visible mode: invalidate any pending background pre-fetch and pagination requests
+  if (typeof _nextScopedChannelGen === 'function') {
+    _nextScopedChannelGen('scoped', 'communityFeedBg');
+  }
+  state._activeCommunityBgToken = null;
+  state._campusNeedsDomSync = false;
+  state._campusInterruptedVisibleLoad = false;
+  _nextScopedChannelGen('tab', 'communityMore');
+  if (typeof _releaseCommunityUiControls === 'function') {
+    _releaseCommunityUiControls({ releaseMore: true, force: true });
+  }
+
+  var nextWriterRev = (typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0) + 1;
+  state._communityAuthoritativeWriterRev = nextWriterRev;
+  var loadedSet = new Set();
+  var feedCtx = _beginScopedAsyncRequest({
+    bucket: 'tab',
+    channel: 'communityFeed',
+    activeScreen: 'feed',
+    activeCircles: ['campus', 'community'],
+    commId: currentCommId,
+    commName: currentCommName,
+    loadedIds: loadedSet,
+    mode: 'visible',
+    writerRev: nextWriterRev
+  });
+  var loadToken = {};
+  feedCtx.loadToken = loadToken;
+  state._activeCommunityLoadToken = loadToken;
+  state._activeVisibleWriterCtx = feedCtx;
 
   // 1. Update Active Community Identity in Header
   if (activeName) {
@@ -1382,39 +1678,52 @@ async function loadCommunityScreen() {
   var targetParam = currentCommId || currentCommName;
   apiRequest('/api/community/detail?id=' + encodeURIComponent(targetParam) + '&campus=' + encodeURIComponent(targetParam))
     .then(function(detailRes) {
-      if (detailRes && detailRes.success && detailRes.campus) {
-        var c = detailRes.campus;
-        state.activeCommunityId = c.id;
-        state.activeCommunity = c.name;
-        if (activeName) {
-          activeName.textContent = c.name;
-          activeName.dataset.communityId = c.id;
-        }
-        if (activeLoc) activeLoc.textContent = c.location || 'Local Region';
-      }
+      _applyDetailResponse(feedCtx, detailRes, true);
     }).catch(function() {});
 
   // 2. Load Public Communities Feed & Live Pulse
   state.campusFeedLoading = true;
   state.campusFeedCursor = '';
-  state.campusFeedLoadedIds = new Set();
+  state.campusFeedHasMore = false;
+  state.campusFeedLoadedIds = loadedSet;
 
   if (loadingEl) loadingEl.style.display = 'block';
   if (emptyEl) emptyEl.style.display = 'none';
   if (momentsContainer) momentsContainer.innerHTML = '';
   if (paginationEl) paginationEl.style.display = 'none';
 
-  var res = await apiRequest('/api/community/public-feed?view=moments&limit=20');
+  var res = null;
+  try {
+    res = await apiRequest('/api/community/public-feed?view=moments&limit=20');
+  } catch (err) {
+    res = null;
+  } finally {
+    if (typeof state !== 'undefined' && state) {
+      if (state._activeCommunityLoadToken === loadToken) {
+        state.campusFeedLoading = false;
+        state._activeCommunityLoadToken = null;
+      }
+      if (state._activeVisibleWriterCtx === feedCtx) {
+        state._activeVisibleWriterCtx = null;
+      }
+    }
+    if (_isVisibleCommunityRequestCurrent(feedCtx) && state._communityAuthoritativeWriterRev === feedCtx.writerRev && loadingEl) {
+      loadingEl.style.display = 'none';
+    }
+  }
 
-  state.campusFeedLoading = false;
-  if (loadingEl) loadingEl.style.display = 'none';
+  if (!_isCommunityWriterCurrent(feedCtx)) return;
 
   // 3. Populate Live Pulse Widget with original design
-  renderCommunityPulseWidget(res ? res.pulse : null);
+  state.campusLastPulse = res ? (res.pulse || null) : null;
+  renderCommunityPulseWidget(state.campusLastPulse);
 
   // 4. Populate Recent Moments Stream
-  // 4. Populate Recent Moments Stream or Sequence
   if (!res || !res.success || !Array.isArray(res.moments) || res.moments.length === 0) {
+    state.campusLastLoadedMoments = [];
+    state.campusFeedCursor = '';
+    state.campusFeedHasMore = false;
+    if (paginationEl) paginationEl.style.display = 'none';
     if (emptyEl) {
       emptyEl.style.display = 'block';
       emptyEl.innerHTML =
@@ -1426,16 +1735,15 @@ async function loadCommunityScreen() {
         '</div>';
     }
   } else {
-    state.campusLastLoadedMoments = res.moments;
-    res.moments.forEach(function(m) {
-      state.campusFeedLoadedIds.add(m.id);
-    });
+    var dedupedMoments = _dedupeMoments(res.moments, loadedSet);
+    state.campusLastLoadedMoments = dedupedMoments;
     var currentMode = 'stream';
     state.campusMomentsViewMode = 'stream';
-    renderCommunityCards(res.moments, momentsContainer, currentMode);
+    renderCommunityCards(dedupedMoments, momentsContainer, currentMode);
 
-    state.campusFeedCursor = res.next_cursor || '';
-    state.campusFeedHasMore = Boolean(res.has_more);
+    var nextCur = res.next_cursor || '';
+    state.campusFeedCursor = nextCur;
+    state.campusFeedHasMore = Boolean(res.has_more && nextCur);
 
     if (paginationEl) {
       paginationEl.style.display = state.campusFeedHasMore ? 'block' : 'none';
@@ -1444,7 +1752,7 @@ async function loadCommunityScreen() {
 
   // 5. Populate More Around You
   if (typeof loadMoreAroundYou === 'function') {
-    loadMoreAroundYou();
+    loadMoreAroundYou({ parentFeedCtx: feedCtx });
   }
 }
 window.loadCommunityScreen = loadCommunityScreen;
@@ -1533,6 +1841,28 @@ window.renderCommunityPulseWidget = renderCommunityPulseWidget;
 
 async function loadMoreCampusMoments() {
   if (state.campusFeedLoading || !state.campusFeedHasMore || !state.campusFeedCursor) return;
+
+  var requestedCursor = state.campusFeedCursor;
+  var expectedLoadedIds = state.campusFeedLoadedIds;
+  var expectedWriterRev = (typeof state._communityAuthoritativeWriterRev === 'number') ? state._communityAuthoritativeWriterRev : 0;
+  var currentCommId = String(state.activeCommunityId || '').trim();
+  var currentCommName = _resolveActiveCommunityName();
+
+  var moreCtx = _beginScopedAsyncRequest({
+    bucket: 'tab',
+    channel: 'communityMore',
+    reloadChannel: 'communityFeed',
+    reloadBucket: 'tab',
+    activeScreen: 'feed',
+    activeCircles: ['campus', 'community'],
+    loadedIds: expectedLoadedIds,
+    requestedCursor: requestedCursor,
+    commId: currentCommId,
+    commName: currentCommName,
+    writerRev: expectedWriterRev
+  });
+  var moreToken = {};
+  state._activeCampusMoreToken = moreToken;
   state.campusFeedLoading = true;
 
   var paginationBtn = document.getElementById('campusMomentsLoadMoreBtn');
@@ -1541,27 +1871,48 @@ async function loadMoreCampusMoments() {
     paginationBtn.disabled = true;
   }
 
-  var res = await apiRequest('/api/community/public-feed?view=moments&cursor=' + encodeURIComponent(state.campusFeedCursor) + '&limit=20');
-
-  state.campusFeedLoading = false;
-  if (paginationBtn) {
-    paginationBtn.textContent = 'LOAD MORE MOMENTS ↓';
-    paginationBtn.disabled = false;
+  var res = null;
+  try {
+    res = await apiRequest('/api/community/public-feed?view=moments&cursor=' + encodeURIComponent(requestedCursor) + '&limit=20');
+  } catch (err) {
+    res = null;
+  } finally {
+    if (typeof state !== 'undefined' && state && state._activeCampusMoreToken === moreToken) {
+      state.campusFeedLoading = false;
+      state._activeCampusMoreToken = null;
+      if (paginationBtn) {
+        paginationBtn.textContent = 'LOAD MORE MOMENTS ↓';
+        paginationBtn.disabled = false;
+      }
+    }
   }
 
+  if (!_isScopedAsyncRequestCurrent(moreCtx)) return;
+  if ((typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0) !== moreCtx.writerRev) return;
   if (!res || !res.success || !Array.isArray(res.moments)) return;
 
   var container = document.getElementById('campusMomentsContainer');
   if (container) {
+    if (!state.campusFeedLoadedIds || state.campusFeedLoadedIds !== moreCtx.loadedIds || typeof state.campusFeedLoadedIds.has !== 'function') {
+      return;
+    }
     var newMoments = [];
     res.moments.forEach(function(m) {
-      if (!state.campusFeedLoadedIds.has(m.id)) {
-        state.campusFeedLoadedIds.add(m.id);
+      if (m && m.id !== undefined && m.id !== null) {
+        if (!state.campusFeedLoadedIds.has(m.id)) {
+          state.campusFeedLoadedIds.add(m.id);
+          newMoments.push(m);
+        }
+      } else if (m) {
         newMoments.push(m);
       }
     });
 
     if (newMoments.length > 0) {
+      if (!Array.isArray(state.campusLastLoadedMoments)) {
+        state.campusLastLoadedMoments = [];
+      }
+      state.campusLastLoadedMoments = state.campusLastLoadedMoments.concat(newMoments);
       var currentMode = 'stream';
       var tempDiv = document.createElement('div');
       renderCommunityCards(newMoments, tempDiv, currentMode);
@@ -1571,8 +1922,9 @@ async function loadMoreCampusMoments() {
     }
   }
 
-  state.campusFeedCursor = res.next_cursor || '';
-  state.campusFeedHasMore = Boolean(res.has_more);
+  var nextCur = res.next_cursor || '';
+  state.campusFeedCursor = nextCur;
+  state.campusFeedHasMore = Boolean(res.has_more && nextCur);
 
   var paginationEl = document.getElementById('campusMomentsPagination');
   if (paginationEl) {
@@ -1589,6 +1941,9 @@ window.setPublicFeedSubView = function() { loadCommunityScreen(); };
 function renderCommunityCards(moments, container, mode) {
   if (!container) return;
   container.innerHTML = '';
+  if (typeof _recordKnownClustersFromPosts === 'function') {
+    _recordKnownClustersFromPosts(moments, { communityContext: true });
+  }
   var isSequence = (mode === 'sequence');
 
   moments.forEach(function(m) {
@@ -1773,7 +2128,7 @@ function toggleAllCampusMomentsView() {
   if (state.campusMomentsViewMode === 'stream') {
     if (viewAllText) viewAllText.textContent = 'SHOW SEQUENCE';
     if (container) container.className = 'space-y-4 pt-1';
-    if (paginationEl) paginationEl.style.display = state.campusFeedHasMore ? 'block' : 'none';
+    if (paginationEl) paginationEl.style.display = (state.campusFeedHasMore && state.campusFeedCursor) ? 'block' : 'none';
   } else {
     if (viewAllText) viewAllText.textContent = 'VIEW ALL';
     if (container) container.className = 'flex gap-3 overflow-x-auto no-scrollbar pb-2 pt-1';
@@ -1790,9 +2145,16 @@ window.toggleAllCampusMomentsView = toggleAllCampusMomentsView;
 var activeTargetMomentId = null;
 
 async function openLivePulse(communityName) {
-  communityName = communityName || state.activeCommunity || (state.currentUser ? state.currentUser.campus : 'North City University');
+  communityName = communityName || _resolveActiveCommunityName();
+  var reqCommName = String(communityName || '').trim();
   state.previousScreen = state.activeScreen || 'feed';
   switchScreenView('live-pulse');
+
+  var pulseCtx = _beginScopedAsyncRequest({
+    bucket: 'scoped',
+    channel: 'livePulse',
+    activeScreen: 'live-pulse'
+  });
 
   var nameEl = document.getElementById('livePulseCommunityName');
   var locEl = document.getElementById('livePulseLocation');
@@ -1803,8 +2165,17 @@ async function openLivePulse(communityName) {
   if (nameEl) nameEl.textContent = communityName;
 
   var res = await apiRequest('/api/community/pulse?community=' + encodeURIComponent(communityName));
+  if (!_isScopedAsyncRequestCurrent(pulseCtx)) return;
+
   if (res && res.success) {
     if (res.community) {
+      var pCommName = String(res.community.name || '').trim();
+      var pCommId = String(res.community.id || '').trim();
+      if (reqCommName && (pCommName || pCommId)) {
+        if (pCommName.toLowerCase() !== reqCommName.toLowerCase() && pCommId !== reqCommName) {
+          return;
+        }
+      }
       if (nameEl) nameEl.textContent = res.community.name;
       if (locEl) locEl.textContent = res.community.location;
       if (taglineEl) taglineEl.textContent = res.community.tagline || "A living layer of what's happening around here right now.";
@@ -1820,7 +2191,10 @@ async function openLivePulse(communityName) {
       if (res.moments.length === 0) {
         container.innerHTML = '<div class="py-12 text-center text-zinc-500 font-mono-tag text-xs">Quiet right now. No recent moments in this space.</div>';
       } else {
-        renderFeedCards(res.moments, container);
+        renderFeedCards(res.moments, container, {
+          communityContext: true,
+          communityName: (res.community && res.community.name) || communityName
+        });
       }
     }
   } else if (res && res.error) {
@@ -1830,11 +2204,13 @@ async function openLivePulse(communityName) {
 window.openLivePulse = openLivePulse;
 
 function handleLivePulseBack() {
+  _nextScopedChannelGen('scoped', 'livePulse');
   switchScreenView(state.previousScreen || 'feed');
 }
 window.handleLivePulseBack = handleLivePulseBack;
 
 function closeLivePulse() {
+  _nextScopedChannelGen('scoped', 'livePulse');
   var modal = document.getElementById('livePulseModal');
   if (modal) modal.style.display = 'none';
 }
@@ -1894,6 +2270,20 @@ window.closeCommunitySwitcher = closeCommunitySwitcher;
 function switchCommunity(commId, commName) {
   var targetId = commId || '';
   var targetName = commName || commId || 'North City University';
+  _nextScopedChannelGen('tab', 'communityFeed');
+  _nextScopedChannelGen('tab', 'communityMore');
+  _nextScopedChannelGen('tab', 'communityAround');
+  _nextScopedChannelGen('scoped', 'communityFeedBg');
+  _nextScopedChannelGen('scoped', 'campusPage');
+  _nextScopedChannelGen('scoped', 'livePulse');
+  state._communityAuthoritativeWriterRev = (typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0) + 1;
+  state._activeCommunityBgToken = null;
+  state._campusNeedsDomSync = false;
+  state._campusInterruptedVisibleLoad = false;
+  state.activeCommunityLocation = '';
+  if (typeof _releaseCommunityUiControls === 'function') {
+    _releaseCommunityUiControls({ releaseLoad: true, releaseMore: true, force: true });
+  }
   state.activeCommunityId = targetId;
   state.activeCommunity = targetName;
   closeCommunitySwitcher();
@@ -1903,7 +2293,6 @@ function switchCommunity(commId, commName) {
   if (state.activeScreen === 'campus-page') {
     openCampusPage(targetId || targetName);
   } else {
-    loadCommunityScreen();
     selectSubTab('community');
   }
 }
@@ -1997,9 +2386,26 @@ async function openCampusPage(campusName, initialTab) {
   if (state.activeScreen && state.activeScreen !== 'campus-page') {
     state.previousScreen = state.activeScreen;
   }
+  var initialCommId = String(state.activeCommunityId || '').trim();
+  var initialCommName = _resolveActiveCommunityName();
   var targetParam = campusName || state.activeCommunityId || state.activeCommunity || (state.currentUser ? state.currentUser.campus : 'North City University');
-  state.activeCommunity = targetParam;
+  var targetParamStr = String(targetParam || '').trim();
+  if (
+    initialCommId &&
+    targetParamStr !== initialCommId &&
+    (!initialCommName || targetParamStr.toLowerCase() !== initialCommName.toLowerCase())
+  ) {
+    state.activeCommunityId = '';
+  }
+  state.activeCommunity = targetParamStr;
   switchScreenView('campus-page');
+
+  var campusCtx = _beginScopedAsyncRequest({
+    bucket: 'scoped',
+    channel: 'campusPage',
+    activeScreen: 'campus-page',
+    campusTarget: targetParamStr
+  });
 
   var titleEl = document.getElementById('headerCampusTitle');
   var nameEl = document.getElementById('campusPageName');
@@ -2026,10 +2432,12 @@ async function openCampusPage(campusName, initialTab) {
   if (restrictedEl) restrictedEl.style.display = 'none';
   if (tabBarEl) tabBarEl.style.display = 'flex';
 
-  if (titleEl) titleEl.textContent = targetParam;
-  if (nameEl) nameEl.textContent = targetParam;
+  if (titleEl) titleEl.textContent = targetParamStr;
+  if (nameEl) nameEl.textContent = targetParamStr;
 
-  var data = await apiRequest('/api/community/detail?id=' + encodeURIComponent(targetParam) + '&campus=' + encodeURIComponent(targetParam));
+  var data = await apiRequest('/api/community/detail?id=' + encodeURIComponent(targetParamStr) + '&campus=' + encodeURIComponent(targetParamStr));
+  if (!_isScopedAsyncRequestCurrent(campusCtx)) return;
+
   if (data && data.success) {
     if (restrictedEl) restrictedEl.style.display = 'none';
     if (tabBarEl) tabBarEl.style.display = 'flex';
@@ -2037,9 +2445,18 @@ async function openCampusPage(campusName, initialTab) {
 
     if (data.campus) {
       var c = data.campus;
-      state.activeCommunityId = c.id || '';
-      state.activeCommunity = c.name || targetParam;
+      var respCampusId = String(c.id || '').trim();
+      var respCampusName = String(c.name || '').trim();
+      if (targetParamStr && (respCampusId || respCampusName)) {
+        var campusIdMatch = Boolean(respCampusId && respCampusId === targetParamStr);
+        var campusNameMatch = Boolean(respCampusName && respCampusName.toLowerCase() === targetParamStr.toLowerCase());
+        if (!campusIdMatch && !campusNameMatch) return;
+      }
+      state.activeCommunityId = respCampusId;
+      state.activeCommunity = respCampusName || targetParamStr;
       state.activeCommunityData = c;
+      campusCtx.resolvedCommId = respCampusId;
+      campusCtx.resolvedCommName = state.activeCommunity;
       if (window.KandidObservability && typeof window.KandidObservability.captureEvent === 'function') {
         window.KandidObservability.captureEvent('community_viewed', {
           community_id: String(c.id || ''),
@@ -2156,8 +2573,14 @@ async function openCampusPage(campusName, initialTab) {
       var headlineEl = document.getElementById('campusPageReturnContextHeadline');
 
       var commId = (data.campus && data.campus.id) ? data.campus.id : '';
+      var expectedCtxCommName = String((data.campus && data.campus.name) || campusName || targetParamStr || '').trim();
       apiRequest('/api/community/context?name=' + encodeURIComponent(campusName) + (commId ? '&community_id=' + encodeURIComponent(commId) : '')).then(function(ctxRes) {
+        if (!_isScopedAsyncRequestCurrent(campusCtx)) return;
         if (ctxRes && ctxRes.success && contextCard) {
+          var resCommId = String(ctxRes.community_id || (ctxRes.community && ctxRes.community.id) || '').trim();
+          var resCommName = String(ctxRes.community_name || (ctxRes.community && ctxRes.community.name) || '').trim();
+          if (commId && resCommId && resCommId !== commId) return;
+          if (!resCommId && expectedCtxCommName && resCommName && resCommName.toLowerCase() !== expectedCtxCommName.toLowerCase()) return;
           contextCard.style.display = 'block';
           if (statusEl) {
             var roleName = ctxRes.membership_status === 'owner' ? 'Creator / Owner' : (ctxRes.membership_status === 'admin' ? 'Admin' : (ctxRes.is_member ? 'Member' : 'Exploring'));
@@ -2170,7 +2593,12 @@ async function openCampusPage(campusName, initialTab) {
       });
 
       apiRequest('/api/community/return-context?name=' + encodeURIComponent(campusName) + (commId ? '&community_id=' + encodeURIComponent(commId) : '')).then(function(retRes) {
+        if (!_isScopedAsyncRequestCurrent(campusCtx)) return;
         if (retRes && retRes.success && headlineEl && retRes.calm_headline) {
+          var retCommId = String(retRes.community_id || (retRes.community && retRes.community.id) || '').trim();
+          var retCommName = String(retRes.community_name || (retRes.community && retRes.community.name) || '').trim();
+          if (commId && retCommId && retCommId !== commId) return;
+          if (!retCommId && expectedCtxCommName && retCommName && retCommName.toLowerCase() !== expectedCtxCommName.toLowerCase()) return;
           headlineEl.textContent = retRes.calm_headline;
         }
       });
@@ -3136,9 +3564,35 @@ async function loadCommunityDiscovery(options) {
 }
 window.loadCommunityDiscovery = loadCommunityDiscovery;
 
-async function loadMoreAroundYou() {
+async function loadMoreAroundYou(opts) {
   var container = document.getElementById('moreAroundYouContainer');
   if (!container) return;
+
+  var currentCommId = String(state.activeCommunityId || '').trim();
+  var currentCommName = _resolveActiveCommunityName();
+  var expectedWriterRev = (opts && opts.parentFeedCtx && typeof opts.parentFeedCtx.writerRev === 'number')
+    ? opts.parentFeedCtx.writerRev
+    : (typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0);
+  var aroundCtx = _beginScopedAsyncRequest({
+    bucket: 'tab',
+    channel: 'communityAround',
+    reloadChannel: 'communityFeed',
+    reloadBucket: 'tab',
+    activeScreen: 'feed',
+    activeCircles: ['campus', 'community'],
+    commId: currentCommId,
+    commName: currentCommName,
+    writerRev: expectedWriterRev
+  });
+  if (opts && opts.parentFeedCtx) {
+    if (opts.parentFeedCtx.resolvedCommId !== undefined) {
+      aroundCtx.resolvedCommId = opts.parentFeedCtx.resolvedCommId;
+    }
+    if (opts.parentFeedCtx.resolvedCommName !== undefined) {
+      aroundCtx.resolvedCommName = opts.parentFeedCtx.resolvedCommName;
+    }
+    opts.parentFeedCtx._childAroundCtx = aroundCtx;
+  }
 
   var userCampus = (state.currentUser && state.currentUser.campus) ? state.currentUser.campus : (state.activeCommunity || '');
   var userCity = (state.currentUser && (state.currentUser.location_city || state.currentUser.city)) ? (state.currentUser.location_city || state.currentUser.city) : '';
@@ -3149,6 +3603,9 @@ async function loadMoreAroundYou() {
     nearby_only: 1,
     limit: 12
   });
+
+  if (!_isScopedAsyncRequestCurrent(aroundCtx)) return;
+  if ((typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0) !== aroundCtx.writerRev) return;
 
   var list = (res && res.success && Array.isArray(res.near_you)) ? res.near_you : [];
   // Ensure strict public visibility and filter out any invalid entries
@@ -3381,7 +3838,10 @@ async function openCollectiveMemoryPage(memoryId) {
     // 3. Render Timeline Moments
     if (momentsContainer) {
       if (Array.isArray(res.moments) && res.moments.length > 0) {
-        renderFeedCards(res.moments, momentsContainer);
+        renderFeedCards(res.moments, momentsContainer, {
+          communityContext: true,
+          communityName: (res.memory && (res.memory.community_name || res.memory.campus)) || ''
+        });
       } else {
         momentsContainer.innerHTML = '<div class="text-center text-zinc-500 font-mono-tag text-xs py-8">No moments captured yet.</div>';
       }
@@ -3779,6 +4239,962 @@ function _feedApiCircle(circle) {
   return (circle === 'foryou') ? 'all' : (circle || 'all');
 }
 
+function _nonEmptyTrimmedStr(val) {
+  return typeof val === 'string' ? val.trim() !== '' : Boolean(val);
+}
+
+function _hasDirectCommunityPostFields(m) {
+  if (!m || typeof m !== 'object') return false;
+  if (_nonEmptyTrimmedStr(m.primary_community_id)) return true;
+  if (_nonEmptyTrimmedStr(m.context_community_id)) return true;
+  if (_nonEmptyTrimmedStr(m.community_id)) return true;
+  if (_nonEmptyTrimmedStr(m.drop_id)) return true;
+  if (_nonEmptyTrimmedStr(m.community_name) || _nonEmptyTrimmedStr(m.primary_community_name)) return true;
+  if (_nonEmptyTrimmedStr(m.cluster_community_id) || _nonEmptyTrimmedStr(m.cluster_drop_id)) return true;
+  if (typeof m.circle === 'string' && m.circle.trim().toLowerCase() === 'community') return true;
+  if (typeof m.participation_type === 'string' && m.participation_type.trim().toLowerCase() === 'perspective') return true;
+  if (typeof m.cluster_type === 'string' && m.cluster_type.trim().toLowerCase() === 'community') return true;
+  return false;
+}
+
+function _isCommunityClusterMeta(clusterMeta) {
+  if (!clusterMeta || typeof clusterMeta !== 'object') return false;
+  if (_nonEmptyTrimmedStr(clusterMeta.community_id)) return true;
+  if (_nonEmptyTrimmedStr(clusterMeta.primary_community_id)) return true;
+  if (_nonEmptyTrimmedStr(clusterMeta.context_community_id)) return true;
+  if (_nonEmptyTrimmedStr(clusterMeta.community_name) || _nonEmptyTrimmedStr(clusterMeta.primary_community_name)) return true;
+  if (_nonEmptyTrimmedStr(clusterMeta.drop_id)) return true;
+  if (clusterMeta.is_community === true) return true;
+  if (typeof clusterMeta.cluster_type === 'string' && clusterMeta.cluster_type.trim().toLowerCase() === 'community') return true;
+  if (clusterMeta.primary_moment && typeof clusterMeta.primary_moment === 'object') {
+    if (_hasDirectCommunityPostFields(clusterMeta.primary_moment)) return true;
+  }
+  if (clusterMeta.originator_moment && typeof clusterMeta.originator_moment === 'object') {
+    if (_hasDirectCommunityPostFields(clusterMeta.originator_moment)) return true;
+  }
+  return false;
+}
+
+function _looksLikeSingleClusterObject(source) {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return false;
+  var singleId = (source.id !== undefined && source.id !== null) ? String(source.id).trim() : '';
+  if (!singleId) return false;
+  return (
+    source.cluster_type !== undefined ||
+    source.community_id !== undefined ||
+    source.primary_community_id !== undefined ||
+    source.context_community_id !== undefined ||
+    source.drop_id !== undefined ||
+    source.is_community !== undefined ||
+    source.primary_moment !== undefined ||
+    source.originator_moment !== undefined ||
+    source.originator_moment_id !== undefined
+  );
+}
+
+function _indexClusterSource(source, targetMap) {
+  if (!source || !targetMap) return;
+  if (Array.isArray(source)) {
+    source.forEach(function(item) {
+      if (item && typeof item === 'object' && item.id) {
+        var cid = String(item.id).trim();
+        if (cid) targetMap[cid] = item;
+      }
+    });
+    return;
+  }
+  if (typeof source === 'object') {
+    if (_looksLikeSingleClusterObject(source)) {
+      var singleId = String(source.id).trim();
+      if (singleId) targetMap[singleId] = source;
+      return;
+    }
+    Object.keys(source).forEach(function(k) {
+      var entry = source[k];
+      if (entry && typeof entry === 'object') {
+        var cid = String(entry.id || k).trim();
+        if (cid) targetMap[cid] = entry;
+      }
+    });
+  }
+}
+
+function _buildClusterLookup(clusterContext) {
+  if (!clusterContext || typeof clusterContext !== 'object') return null;
+  var map = Object.create(null);
+  var hasAny = false;
+  var candidateSources = [
+    clusterContext.clusters,
+    clusterContext.clusters_by_id,
+    clusterContext.clustersById
+  ];
+  for (var i = 0; i < candidateSources.length; i++) {
+    if (candidateSources[i] && typeof candidateSources[i] === 'object') {
+      _indexClusterSource(candidateSources[i], map);
+      hasAny = true;
+    }
+  }
+  if (!hasAny) {
+    _indexClusterSource(clusterContext, map);
+  }
+  return map;
+}
+
+function _isValidAuthTokenStr(val) {
+  if (typeof val !== 'string') return Boolean(val && String(val) !== 'null' && String(val) !== 'undefined');
+  var trimmed = val.trim();
+  return Boolean(trimmed && trimmed !== 'null' && trimmed !== 'undefined');
+}
+
+function _getActiveAuthTokenValue() {
+  try {
+    if (typeof state !== 'undefined' && state && _isValidAuthTokenStr(state.token)) {
+      return String(state.token).trim();
+    }
+    if (typeof getStoredAuthToken === 'function') {
+      var storedTok = getStoredAuthToken();
+      if (_isValidAuthTokenStr(storedTok)) return String(storedTok).trim();
+    }
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      var lsKeys = ['kindid_jwt_token', 'kandid_jwt_token', 'kandid_token'];
+      for (var i = 0; i < lsKeys.length; i++) {
+        var v = localStorage.getItem(lsKeys[i]);
+        if (_isValidAuthTokenStr(v)) return String(v).trim();
+      }
+    }
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      var ssKeys = ['kindid_jwt_token', 'kandid_jwt_token', 'kandid_token'];
+      for (var j = 0; j < ssKeys.length; j++) {
+        var sv = sessionStorage.getItem(ssKeys[j]);
+        if (_isValidAuthTokenStr(sv)) return String(sv).trim();
+      }
+    }
+  } catch (e) {}
+  return '';
+}
+
+function _hasActiveAuthToken() {
+  return Boolean(_getActiveAuthTokenValue());
+}
+
+function _feedCacheOwnerId() {
+  if (typeof state !== 'undefined' && state && state.currentUser && state.currentUser.id) {
+    return String(state.currentUser.id).trim();
+  }
+  return '';
+}
+
+function _isCacheOwnedBySession(parsedCache, currentOwnerId, hasAuthToken) {
+  if (!parsedCache || typeof parsedCache !== 'object') return false;
+  var cacheOwnerId = (parsedCache.user_id !== undefined && parsedCache.user_id !== null)
+    ? String(parsedCache.user_id).trim()
+    : '';
+  if (currentOwnerId) {
+    return Boolean(cacheOwnerId && cacheOwnerId === currentOwnerId);
+  }
+  if (hasAuthToken) {
+    return false;
+  }
+  return Boolean(!cacheOwnerId && parsedCache.cache_scope === 'anonymous');
+}
+
+function _readPersistedClusterMetaCache() {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return null;
+    var raw = localStorage.getItem('kandid_cluster_metadata_cache');
+    if (!raw) return null;
+    var parsed = JSON.parse(raw);
+    if (!_isCacheOwnedBySession(parsed, _feedCacheOwnerId(), _hasActiveAuthToken())) {
+      localStorage.removeItem('kandid_cluster_metadata_cache');
+      return null;
+    }
+    return (parsed && parsed.clusters && typeof parsed.clusters === 'object') ? parsed.clusters : null;
+  } catch (e) {
+    try { localStorage.removeItem('kandid_cluster_metadata_cache'); } catch (rmErr) {}
+    return null;
+  }
+}
+
+function _persistClusterMetaCache(clustersMap) {
+  try {
+    if (!clustersMap || typeof clustersMap !== 'object') return;
+    if (typeof localStorage === 'undefined' || !localStorage) return;
+    var currentOwnerId = _feedCacheOwnerId();
+    var hasAuthToken = _hasActiveAuthToken();
+    if (!currentOwnerId && hasAuthToken) return;
+    var existing = _readPersistedClusterMetaCache() || {};
+    var merged = Object.assign({}, existing);
+    Object.keys(clustersMap).forEach(function(k) {
+      var c = clustersMap[k];
+      if (!c || typeof c !== 'object') return;
+      var resolvedCommId = (typeof c.community_id === 'string' && c.community_id)
+        ? c.community_id
+        : (typeof c.primary_community_id === 'string' && c.primary_community_id)
+          ? c.primary_community_id
+          : (typeof c.context_community_id === 'string' ? c.context_community_id : '');
+      merged[k] = {
+        id: String(c.id || k).trim(),
+        cluster_type: typeof c.cluster_type === 'string' ? c.cluster_type : '',
+        community_id: resolvedCommId,
+        drop_id: typeof c.drop_id === 'string' ? c.drop_id : '',
+        is_community: Boolean(c.is_community || _isCommunityClusterMeta(c))
+      };
+    });
+    var keys = Object.keys(merged);
+    if (keys.length > 200) {
+      keys.slice(0, keys.length - 200).forEach(function(oldKey) { delete merged[oldKey]; });
+    }
+    var payload = { clusters: merged };
+    if (currentOwnerId) {
+      payload.user_id = currentOwnerId;
+      payload.cache_scope = 'user';
+    } else {
+      payload.cache_scope = 'anonymous';
+    }
+    localStorage.setItem('kandid_cluster_metadata_cache', JSON.stringify(payload));
+  } catch (e) {}
+}
+
+function _recordKnownClusterMetadata(clusterObj) {
+  if (!clusterObj || typeof clusterObj !== 'object' || !clusterObj.id) return;
+  var cid = String(clusterObj.id).trim();
+  if (!cid) return;
+  if (typeof state !== 'undefined' && state) {
+    if (!state.clusterMetadataById) state.clusterMetadataById = {};
+    var resolvedClusterCommId = (typeof clusterObj.community_id === 'string' && clusterObj.community_id)
+      ? clusterObj.community_id
+      : (typeof clusterObj.primary_community_id === 'string' && clusterObj.primary_community_id)
+        ? clusterObj.primary_community_id
+        : (typeof clusterObj.context_community_id === 'string' ? clusterObj.context_community_id : '');
+    state.clusterMetadataById[cid] = {
+      id: cid,
+      cluster_type: typeof clusterObj.cluster_type === 'string' ? clusterObj.cluster_type : '',
+      community_id: resolvedClusterCommId,
+      drop_id: typeof clusterObj.drop_id === 'string' ? clusterObj.drop_id : '',
+      is_community: _isCommunityClusterMeta(clusterObj)
+    };
+  }
+  var patch = {};
+  patch[cid] = state && state.clusterMetadataById ? state.clusterMetadataById[cid] : clusterObj;
+  _persistClusterMetaCache(patch);
+}
+
+function _recordKnownClustersFromPosts(moments, options) {
+  if (!Array.isArray(moments) || moments.length === 0) return;
+  var opts = options || {};
+  var batch = {};
+  var count = 0;
+  moments.forEach(function(m) {
+    if (!m || typeof m !== 'object') return;
+    if (m.cluster && typeof m.cluster === 'object' && (m.cluster.id || m.cluster_id)) {
+      var embeddedId = String(m.cluster.id || m.cluster_id).trim();
+      if (embeddedId) {
+        batch[embeddedId] = Object.assign({ id: embeddedId }, m.cluster);
+        count++;
+      }
+    }
+    var cid = typeof m.cluster_id === 'string' ? m.cluster_id.trim() : '';
+    if (!cid) return;
+    var hasAuthCommSignal = Boolean(opts.communityContext === true || _hasDirectCommunityPostFields(m));
+    if (hasAuthCommSignal) {
+      batch[cid] = {
+        id: cid,
+        cluster_type: (typeof m.cluster_type === 'string' && m.cluster_type.trim()) ? m.cluster_type.trim() : 'community',
+        community_id: String(m.primary_community_id || m.context_community_id || m.community_id || '').trim(),
+        drop_id: String(m.drop_id || '').trim(),
+        is_community: true
+      };
+      count++;
+    }
+  });
+  if (count > 0) {
+    if (typeof state !== 'undefined' && state) {
+      if (!state.clusterMetadataById) state.clusterMetadataById = {};
+      Object.keys(batch).forEach(function(cid) {
+        state.clusterMetadataById[cid] = batch[cid];
+      });
+    }
+    _persistClusterMetaCache(batch);
+  }
+}
+
+function _resolveClusterMetadataForPost(m, indexedLookup, persistedClusters) {
+  if (!m || typeof m !== 'object') return null;
+  var cid = typeof m.cluster_id === 'string' ? m.cluster_id.trim() : '';
+  if (!cid) return null;
+  if (indexedLookup && indexedLookup[cid]) return indexedLookup[cid];
+  if (typeof state !== 'undefined' && state) {
+    if (state.clusterMetadataById && state.clusterMetadataById[cid]) return state.clusterMetadataById[cid];
+    if (state.clustersById && state.clustersById[cid]) return state.clustersById[cid];
+    if (state.clusterCache && state.clusterCache[cid]) return state.clusterCache[cid];
+    if (state.currentViewingCluster && String(state.currentViewingCluster.id || '').trim() === cid) {
+      return state.currentViewingCluster;
+    }
+  }
+  if (persistedClusters && persistedClusters[cid]) return persistedClusters[cid];
+  return null;
+}
+
+function _isCommunityAssociatedPost(m, clusterContext, _internalLookup, _internalPersisted) {
+  if (!m || typeof m !== 'object') return false;
+  if (_hasDirectCommunityPostFields(m)) return true;
+  if (m.cluster && typeof m.cluster === 'object' && _isCommunityClusterMeta(m.cluster)) return true;
+  if (typeof m.cluster_id === 'string' && m.cluster_id.trim() !== '') {
+    var lookup = _internalLookup !== undefined ? _internalLookup : _buildClusterLookup(clusterContext);
+    var persisted = _internalPersisted !== undefined ? _internalPersisted : _readPersistedClusterMetaCache();
+    var clusterMeta = _resolveClusterMetadataForPost(m, lookup, persisted);
+    if (clusterMeta && _isCommunityClusterMeta(clusterMeta)) return true;
+  }
+  return false;
+}
+
+function _filterNonCommunityFeedPosts(moments, clusterContext) {
+  if (!Array.isArray(moments)) return [];
+  var lookup = _buildClusterLookup(clusterContext);
+  var persisted = _readPersistedClusterMetaCache();
+  return moments.filter(function(m) {
+    return !_isCommunityAssociatedPost(m, clusterContext, lookup, persisted);
+  });
+}
+
+function _clearFeedLocalCaches() {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return;
+    ['foryou', 'nearby', 'campus', 'global', 'all'].forEach(function(c) {
+      localStorage.removeItem('kandid_feed_cache_' + c);
+    });
+    localStorage.removeItem('kandid_cluster_metadata_cache');
+    if (typeof localStorage.length === 'number' && typeof localStorage.key === 'function') {
+      var dynamicKeys = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf('kandid_feed_cache_') === 0) {
+          dynamicKeys.push(k);
+        }
+      }
+      dynamicKeys.forEach(function(k) { localStorage.removeItem(k); });
+    }
+  } catch (e) {}
+}
+
+function _computeFeedSessionOwnerKey(currentOwnerId, hasAuthToken) {
+  if (currentOwnerId) return 'user:' + currentOwnerId;
+  return hasAuthToken ? 'auth_pending' : 'anon';
+}
+
+function _currentFeedSessionOwnerKey() {
+  return _computeFeedSessionOwnerKey(_feedCacheOwnerId(), _hasActiveAuthToken());
+}
+
+function _getFeedSessionEpoch() {
+  if (typeof state === 'undefined' || !state) return 0;
+  return typeof state._feedSessionEpoch === 'number' ? state._feedSessionEpoch : 0;
+}
+
+function _invalidatePendingFeedRequests() {
+  if (typeof state === 'undefined' || !state) return;
+  if (!state._feedRequestGenByChannel) {
+    state._feedRequestGenByChannel = {};
+    return;
+  }
+  Object.keys(state._feedRequestGenByChannel).forEach(function(k) {
+    state._feedRequestGenByChannel[k] = (typeof state._feedRequestGenByChannel[k] === 'number' ? state._feedRequestGenByChannel[k] : 0) + 1;
+  });
+}
+
+function _isBootAuthAttemptCurrent(attempt) {
+  if (!attempt || attempt.settled === true || typeof state === 'undefined' || !state) return false;
+  if (state._bootAuthAttempt !== attempt) return false;
+  if (state._bootAuthSeq !== attempt.attemptId) return false;
+  if (_getFeedSessionEpoch() !== attempt.sessionEpoch) return false;
+  if (_getActiveAuthTokenValue() !== attempt.authTokenSnapshot) return false;
+  return true;
+}
+
+function _settleBootAuthAttempt(attempt, outcome) {
+  if (!attempt || attempt.settled === true) return attempt ? attempt.outcome : null;
+  attempt.settled = true;
+  attempt.outcome = outcome;
+  if (attempt.timerId && typeof clearTimeout === 'function') {
+    clearTimeout(attempt.timerId);
+    attempt.timerId = null;
+  }
+  attempt.resolveFn(outcome);
+  return outcome;
+}
+
+function _createBootAuthAttempt(reason) {
+  if (typeof state === 'undefined' || !state) return null;
+  state._bootAuthSeq = (state._bootAuthSeq || 0) + 1;
+  var aid = state._bootAuthSeq;
+  var prev = state._bootAuthAttempt;
+  if (prev && !prev.settled) {
+    _settleBootAuthAttempt(prev, { status: 'superseded', attemptId: prev.attemptId, reason: reason || 'superseded' });
+  }
+  var resFn;
+  var p = new Promise(function(resolve) { resFn = resolve; });
+  var attempt = {
+    attemptId: aid,
+    sessionEpoch: _getFeedSessionEpoch(),
+    authTokenSnapshot: _getActiveAuthTokenValue(),
+    claimedByOnboarding: false,
+    settled: false,
+    outcome: null,
+    promise: p,
+    resolveFn: resFn,
+    timerId: null
+  };
+  if (typeof setTimeout === 'function') {
+    attempt.timerId = setTimeout(function() {
+      _settleBootAuthAttempt(attempt, { status: 'unresolved', attemptId: aid, reason: 'watchdog_timeout' });
+    }, 15000);
+  }
+  state._bootAuthAttempt = attempt;
+  return attempt;
+}
+
+function _isExplicitHttpAuthRejection(res) {
+  if (!res) return false;
+  if (res.user) return false;
+  if (res._network || res._timeout) return false;
+  if (typeof res._status === 'number') {
+    return res._status === 401 || res._status === 403;
+  }
+  if (res.success === false) {
+    var msg = String(res.error || '').toLowerCase();
+    return msg.indexOf('unauth') !== -1 || msg.indexOf('invalid') !== -1 || msg.indexOf('expired') !== -1 || msg.indexOf('forbidden') !== -1;
+  }
+  return false;
+}
+
+/**
+ * Reloads whichever Feed sub-tab is currently visible after boot auth settles,
+ * preventing stale reloads against hidden #feedStreamContainer when user switched tabs.
+ */
+function _reloadActiveFeedSubTab() {
+  if (typeof state === 'undefined' || !state || state.activeScreen !== 'feed') {
+    return Promise.resolve();
+  }
+  state._feedBlockedByAuthPending = false;
+  var curCircle = String(state.activeCircle || 'foryou').trim().toLowerCase();
+  if (curCircle === 'global' && typeof loadGlobalScreen === 'function') {
+    return Promise.resolve(loadGlobalScreen(state.activeRegion || 'all'));
+  }
+  if ((curCircle === 'campus' || curCircle === 'community') && typeof loadCommunityScreen === 'function') {
+    state._campusInterruptedVisibleLoad = false;
+    return Promise.resolve(loadCommunityScreen());
+  }
+  if (curCircle === 'nearby' && typeof loadNearbyScreen === 'function') {
+    return Promise.resolve(loadNearbyScreen());
+  }
+  if (typeof loadFeedMoments === 'function') {
+    return Promise.resolve(loadFeedMoments(state.activeCircle || 'foryou'));
+  }
+  return Promise.resolve();
+}
+
+function _runAuthenticatedBootFollowOn(opts) {
+  opts = opts || {};
+  var tasks = [
+    _reloadActiveFeedSubTab(),
+    (typeof loadNotifications === 'function' ? loadNotifications() : Promise.resolve()),
+    (typeof state !== 'undefined' && state && state.activeScreen === 'search' && typeof loadSearchDiscovery === 'function'
+      ? loadSearchDiscovery()
+      : Promise.resolve()),
+    (typeof loadChatConversations === 'function' ? loadChatConversations() : Promise.resolve())
+  ];
+  if (opts.youPromise) {
+    tasks.push(opts.youPromise);
+  } else if (opts.reloadYouScreen && typeof loadYouScreen === 'function') {
+    tasks.push(loadYouScreen());
+  }
+  return Promise.allSettled(tasks);
+}
+
+function _invalidateFeedSessionRequests() {
+  if (typeof state === 'undefined' || !state) return 0;
+  state._feedSessionEpoch = _getFeedSessionEpoch() + 1;
+  state._feedRequestGenByChannel = {};
+  state._scopedRequestGenByChannel = {};
+  state._bootAuthSeq = (state._bootAuthSeq || 0) + 1;
+  if (state._bootAuthAttempt) {
+    _settleBootAuthAttempt(state._bootAuthAttempt, {
+      status: state._activeFeedSessionOwnerKey === 'anon' ? 'anonymous' : 'superseded',
+      attemptId: state._bootAuthAttempt.attemptId,
+      reason: 'session_invalidated'
+    });
+    state._bootAuthAttempt = null;
+  }
+  return state._feedSessionEpoch;
+}
+
+/**
+ * Explicit generation-map isolation contract:
+ *   - 'tab'   -> state._feedRequestGenByChannel (Feed, Nearby, Community tab, Global tab).
+ *                Swept on sub-tab switches or leaving 'feed' via _invalidatePendingFeedRequests().
+ *   - 'scoped'-> state._scopedRequestGenByChannel (You loaders, Connection Requests, Cluster/Detail
+ *                modals, Campus Page, Live Pulse). Isolated from _invalidatePendingFeedRequests() so
+ *                Feed tab navigation never cancels independent You or modal requests.
+ * Unknown buckets fail closed (never fall back permissively).
+ */
+function _resolveRequestGenBucketMap(bucket, createIfMissing) {
+  if (typeof state === 'undefined' || !state) return null;
+  if (bucket === 'tab') {
+    if (createIfMissing && !state._feedRequestGenByChannel) state._feedRequestGenByChannel = {};
+    return state._feedRequestGenByChannel || null;
+  }
+  if (bucket === 'scoped') {
+    if (createIfMissing && !state._scopedRequestGenByChannel) state._scopedRequestGenByChannel = {};
+    return state._scopedRequestGenByChannel || null;
+  }
+  return null;
+}
+
+function _nextScopedChannelGen(bucket, channel) {
+  var map = _resolveRequestGenBucketMap(bucket, true);
+  if (!map || !channel) return -1;
+  var key = String(channel);
+  var next = (typeof map[key] === 'number' ? map[key] : 0) + 1;
+  map[key] = next;
+  return next;
+}
+
+function _getScopedChannelGen(bucket, channel) {
+  var map = _resolveRequestGenBucketMap(bucket, false);
+  if (!map || !channel) return -1;
+  var val = map[String(channel)];
+  return typeof val === 'number' ? val : 0;
+}
+
+function _nextFeedRequestGen(channel) {
+  return _nextScopedChannelGen('tab', String(channel || 'default'));
+}
+
+function _getFeedRequestGen(channel) {
+  return _getScopedChannelGen('tab', String(channel || 'default'));
+}
+
+function _resetFeedSessionState() {
+  _clearFeedLocalCaches();
+  if (typeof state !== 'undefined' && state) {
+    state._bootAuthSeq = (state._bootAuthSeq || 0) + 1;
+    if (state._bootAuthAttempt) {
+      _settleBootAuthAttempt(state._bootAuthAttempt, {
+        status: state._activeFeedSessionOwnerKey === 'anon' ? 'anonymous' : 'superseded',
+        attemptId: state._bootAuthAttempt.attemptId,
+        reason: 'session_reset'
+      });
+      state._bootAuthAttempt = null;
+    }
+    state.feedState = {};
+    state.momentCache = {};
+    state.clusterMetadataById = {};
+    state.clustersById = {};
+    state.clusterCache = {};
+    state.campusLastLoadedMoments = [];
+    state.campusLastPulse = null;
+    state.myMoments = [];
+    state.pendingRequestsCount = 0;
+    state.campusFeedLoading = false;
+    state.campusFeedCursor = '';
+    state.campusFeedHasMore = false;
+    state.campusFeedLoadedIds = new Set();
+    state._activeCommunityLoadToken = null;
+    state._activeCommunityBgToken = null;
+    state._activeVisibleWriterCtx = null;
+    state._activeCampusMoreToken = null;
+    state._campusNeedsDomSync = false;
+    state._campusInterruptedVisibleLoad = false;
+    state._feedBlockedByAuthPending = false;
+    state._authPendingPromotedEpoch = -1;
+    state._authPendingPromotedOwner = '';
+    state._communityAuthoritativeWriterRev = (typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0) + 1;
+    state.activeCommunityId = '';
+    state.activeCommunity = '';
+    state.activeCommunityData = null;
+    state.activeDetailMoment = null;
+    state.currentViewingCluster = null;
+    state.activeClusterMomentId = null;
+    _invalidateFeedSessionRequests();
+    if (typeof _releaseCommunityUiControls === 'function') {
+      _releaseCommunityUiControls({ releaseLoad: true, releaseMore: true, force: true, clearDom: true });
+    }
+  }
+  if (typeof _resetMomentDetailState === 'function') {
+    _resetMomentDetailState();
+  }
+}
+
+function _syncFeedSessionOwner(currentOwnerId, hasAuthToken, syncOpts) {
+  if (typeof state === 'undefined' || !state) return false;
+  syncOpts = syncOpts || {};
+  var nextKey = _computeFeedSessionOwnerKey(currentOwnerId, hasAuthToken);
+  var prevKey = state._activeFeedSessionOwnerKey;
+  if (!prevKey) {
+    _resetFeedSessionState();
+    state._activeFeedSessionOwnerKey = nextKey;
+    return true;
+  }
+  if (prevKey === nextKey) {
+    state._activeFeedSessionOwnerKey = nextKey;
+    return false;
+  }
+  if (
+    prevKey === 'auth_pending' &&
+    nextKey.indexOf('user:') === 0 &&
+    syncOpts.allowAuthPendingPromotion === true &&
+    hasAuthToken === true &&
+    currentOwnerId &&
+    state._activeFeedSessionOwnerKey === 'auth_pending' &&
+    Object.prototype.hasOwnProperty.call(syncOpts, 'expectedAuthToken') &&
+    _getActiveAuthTokenValue() === syncOpts.expectedAuthToken
+  ) {
+    state._authPendingPromotedEpoch = _getFeedSessionEpoch();
+    state._authPendingPromotedOwner = nextKey;
+    state._activeFeedSessionOwnerKey = nextKey;
+    return false;
+  }
+  _resetFeedSessionState();
+  state._activeFeedSessionOwnerKey = nextKey;
+  return true;
+}
+
+function _beginFeedAsyncRequest(circle, channel) {
+  var currentOwnerId = _feedCacheOwnerId();
+  var hasAuthToken = _hasActiveAuthToken();
+  var ownerChanged = _syncFeedSessionOwner(currentOwnerId, hasAuthToken);
+  var feedState = _feedEnsureState(circle);
+  var requestGen = _nextFeedRequestGen(channel);
+  return {
+    currentOwnerId: currentOwnerId,
+    hasAuthToken: hasAuthToken,
+    ownerChanged: ownerChanged,
+    ownerKey: _computeFeedSessionOwnerKey(currentOwnerId, hasAuthToken),
+    sessionEpoch: _getFeedSessionEpoch(),
+    authTokenSnapshot: _getActiveAuthTokenValue(),
+    channel: channel,
+    requestGen: requestGen,
+    circle: circle,
+    feedState: feedState
+  };
+}
+
+function _isFeedRequestCurrent(reqCtx) {
+  if (!reqCtx || typeof state === 'undefined' || !state) return false;
+  if (_getFeedSessionEpoch() !== reqCtx.sessionEpoch) return false;
+  if (_currentFeedSessionOwnerKey() !== reqCtx.ownerKey) return false;
+  if (!state._activeFeedSessionOwnerKey || state._activeFeedSessionOwnerKey !== reqCtx.ownerKey) return false;
+  if (Object.prototype.hasOwnProperty.call(reqCtx, 'authTokenSnapshot') && _getActiveAuthTokenValue() !== reqCtx.authTokenSnapshot) return false;
+  if (reqCtx.channel && typeof reqCtx.requestGen === 'number') {
+    if (_getFeedRequestGen(reqCtx.channel) !== reqCtx.requestGen) return false;
+  }
+  if (reqCtx.reloadChannel && typeof reqCtx.reloadGen === 'number') {
+    if (_getFeedRequestGen(reqCtx.reloadChannel) !== reqCtx.reloadGen) return false;
+  }
+  if (reqCtx.feedState) {
+    if (!state.feedState || state.feedState[reqCtx.circle] !== reqCtx.feedState) return false;
+    if (reqCtx.requestedCursor !== undefined && reqCtx.feedState.nextCursor !== reqCtx.requestedCursor) return false;
+  }
+  if (state.activeScreen !== 'feed') return false;
+  if (reqCtx.circle && (state.activeCircle || 'foryou') !== reqCtx.circle) return false;
+  return true;
+}
+
+function _resolveActiveCommunityName() {
+  if (typeof state === 'undefined' || !state) return 'North City University';
+  return String(
+    (state.activeCommunity && state.activeCommunity.trim()) ||
+    (state.currentUser && state.currentUser.campus && state.currentUser.campus.trim()) ||
+    'North City University'
+  ).trim();
+}
+
+function _beginScopedAsyncRequest(opts) {
+  opts = opts || {};
+  var bucket = opts.bucket;
+  var validBucket = (bucket === 'tab' || bucket === 'scoped');
+  var channel = opts.channel ? String(opts.channel) : '';
+  var reloadBucket = opts.reloadBucket || bucket;
+  var validReloadBucket = !opts.reloadChannel || (reloadBucket === 'tab' || reloadBucket === 'scoped');
+  var isValidRequestSpec = Boolean(validBucket && channel && validReloadBucket);
+  var currentOwnerId = _feedCacheOwnerId();
+  var hasAuthToken = _hasActiveAuthToken();
+  if (isValidRequestSpec) {
+    _syncFeedSessionOwner(currentOwnerId, hasAuthToken);
+  }
+  var requestGen = isValidRequestSpec ? _nextScopedChannelGen(bucket, channel) : -1;
+  var reloadGen = (isValidRequestSpec && opts.reloadChannel)
+    ? _getScopedChannelGen(reloadBucket, String(opts.reloadChannel))
+    : 0;
+  var ctx = {
+    invalidBucket: !isValidRequestSpec || requestGen < 0 || reloadGen < 0,
+    bucket: bucket,
+    channel: channel,
+    requestGen: requestGen,
+    reloadChannel: opts.reloadChannel ? String(opts.reloadChannel) : '',
+    reloadBucket: reloadBucket,
+    reloadGen: reloadGen,
+    sessionEpoch: _getFeedSessionEpoch(),
+    ownerKey: _currentFeedSessionOwnerKey(),
+    authTokenSnapshot: Object.prototype.hasOwnProperty.call(opts, 'authTokenSnapshot') ? String(opts.authTokenSnapshot || '') : _getActiveAuthTokenValue(),
+    activeScreen: opts.activeScreen || '',
+    activeCircles: Array.isArray(opts.activeCircles) ? opts.activeCircles.slice() : null,
+    visibleModalId: opts.requireVisibleModalId || ''
+  };
+  if (Object.prototype.hasOwnProperty.call(opts, 'mode')) {
+    ctx.mode = opts.mode ? String(opts.mode) : '';
+  }
+  if (Object.prototype.hasOwnProperty.call(opts, 'writerRev')) {
+    ctx.writerRev = typeof opts.writerRev === 'number' ? opts.writerRev : 0;
+  }
+  if (Object.prototype.hasOwnProperty.call(opts, 'loadedIds')) {
+    ctx.loadedIds = opts.loadedIds;
+  }
+  if (Object.prototype.hasOwnProperty.call(opts, 'requestedCursor')) {
+    ctx.requestedCursor = opts.requestedCursor;
+  }
+  if (Object.prototype.hasOwnProperty.call(opts, 'commId')) {
+    ctx.commId = String(opts.commId || '').trim();
+  }
+  if (Object.prototype.hasOwnProperty.call(opts, 'commName')) {
+    ctx.commName = String(opts.commName || '').trim();
+  }
+  if (Object.prototype.hasOwnProperty.call(opts, 'campusTarget')) {
+    ctx.campusTarget = String(opts.campusTarget || '').trim();
+  }
+  return ctx;
+}
+
+function _isScopedAsyncRequestCurrent(reqCtx) {
+  if (!reqCtx || reqCtx.invalidBucket || typeof state === 'undefined' || !state) return false;
+  if (reqCtx.bucket !== 'tab' && reqCtx.bucket !== 'scoped') return false;
+  if (_getFeedSessionEpoch() !== reqCtx.sessionEpoch) return false;
+  if (_currentFeedSessionOwnerKey() !== reqCtx.ownerKey) return false;
+  if (!state._activeFeedSessionOwnerKey || state._activeFeedSessionOwnerKey !== reqCtx.ownerKey) return false;
+  if (Object.prototype.hasOwnProperty.call(reqCtx, 'authTokenSnapshot') && _getActiveAuthTokenValue() !== reqCtx.authTokenSnapshot) return false;
+  if (_getScopedChannelGen(reqCtx.bucket, reqCtx.channel) !== reqCtx.requestGen) return false;
+  if (reqCtx.reloadChannel) {
+    if (_getScopedChannelGen(reqCtx.reloadBucket, reqCtx.reloadChannel) !== reqCtx.reloadGen) return false;
+  }
+  if (reqCtx.activeScreen && state.activeScreen !== reqCtx.activeScreen) return false;
+  if (reqCtx.activeCircles) {
+    var curCircle = String(state.activeCircle || 'foryou').trim().toLowerCase();
+    if (reqCtx.activeCircles.indexOf(curCircle) === -1) return false;
+  }
+  if (reqCtx.visibleModalId && typeof document !== 'undefined' && document) {
+    var modalEl = document.getElementById(reqCtx.visibleModalId);
+    if (!modalEl || modalEl.style.display === 'none') return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(reqCtx, 'loadedIds') && state.campusFeedLoadedIds !== reqCtx.loadedIds) {
+    return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(reqCtx, 'requestedCursor') && state.campusFeedCursor !== reqCtx.requestedCursor) {
+    return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(reqCtx, 'commId')) {
+    var curCommId = String(state.activeCommunityId || '').trim();
+    var matchesInitialId = (curCommId === reqCtx.commId);
+    var matchesResolvedId = Boolean(reqCtx.resolvedCommId && curCommId === reqCtx.resolvedCommId);
+    if (!matchesInitialId && !matchesResolvedId) return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(reqCtx, 'commName')) {
+    var curCommName = _resolveActiveCommunityName();
+    var matchesInitialName = (curCommName === reqCtx.commName);
+    var matchesResolvedName = Boolean(reqCtx.resolvedCommName && curCommName === reqCtx.resolvedCommName);
+    if (!matchesInitialName && !matchesResolvedName) return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(reqCtx, 'campusTarget')) {
+    var curCampusName = String(state.activeCommunity || '').trim();
+    var matchesTarget = (curCampusName === reqCtx.campusTarget);
+    var matchesResolvedCampus = Boolean(reqCtx.resolvedCommName && curCampusName === reqCtx.resolvedCommName);
+    if (!matchesTarget && !matchesResolvedCampus) return false;
+    if (reqCtx.resolvedCommId !== undefined && String(state.activeCommunityId || '').trim() !== reqCtx.resolvedCommId) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function _isCommunityStreamVisible() {
+  if (typeof state === 'undefined' || !state) return false;
+  if (state.activeScreen !== 'feed') return false;
+  var circle = String(state.activeCircle || 'foryou').trim().toLowerCase();
+  return circle === 'campus' || circle === 'community';
+}
+
+function _isVisibleCommunityRequestCurrent(reqCtx) {
+  if (!reqCtx || reqCtx.mode !== 'visible') return false;
+  if (reqCtx.bucket !== 'tab' || reqCtx.channel !== 'communityFeed') return false;
+  if (reqCtx.activeScreen !== 'feed' || !Array.isArray(reqCtx.activeCircles) || !reqCtx.loadedIds) return false;
+  if (typeof _getFeedRequestGen === 'function' && _getFeedRequestGen('communityFeed') !== reqCtx.requestGen) return false;
+  return _isScopedAsyncRequestCurrent(reqCtx);
+}
+
+function _isBackgroundCommunityRequestCurrent(reqCtx) {
+  if (!reqCtx || reqCtx.mode !== 'background') return false;
+  if (reqCtx.bucket !== 'scoped' || reqCtx.channel !== 'communityFeedBg') return false;
+  if (reqCtx.activeScreen || reqCtx.activeCircles) return false;
+  if (_isCommunityStreamVisible()) return false;
+  if (typeof _getScopedChannelGen === 'function' && _getScopedChannelGen('scoped', 'communityFeedBg') !== reqCtx.requestGen) return false;
+  return _isScopedAsyncRequestCurrent(reqCtx);
+}
+
+function _hasActiveVisibleCommunityLoad() {
+  if (typeof state === 'undefined' || !state) return false;
+  var activeCtx = state._activeVisibleWriterCtx;
+  if (!state._activeCommunityLoadToken || !activeCtx) return false;
+  if (activeCtx.loadToken !== state._activeCommunityLoadToken) return false;
+  return _isVisibleCommunityRequestCurrent(activeCtx);
+}
+
+function _isCommunityWriterCurrent(reqCtx) {
+  if (!reqCtx || typeof state === 'undefined' || !state) return false;
+  var currentRev = (typeof state._communityAuthoritativeWriterRev === 'number') ? state._communityAuthoritativeWriterRev : 0;
+  if (typeof reqCtx.writerRev !== 'number' || reqCtx.writerRev <= 0 || currentRev !== reqCtx.writerRev) return false;
+  if (reqCtx.mode === 'visible') return _isVisibleCommunityRequestCurrent(reqCtx);
+  if (reqCtx.mode === 'background') return _isBackgroundCommunityRequestCurrent(reqCtx);
+  return false;
+}
+
+function _releaseCommunityUiControls(opts) {
+  opts = opts || {};
+  if (typeof state !== 'undefined' && state) {
+    if (opts.releaseLoad) {
+      state._activeCommunityLoadToken = null;
+      if (state._activeVisibleWriterCtx) {
+        state._activeVisibleWriterCtx = null;
+      }
+      if (!opts.preserveBgToken) {
+        state._activeCommunityBgToken = null;
+      }
+      state.campusFeedLoading = false;
+    }
+    if (opts.releaseMore) {
+      if (opts.force || state._activeCampusMoreToken) {
+        state._activeCampusMoreToken = null;
+        state.campusFeedLoading = false;
+      }
+    }
+  }
+  if (typeof document !== 'undefined' && document) {
+    var loadingEl = document.getElementById('campusMomentsLoading');
+    if (opts.releaseLoad && loadingEl) {
+      loadingEl.style.display = 'none';
+    }
+    var paginationBtn = document.getElementById('campusMomentsLoadMoreBtn');
+    if (opts.releaseMore && paginationBtn) {
+      paginationBtn.textContent = 'LOAD MORE MOMENTS ↓';
+      paginationBtn.disabled = false;
+    }
+    if (opts.clearDom) {
+      var momentsContainer = document.getElementById('campusMomentsContainer');
+      if (momentsContainer) momentsContainer.innerHTML = '';
+      var emptyEl = document.getElementById('campusMomentsEmpty');
+      if (emptyEl) emptyEl.style.display = 'none';
+      var paginationEl = document.getElementById('campusMomentsPagination');
+      if (paginationEl) paginationEl.style.display = 'none';
+      var aroundEl = document.getElementById('moreAroundYouContainer');
+      if (aroundEl) aroundEl.innerHTML = '';
+      var pubAroundEl = document.getElementById('publicMoreAroundYouContainer');
+      if (pubAroundEl) pubAroundEl.innerHTML = '';
+    }
+  }
+}
+
+function _renderCommunityStateToDom() {
+  if (typeof state === 'undefined' || !state) return;
+  state._campusNeedsDomSync = false;
+  _releaseCommunityUiControls({ releaseLoad: true, releaseMore: true, force: true });
+  if (typeof document === 'undefined' || !document) return;
+
+  var activeName = document.getElementById('communityActiveName');
+  var activeLoc = document.getElementById('communityActiveLocation');
+  var momentsContainer = document.getElementById('campusMomentsContainer');
+  var loadingEl = document.getElementById('campusMomentsLoading');
+  var emptyEl = document.getElementById('campusMomentsEmpty');
+  var paginationEl = document.getElementById('campusMomentsPagination');
+  var paginationBtn = document.getElementById('campusMomentsLoadMoreBtn');
+  var viewAllText = document.getElementById('campusMomentsViewAllText');
+
+  var currentCommId = String(state.activeCommunityId || '').trim();
+  var currentCommName = _resolveActiveCommunityName();
+
+  if (activeName) {
+    activeName.textContent = currentCommName;
+    activeName.dataset.communityId = currentCommId;
+  }
+  if (activeLoc) {
+    activeLoc.textContent = state.activeCommunityLocation || state.currentGeoApprox || 'New Delhi, India';
+  }
+  if (loadingEl) loadingEl.style.display = 'none';
+  if (paginationBtn) {
+    paginationBtn.textContent = 'LOAD MORE MOMENTS ↓';
+    paginationBtn.disabled = false;
+  }
+
+  if (typeof renderCommunityPulseWidget === 'function') {
+    renderCommunityPulseWidget(state.campusLastPulse || null);
+  }
+
+  var moments = Array.isArray(state.campusLastLoadedMoments) ? state.campusLastLoadedMoments : [];
+  if (moments.length === 0) {
+    if (momentsContainer) momentsContainer.innerHTML = '';
+    if (paginationEl) paginationEl.style.display = 'none';
+    if (emptyEl) {
+      emptyEl.style.display = 'block';
+      emptyEl.innerHTML =
+        '<div class="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-6 text-center space-y-2 shadow-lg w-full">' +
+          '<div class="text-amber-500 text-lg font-mono-tag">✦</div>' +
+          '<h3 class="text-xs font-bold text-white uppercase font-mono-tag">NO RECENT MOMENTS</h3>' +
+          '<p class="text-[11px] text-zinc-400 max-w-xs mx-auto">Moments captured in public communities will appear here in chronological order.</p>' +
+          '<button onclick="openCameraStudio()" class="mt-2 px-4 py-2 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-[10px] rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer">Capture Now 📸</button>' +
+        '</div>';
+    }
+  } else {
+    if (emptyEl) emptyEl.style.display = 'none';
+    var currentMode = (state.campusMomentsViewMode === 'sequence') ? 'sequence' : 'stream';
+    state.campusMomentsViewMode = currentMode;
+    if (momentsContainer) {
+      momentsContainer.className = (currentMode === 'sequence')
+        ? 'flex gap-3 overflow-x-auto no-scrollbar pb-2 pt-1'
+        : 'space-y-4 pt-1';
+      if (typeof renderCommunityCards === 'function') {
+        renderCommunityCards(moments, momentsContainer, currentMode);
+      }
+    }
+    if (viewAllText) {
+      viewAllText.textContent = (currentMode === 'sequence') ? 'VIEW ALL' : 'SHOW SEQUENCE';
+    }
+    if (paginationEl) {
+      var hasMore = Boolean(state.campusFeedHasMore && state.campusFeedCursor);
+      paginationEl.style.display = (currentMode === 'stream' && hasMore) ? 'block' : 'none';
+    }
+  }
+}
+
+function _prepareFeedTabForAuthTransition() {
+  if (typeof state !== 'undefined' && state) {
+    state.activeCircle = 'foryou';
+    if (typeof _feedCacheOwnerId === 'function' && typeof _hasActiveAuthToken === 'function') {
+      state._activeFeedSessionOwnerKey = _computeFeedSessionOwnerKey(_feedCacheOwnerId(), _hasActiveAuthToken());
+    }
+  }
+  if (typeof document !== 'undefined' && document) {
+    var feedStream = document.getElementById('feedContentStream');
+    var campusStream = document.getElementById('campusContentStream');
+    var globalStream = document.getElementById('globalContentStream');
+    var nearbyStream = document.getElementById('nearbyContentStream');
+    if (campusStream) campusStream.style.display = 'none';
+    if (globalStream) globalStream.style.display = 'none';
+    if (nearbyStream) nearbyStream.style.display = 'none';
+    if (feedStream) {
+      feedStream.style.display = 'block';
+      feedStream.style.visibility = 'visible';
+      feedStream.style.opacity = '1';
+    }
+  }
+}
+
 function _feedEnsureState(circle) {
   state.feedState = state.feedState || {};
   var key = circle || state.activeCircle || 'foryou';
@@ -3824,30 +5240,15 @@ async function loadFeedMoments(circle, isRefresh) {
   if (!container) return;
 
   circle = circle || state.activeCircle || 'foryou';
-  var feedState = _feedEnsureState(circle);
-  var endpoint = '/api/feed?circle=' + encodeURIComponent(_feedApiCircle(circle)) + '&limit=20';
-
-  var cacheKey = 'kandid_feed_cache_' + circle;
-  var cachedDataStr = localStorage.getItem(cacheKey);
-  var hasCache = false;
-
-  if (!isRefresh && cachedDataStr) {
-    try {
-      var parsedCache = JSON.parse(cachedDataStr);
-      if (parsedCache && Array.isArray(parsedCache.feed) && parsedCache.feed.length > 0) {
-        renderFeedCards(parsedCache.feed, container, { append: false, circle: circle });
-        hasCache = true;
-      }
-    } catch(e) {}
+  var reqCtx = _beginFeedAsyncRequest(circle, 'feed:' + circle);
+  var currentOwnerId = reqCtx.currentOwnerId;
+  var hasAuthToken = reqCtx.hasAuthToken;
+  var feedState = reqCtx.feedState;
+  if (reqCtx.ownerChanged) {
+    container.innerHTML = '';
   }
 
-  feedState.nextCursor = '';
-  feedState.hasMore = false;
-  feedState.isLoading = false;
-
-  if (!hasCache) {
-    // Show Skeleton Loaders ONLY if no cache is available
-    var skeletonHtml = `
+  var skeletonHtml = `
       <div class="w-full bg-zinc-950 border border-zinc-900/50 rounded-3xl overflow-hidden mb-5 animate-pulse">
         <div class="p-3 flex items-center justify-between">
           <div class="flex items-center gap-2">
@@ -3871,6 +5272,65 @@ async function loadFeedMoments(circle, isRefresh) {
         </div>
       </div>
     `;
+
+  if (reqCtx.ownerKey === 'auth_pending') {
+    state._feedBlockedByAuthPending = true;
+    feedState.nextCursor = '';
+    feedState.hasMore = false;
+    feedState.isLoading = false;
+    if (!container.children || container.children.length === 0) {
+      container.innerHTML = skeletonHtml + skeletonHtml;
+    }
+    return;
+  }
+  state._feedBlockedByAuthPending = false;
+
+  var endpoint = '/api/feed?circle=' + encodeURIComponent(_feedApiCircle(circle)) + '&limit=20';
+
+  var cacheKey = 'kandid_feed_cache_' + circle;
+  var cachedDataStr = localStorage.getItem(cacheKey);
+  var hasCache = false;
+  var cacheHadContamination = false;
+
+  if (!isRefresh && cachedDataStr) {
+    try {
+      var parsedCache = JSON.parse(cachedDataStr);
+      if (!_isCacheOwnedBySession(parsedCache, currentOwnerId, hasAuthToken)) {
+        parsedCache = null;
+        localStorage.removeItem(cacheKey);
+      }
+      if (parsedCache && Array.isArray(parsedCache.feed) && parsedCache.feed.length > 0) {
+        var cacheClusterCtx = parsedCache.clusters || parsedCache.clusters_by_id || parsedCache.clustersById || null;
+        var cleanCachedFeed = _filterNonCommunityFeedPosts(parsedCache.feed, cacheClusterCtx);
+        if (cleanCachedFeed.length !== parsedCache.feed.length) {
+          cacheHadContamination = true;
+        }
+        if (cleanCachedFeed.length > 0) {
+          if (cacheHadContamination) {
+            try {
+              parsedCache.feed = cleanCachedFeed;
+              localStorage.setItem(cacheKey, JSON.stringify(parsedCache));
+            } catch (e) {}
+          }
+          renderFeedCards(cleanCachedFeed, container, { append: false, circle: circle, clusters: cacheClusterCtx });
+          hasCache = true;
+        } else {
+          localStorage.removeItem(cacheKey);
+        }
+      } else if (parsedCache) {
+        localStorage.removeItem(cacheKey);
+      }
+    } catch(e) {
+      try { localStorage.removeItem(cacheKey); } catch (rmErr) {}
+    }
+  }
+
+  feedState.nextCursor = '';
+  feedState.hasMore = false;
+  feedState.isLoading = false;
+
+  if (!hasCache) {
+    // Show Skeleton Loaders ONLY if no cache is available
     container.innerHTML = skeletonHtml + skeletonHtml;
   }
 
@@ -3879,25 +5339,46 @@ async function loadFeedMoments(circle, isRefresh) {
     data = await apiRequest(endpoint);
   } catch(e) {
     data = { success: false, error: e && e.message ? e.message : 'Network error', _network: true };
-  } finally {
-    if (data && data.success && Array.isArray(data.feed)) {
-      if (window.KandidObservability) {
-        window.KandidObservability.captureEvent('feed_loaded', { circle: circle, count: data.feed.length });
-      }
-      // ── STATE A: SUCCESS WITH POSTS ──────────────────────────────────
+  }
+
+  if (!_isFeedRequestCurrent(reqCtx)) {
+    return;
+  }
+  if (_currentFeedSessionOwnerKey() === 'auth_pending' || state._activeFeedSessionOwnerKey === 'auth_pending') {
+    return;
+  }
+
+  if (data && data.success && Array.isArray(data.feed)) {
+    var netClusterCtx = data.clusters || data.clusters_by_id || data.clustersById || null;
+    var cleanFeed = _filterNonCommunityFeedPosts(data.feed, netClusterCtx);
+    if (window.KandidObservability) {
+      window.KandidObservability.captureEvent('feed_loaded', { circle: circle, count: cleanFeed.length });
+    }
+    // ── STATE A: SUCCESS WITH POSTS ──────────────────────────────────
+    var newDataStr = '';
+    if (currentOwnerId || !hasAuthToken) {
       var cachePayload = {
         success: true,
-        feed: data.feed.slice(0, 20),
+        feed: cleanFeed.slice(0, 20),
         next_cursor: data.next_cursor || '',
         has_more: Boolean(data.has_more)
       };
-      var newDataStr = JSON.stringify(cachePayload);
+      if (currentOwnerId) {
+        cachePayload.user_id = currentOwnerId;
+        cachePayload.cache_scope = 'user';
+      } else {
+        cachePayload.cache_scope = 'anonymous';
+      }
+      newDataStr = JSON.stringify(cachePayload);
       localStorage.setItem(cacheKey, newDataStr);
-      if (data.feed.length === 0) {
-        feedState.nextCursor = '';
-        feedState.hasMore = false;
-        // ── STATE B: SUCCESS + ZERO POSTS ────────────────────────────
-        container.innerHTML = `
+    } else {
+      localStorage.removeItem(cacheKey);
+    }
+    if (cleanFeed.length === 0) {
+      feedState.nextCursor = '';
+      feedState.hasMore = false;
+      // ── STATE B: SUCCESS + ZERO POSTS ────────────────────────────
+      container.innerHTML = `
           <div class="flex flex-col items-center justify-center py-20 space-y-5 text-center px-6 mt-8">
             <div class="relative">
               <div class="w-20 h-20 rounded-3xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-4xl shadow-inner mb-2 animate-[pulse_3s_ease-in-out_infinite]">📸</div>
@@ -3912,42 +5393,41 @@ async function loadFeedMoments(circle, isRefresh) {
             </button>
           </div>
         `;
-      } else {
-        feedState.nextCursor = data.next_cursor || '';
-        feedState.hasMore = Boolean(data.has_more && feedState.nextCursor);
-        if (!hasCache || newDataStr !== cachedDataStr) {
-          renderFeedCards(data.feed, container, { append: false, circle: circle });
-        }
-        setupFeedInfiniteScroll(container, circle);
-      }
     } else {
-      if (window.KandidObservability) {
-        var errCat = (data && data.error) ? String(data.error).substring(0, 32) : 'load_error';
-        window.KandidObservability.captureEvent('feed_load_failed', { circle: circle, error_category: errCat });
+      feedState.nextCursor = data.next_cursor || '';
+      feedState.hasMore = Boolean(data.has_more && feedState.nextCursor);
+      if (!hasCache || cacheHadContamination || newDataStr !== cachedDataStr) {
+        renderFeedCards(cleanFeed, container, { append: false, circle: circle, clusters: netClusterCtx });
       }
-      if (hasCache && data && !data.success) {
-        // Silently fail if we have cache, keep cached cards
+      setupFeedInfiniteScroll(container, circle);
+    }
+  } else {
+    if (window.KandidObservability) {
+      var errCat = (data && data.error) ? String(data.error).substring(0, 32) : 'load_error';
+      window.KandidObservability.captureEvent('feed_load_failed', { circle: circle, error_category: errCat });
+    }
+    if (hasCache && data && !data.success) {
+      // Silently fail if we have cache, keep cached cards
+    } else {
+      if (data && (data._status === 401 || data._status === 403 || (data.error && (data.error + '').toLowerCase().includes('auth')))) {
+        // ── STATE C: AUTH FAILURE ─────────────────────────────────────
+        container.innerHTML =
+          '<div class="flex flex-col items-center justify-center py-16 space-y-3 text-center px-6">' +
+            '<div class="w-12 h-12 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-amber-500 mx-auto text-xl">🔒</div>' +
+            '<h3 class="text-xs font-black text-white uppercase font-mono-tag tracking-wider">SESSION EXPIRED</h3>' +
+            '<p class="text-[11px] text-zinc-400">Please log in again to see your feed.</p>' +
+            '<button class="mt-2 px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer shadow-lg active:scale-95 transition" onclick="switchScreenView(\'login\')">LOG IN</button>' +
+          '</div>';
       } else {
-        if (data && (data._status === 401 || data._status === 403 || (data.error && (data.error + '').toLowerCase().includes('auth')))) {
-          // ── STATE C: AUTH FAILURE ─────────────────────────────────────
-          container.innerHTML =
-            '<div class="flex flex-col items-center justify-center py-16 space-y-3 text-center px-6">' +
-              '<div class="w-12 h-12 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-amber-500 mx-auto text-xl">🔒</div>' +
-              '<h3 class="text-xs font-black text-white uppercase font-mono-tag tracking-wider">SESSION EXPIRED</h3>' +
-              '<p class="text-[11px] text-zinc-400">Please log in again to see your feed.</p>' +
-              '<button class="mt-2 px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer shadow-lg active:scale-95 transition" onclick="switchScreenView(\'login\')">LOG IN</button>' +
-            '</div>';
-        } else {
-          // ── STATE D: SERVER / NETWORK / TIMEOUT ERROR ─────────────────
-          var errLabel = (data && data._timeout) ? "Couldn't reach server." : "Couldn't load Moments.";
-          container.innerHTML =
-            '<div class="flex flex-col items-center justify-center py-16 space-y-3 text-center px-6">' +
-              '<div class="w-10 h-10 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-500 mx-auto text-lg">⚠</div>' +
-              '<h3 class="text-xs font-black text-white uppercase font-mono-tag tracking-wider">' + errLabel + '</h3>' +
-              '<p class="text-[11px] text-zinc-400">Check your connection and try again.</p>' +
-              '<button class="mt-2 px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white font-extrabold text-xs rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer active:scale-95 transition border border-zinc-700" onclick="loadFeedMoments(\'' + circle + '\')">TRY AGAIN</button>' +
-            '</div>';
-        }
+        // ── STATE D: SERVER / NETWORK / TIMEOUT ERROR ─────────────────
+        var errLabel = (data && data._timeout) ? "Couldn't reach server." : "Couldn't load Moments.";
+        container.innerHTML =
+          '<div class="flex flex-col items-center justify-center py-16 space-y-3 text-center px-6">' +
+            '<div class="w-10 h-10 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-500 mx-auto text-lg">⚠</div>' +
+            '<h3 class="text-xs font-black text-white uppercase font-mono-tag tracking-wider">' + errLabel + '</h3>' +
+            '<p class="text-[11px] text-zinc-400">Check your connection and try again.</p>' +
+            '<button class="mt-2 px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white font-extrabold text-xs rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer active:scale-95 transition border border-zinc-700" onclick="loadFeedMoments(\'' + circle + '\')">TRY AGAIN</button>' +
+          '</div>';
       }
     }
   }
@@ -4130,12 +5610,30 @@ window.updateCollectiveReactionPills = updateCollectiveReactionPills;
 function renderFeedCards(moments, container, options) {
   options = options || {};
   var append = options.append === true;
-  var circle = options.circle || state.activeCircle || 'foryou';
-  // The compact, label-free card is For You only. Every other surface keeps the
-  // community row and the original spacing, and the default stays conservative
-  // so a caller that renders without options never loses community metadata.
-  var isForYou = options.circle === 'foryou';
-  var feedState = _feedEnsureState(circle);
+  var explicitCircle = options.circle ? String(options.circle).trim().toLowerCase() : '';
+  var circle = explicitCircle || state.activeCircle || 'foryou';
+  var containerId = (container && container.id) ? String(container.id) : '';
+  var isCommunityContainer = (containerId === 'livePulseMomentsContainer' || containerId === 'collectiveMemoryMomentsContainer');
+  // The count-free compact card is used by the personal feeds that ask for it
+  // explicitly: For You and Nearby. Option-less / legacy callers keep the
+  // community-aware layout below even when state.activeCircle is 'foryou', and
+  // a For You render must never compact the Nearby container.
+  var isCompactCard = Boolean(
+    !options.communityContext &&
+    !isCommunityContainer &&
+    (explicitCircle === 'nearby' ||
+      (explicitCircle === 'foryou' && containerId !== 'nearbyMomentsContainer'))
+  );
+  // Nearby shares the compact chrome and footer but keeps its own location line:
+  // #60 requires Nearby to render a plain, non-clickable location header.
+  var isNearbyCard = (explicitCircle === 'nearby');
+  var isPersonalFeedContext = Boolean(
+    !options.communityContext &&
+    !isCommunityContainer &&
+    (explicitCircle === 'foryou' || explicitCircle === 'nearby' ||
+      (!explicitCircle && String(circle).toLowerCase() !== 'campus' && String(circle).toLowerCase() !== 'community'))
+  );
+  var feedState = _feedEnsureState(options.communityContext ? '__community_context__' : circle);
   var knownIds = new Set();
 
   if (append) {
@@ -4151,43 +5649,69 @@ function renderFeedCards(moments, container, options) {
     feedState.loadedIds = new Set();
   }
 
-  moments.forEach(function(m) {
+  if (options.communityContext && typeof _recordKnownClustersFromPosts === 'function') {
+    _recordKnownClustersFromPosts(moments, options);
+  }
+
+  var renderClusterCtx = options.clusters || options.clusters_by_id || options.clustersById || null;
+  var momentsToRender = (isPersonalFeedContext && typeof _filterNonCommunityFeedPosts === 'function')
+    ? _filterNonCommunityFeedPosts(moments, renderClusterCtx)
+    : (Array.isArray(moments) ? moments : []);
+
+  momentsToRender.forEach(function(m) {
     var postId = m && m.id ? String(m.id) : '';
     if (postId && (feedState.loadedIds.has(postId) || knownIds.has(postId))) return;
     var card = document.createElement('article');
-    // For You uses the compact variant: tighter padding and card gap, no
+    // Compact variant (For You and Nearby): tighter padding and card gap, no
     // reserved label row, no divider above the footer.
-    card.className = isForYou
+    card.className = isCompactCard
       ? 'bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-2.5 flex flex-col gap-2 shadow-2xl relative kandid-card'
       : 'bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-3.5 flex flex-col gap-3 shadow-2xl relative kandid-card';
     card.dataset.postId = m.id;
 
     var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'kindid.creator');
-    // For You: no community label row at all (no reserved space); the compact
-    // timestamp lives in the footer, immediately beside the author handle.
-    var cardTime = escapeHtml(m.created_at ? formatFeedCardTime(m.created_at) : formatFeedCardTime(m.timeAgo || m.time_ago || ''));
-    var captionText = escapeHtml(m.caption || 'Raw unfiltered moment.');
+    var explicitCommName = String(m.community_name || m.primary_community_name || '').trim();
+    var explicitCommId = String(m.primary_community_id || m.context_community_id || m.community_id || '').trim();
+    var contextCommName = (options.communityContext && options.communityName) ? String(options.communityName).trim() : '';
+    var isGenuineCommunityCard = Boolean(!isPersonalFeedContext && (explicitCommName || explicitCommId || contextCommName));
 
-    var communityRowHtml = '';
-    if (!isForYou) {
-      var rawComm = m.community_name || m.primary_community_name || m.campus || 'CENTRAL CAMPUS';
-      if (rawComm.toUpperCase() === 'INDEPENDENT CREATOR / CITY') {
-        rawComm = m.location_city || 'AROUND YOU';
+    var headerLabelText = '';
+    var commTarget = '';
+    if (isGenuineCommunityCard) {
+      var rawComm = explicitCommName || contextCommName || explicitCommId;
+      var cleanCommName = rawComm.replace(/^Near\s+/i, '').trim();
+      headerLabelText = escapeHtml(cleanCommName.toUpperCase());
+      commTarget = explicitCommName || contextCommName || explicitCommId;
+    } else {
+      var isPlaceholderLocation = function(val) {
+        if (!val) return true;
+        var norm = String(val).replace(/^Near\s+/i, '').trim().toUpperCase();
+        return norm === 'INDEPENDENT CREATOR / CITY' ||
+               norm === 'CENTRAL CAMPUS' ||
+               norm === 'NORTH CITY COMMUNITY' ||
+               norm === 'QUAD · NORTH CITY COMMUNITY';
+      };
+      var rawLoc = String(m.location_city || m.locationCity || '').trim();
+      if (isPlaceholderLocation(rawLoc)) {
+        rawLoc = String(m.campus || '').trim();
       }
-      var cleanCommName = rawComm.replace(/^Near\s+/i, '');
-      var campusName = escapeHtml(cleanCommName.toUpperCase());
-      var commTarget = m.community_name || m.primary_community_name || m.primary_community_id || cleanCommName;
-      var timeAgo = escapeHtml(m.created_at ? formatTimeAgoClean(m.created_at) : (m.timeAgo || m.time_ago || 'JUST NOW').toUpperCase());
-      communityRowHtml =
-        '<div class="flex items-center justify-between text-[10px] font-mono-tag select-none">' +
-          '<div class="font-bold tracking-wider uppercase text-amber-400">' +
-            (commTarget
-              ? '<button type="button" onclick="event.stopPropagation(); openCampusPage(\'' + jsAttr(commTarget) + '\')" class="hover:text-amber-300 transition cursor-pointer" title="Open Community Page"><span>' + campusName + '</span></button>'
-              : '<span>' + campusName + '</span>') +
-          '</div>' +
-          '<span class="text-zinc-500 font-mono-tag uppercase moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' + timeAgo + '</span>' +
-        '</div>';
+      if (isPlaceholderLocation(rawLoc)) {
+        rawLoc = '';
+      }
+      var cleanLoc = rawLoc.replace(/^Near\s+/i, '').trim();
+      if (!cleanLoc && m.region && String(m.region).trim().toLowerCase() !== 'all') {
+        cleanLoc = String(m.region).trim();
+      }
+      headerLabelText = escapeHtml((cleanLoc || 'AROUND YOU').toUpperCase());
+      commTarget = '';
     }
+    var timeAgo = escapeHtml(m.created_at ? formatTimeAgoClean(m.created_at) : (m.timeAgo || m.time_ago || 'JUST NOW').toUpperCase());
+    // Compact card: no community label row at all (no reserved space); the
+    // lowercase timestamp lives in the footer, beside the author handle.
+    var cardTime = isCompactCard
+      ? escapeHtml(m.created_at ? formatFeedCardTime(m.created_at) : formatFeedCardTime(m.timeAgo || m.time_ago || ''))
+      : '';
+    var captionText = escapeHtml(m.caption || 'Raw unfiltered moment.');
 
     var avatarSrc = m.avatar_url;
     var avatarHtml = avatarSrc
@@ -4235,26 +5759,37 @@ function renderFeedCards(moments, container, options) {
       state.momentCache[m.id] = m;
     }
 
-    var footerClass = isForYou
+    var footerClass = isCompactCard
       ? 'flex items-center justify-between gap-2'
       : 'flex items-center justify-between pt-2 border-t border-zinc-900';
-    var authorRowHtml = isForYou
-      ? '<div class="flex items-center gap-1.5 min-w-0">' +
-          '<div class="flex items-center gap-1.5 min-w-0 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
-            '<div class="w-6 h-6 shrink-0 rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
-              avatarHtml +
-            '</div>' +
-            '<span class="text-[11px] text-zinc-300 font-medium truncate">@' + authorHandle + '</span>' +
-          '</div>' +
-          '<span class="text-[10px] text-zinc-600 select-none shrink-0" aria-hidden="true">·</span>' +
-          '<span class="text-[10px] text-zinc-500 whitespace-nowrap shrink-0 moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(m.created_at || '') + '">' + cardTime + '</span>' +
-        '</div>'
-      : '<div class="flex items-center gap-2 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
-          '<div class="w-6 h-6 rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
-            avatarHtml +
-          '</div>' +
-          '<span class="text-[11px] text-zinc-300 font-medium">@' + authorHandle + '</span>' +
+    var timestampHtml = '<span class="text-[10px] text-zinc-500 font-mono-tag uppercase select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' + timeAgo + '</span>';
+    var compactTimestampHtml = '<span class="text-[10px] text-zinc-500 select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(m.created_at || '') + '">' + cardTime + '</span>';
+    var metaBannerHtml = (isCompactCard && !isNearbyCard)
+      ? ''
+      : '<div class="flex items-center justify-between text-[10px] font-mono-tag select-none">' +
+          (commTarget
+            ? '<div class="font-bold tracking-wider uppercase text-amber-400">' +
+                '<button type="button" onclick="event.stopPropagation(); openCampusPage(\'' + jsAttr(commTarget) + '\')" class="hover:text-amber-300 transition cursor-pointer" title="Open Community Page"><span>' + headerLabelText + '</span></button>' +
+              '</div>'
+            : '<div class="font-medium tracking-wider uppercase text-zinc-400">' +
+                '<span class="inline-flex items-center gap-1"><span aria-hidden="true">⌖</span><span>' + headerLabelText + '</span></span>' +
+              '</div>') +
+          (isCompactCard ? '' : timestampHtml) +
         '</div>';
+    var authorLinkHtml =
+      '<div class="' + (isCompactCard ? 'min-w-0 flex-1 ' : '') + 'flex items-center gap-2 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
+        '<div class="w-6 h-6 ' + (isCompactCard ? 'shrink-0 ' : '') + 'rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
+          avatarHtml +
+        '</div>' +
+        '<span class="' + (isCompactCard ? 'min-w-0 truncate ' : '') + 'text-[11px] text-zinc-300 font-medium">@' + authorHandle + '</span>' +
+      '</div>';
+    var footerAuthorHtml = isCompactCard
+      ? '<div class="min-w-0 flex-1 flex items-center gap-1.5">' +
+          authorLinkHtml +
+          '<span class="text-[10px] text-zinc-600 select-none shrink-0" aria-hidden="true">·</span>' +
+          compactTimestampHtml +
+        '</div>'
+      : authorLinkHtml;
 
     card.innerHTML =
       '<div class="w-full aspect-[4/5] bg-black rounded-2xl relative overflow-hidden border border-zinc-800/80 shadow-inner group select-none moment-viewport-stage cursor-pointer">' +
@@ -4268,8 +5803,8 @@ function renderFeedCards(moments, container, options) {
         '<div class="double-tap-burst">🔥</div>' +
       '</div>' +
 
-      '<div class="' + (isForYou ? 'space-y-1.5 px-0.5' : 'space-y-2 px-0.5') + '">' +
-        communityRowHtml +
+      '<div class="' + (isCompactCard ? 'space-y-1.5 px-0.5' : 'space-y-2 px-0.5') + '">' +
+        metaBannerHtml +
 
         '<p class="text-[12px] text-zinc-200 font-normal leading-relaxed">' +
           '"' + captionText + '"' +
@@ -4278,9 +5813,9 @@ function renderFeedCards(moments, container, options) {
         audioPlayerBarHtml +
 
         '<div class="' + footerClass + '">' +
-          authorRowHtml +
+          footerAuthorHtml +
 
-          '<div class="flex items-center gap-1.5 shrink-0">' +
+          '<div class="' + (isCompactCard ? 'shrink-0 ' : '') + 'flex items-center gap-1.5">' +
             '<div class="collective-reaction-slot" data-reaction-slot="' + escapeHtml(String(m.id || '')) + '" onclick="event.stopPropagation();">' + reactionPillHtml + '</div>' +
             '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + m.id + '\')" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 text-[9px] font-mono-tag font-bold tracking-wider transition cursor-pointer active:scale-95 shadow-sm" title="Flex to Story">' +
               '<span>↗</span> <span>Share</span>' +
@@ -4377,6 +5912,17 @@ async function loadMoreFeedMoments(circle) {
   if ((state.activeCircle || 'foryou') !== circle) return;
 
   var requestedCursor = feedState.nextCursor;
+  var reqCtx = {
+    ownerKey: _currentFeedSessionOwnerKey(),
+    sessionEpoch: _getFeedSessionEpoch(),
+    channel: 'feedMore:' + circle,
+    requestGen: _nextFeedRequestGen('feedMore:' + circle),
+    reloadChannel: 'feed:' + circle,
+    reloadGen: _getFeedRequestGen('feed:' + circle),
+    circle: circle,
+    feedState: feedState,
+    requestedCursor: requestedCursor
+  };
   feedState.isLoading = true;
   _feedSetSentinelStatus(container, 'loading');
 
@@ -4392,12 +5938,13 @@ async function loadMoreFeedMoments(circle) {
     feedState.isLoading = false;
   }
 
-  if (state.feedState[circle] !== feedState || feedState.nextCursor !== requestedCursor) return;
-  if (state.activeScreen !== 'feed' || (state.activeCircle || 'foryou') !== circle) return;
+  if (!_isFeedRequestCurrent(reqCtx)) return;
 
   if (data && data.success && Array.isArray(data.feed)) {
-    if (data.feed.length > 0) {
-      renderFeedCards(data.feed, container, { append: true, circle: circle });
+    var moreClusterCtx = data.clusters || data.clusters_by_id || data.clustersById || null;
+    var cleanMoreFeed = _filterNonCommunityFeedPosts(data.feed, moreClusterCtx);
+    if (cleanMoreFeed.length > 0) {
+      renderFeedCards(cleanMoreFeed, container, { append: true, circle: circle, clusters: moreClusterCtx });
     }
     feedState.nextCursor = data.next_cursor || '';
     feedState.hasMore = Boolean(data.has_more && feedState.nextCursor && data.feed.length > 0);
@@ -7025,6 +8572,8 @@ function playFeedAudio(audioUrl) {
 window.playFeedAudio = playFeedAudio;
 
 async function publishCapturedMoment() {
+  var mutEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+  var mutToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
   var captionInput = document.getElementById('reviewCaptionInput');
   var caption = captionInput ? captionInput.value.trim() : '';
   if (!caption) caption = 'Late evening. Finally quiet.';
@@ -7127,6 +8676,12 @@ async function publishCapturedMoment() {
   }
 
   if (data && data.success) {
+    if (
+      (typeof _getFeedSessionEpoch === 'function' && _getFeedSessionEpoch() !== mutEpoch) ||
+      (typeof _getActiveAuthTokenValue === 'function' && _getActiveAuthTokenValue() !== mutToken)
+    ) {
+      return;
+    }
     if (captionInput) captionInput.value = '';
     if (typeof markDailyAlertCompleted === 'function') {
       markDailyAlertCompleted();
@@ -7150,10 +8705,25 @@ async function publishCapturedMoment() {
       closeMomentReview();
     }
 
-    // Refresh feeds and profile
-    await loadFeedMoments('foryou');
-    await loadCampusScreen();
-    await loadYouScreen();
+    // Refresh feeds and profile if session remains unchanged
+    if (
+      (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === mutEpoch) &&
+      (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === mutToken)
+    ) {
+      await loadFeedMoments('foryou');
+      if (
+        (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === mutEpoch) &&
+        (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === mutToken)
+      ) {
+        await loadCampusScreen();
+      }
+      if (
+        (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === mutEpoch) &&
+        (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === mutToken)
+      ) {
+        await loadYouScreen();
+      }
+    }
   } else {
     if (window.KandidObservability) {
       var errCat = (data && data.code) ? data.code : 'publish_failed';
@@ -8923,7 +10493,13 @@ async function loadYouJournalThumbnails() {
   var strip = document.getElementById('youJournalThumbnailsStrip');
   if (!strip) return;
 
+  var journalCtx = _beginScopedAsyncRequest({
+    bucket: 'scoped',
+    channel: 'youJournal'
+  });
+
   var memData = await apiRequest('/api/me/memories');
+  if (!_isScopedAsyncRequestCurrent(journalCtx)) return;
   var memories = (memData && memData.success && Array.isArray(memData.memories)) ? memData.memories : [];
 
   strip.innerHTML = '';
@@ -8968,17 +10544,110 @@ async function loadYouJournalThumbnails() {
 window.loadYouJournalThumbnails = loadYouJournalThumbnails;
 
 async function loadYouScreen() {
+  var capturedAttempt = (typeof state !== 'undefined' && state) ? state._bootAuthAttempt : null;
+  var youCtx = _beginScopedAsyncRequest({
+    bucket: 'scoped',
+    channel: 'youScreen',
+    authTokenSnapshot: _getActiveAuthTokenValue()
+  });
+
   if (state.currentUser) {
     applyUserToYouScreen(state.currentUser);
   }
 
-  var data = await apiRequest('/api/me');
-  if (!data || !data.success || !data.user) {
-    data = await apiRequest('/api/user/profile');
+  var data = null;
+  try {
+    data = await apiRequest('/api/me');
+  } catch (e) {
+    data = { success: false, error: e && e.message ? e.message : 'Network error', _network: true };
+  }
+  if (typeof state === 'undefined' || !state) return;
+  if (_getFeedSessionEpoch() !== youCtx.sessionEpoch) return;
+  if (_getScopedChannelGen('scoped', 'youScreen') !== youCtx.requestGen) return;
+  if (_getActiveAuthTokenValue() !== (youCtx.authTokenSnapshot || '')) return;
+
+  if (_isExplicitHttpAuthRejection(data)) {
+    return;
   }
 
-  if (data && (data.user || data.success)) {
-    var u = data.user || {};
+  if (!data || !data.success || !data.user) {
+    var fallbackData = null;
+    try {
+      fallbackData = await apiRequest('/api/user/profile');
+    } catch (e2) {
+      fallbackData = { success: false, error: e2 && e2.message ? e2.message : 'Network error', _network: true };
+    }
+    if (typeof state === 'undefined' || !state) return;
+    if (_getFeedSessionEpoch() !== youCtx.sessionEpoch) return;
+    if (_getScopedChannelGen('scoped', 'youScreen') !== youCtx.requestGen) return;
+    if (_getActiveAuthTokenValue() !== (youCtx.authTokenSnapshot || '')) return;
+    if (_isExplicitHttpAuthRejection(fallbackData)) return;
+    data = fallbackData;
+  }
+
+  var u = (data && data.user && typeof data.user === 'object') ? data.user : null;
+  var respUid = (u && u.id !== undefined && u.id !== null) ? String(u.id).trim() : '';
+
+  if (youCtx.ownerKey === 'auth_pending') {
+    if (capturedAttempt !== null) {
+      if (state._bootAuthAttempt !== capturedAttempt) return;
+      if (!capturedAttempt.settled) {
+        await capturedAttempt.promise;
+      }
+      if (typeof state === 'undefined' || !state) return;
+      if (_getFeedSessionEpoch() !== youCtx.sessionEpoch) return;
+      if (_getScopedChannelGen('scoped', 'youScreen') !== youCtx.requestGen) return;
+      if (_getActiveAuthTokenValue() !== (youCtx.authTokenSnapshot || '')) return;
+      if (state._bootAuthAttempt !== capturedAttempt) return;
+      if (!capturedAttempt.settled || !capturedAttempt.outcome || capturedAttempt.outcome.status !== 'authenticated') {
+        return;
+      }
+      var outcomeUid = capturedAttempt.outcome.uid ? String(capturedAttempt.outcome.uid).trim() : '';
+      var activeOwnerUid = _feedCacheOwnerId();
+      if (!outcomeUid || !activeOwnerUid || outcomeUid !== activeOwnerUid || state._activeFeedSessionOwnerKey !== ('user:' + outcomeUid)) {
+        return;
+      }
+      if (!u || !respUid) {
+        if (state.currentUser && state.currentUser.id && String(state.currentUser.id).trim() === outcomeUid) {
+          applyUserToYouScreen(state.currentUser);
+        }
+        return;
+      }
+      if (respUid !== outcomeUid) {
+        return;
+      }
+      youCtx.ownerKey = 'user:' + outcomeUid;
+    } else if (state._bootAuthAttempt !== null) {
+      return;
+    } else {
+      if (!u || !respUid) return;
+      var promoReset = _syncFeedSessionOwner(respUid, _hasActiveAuthToken(), {
+        allowAuthPendingPromotion: true,
+        expectedAuthToken: youCtx.authTokenSnapshot || ''
+      });
+      if (promoReset || state._activeFeedSessionOwnerKey !== ('user:' + respUid)) {
+        return;
+      }
+      youCtx.ownerKey = 'user:' + respUid;
+    }
+  } else {
+    if (!_isScopedAsyncRequestCurrent(youCtx)) return;
+    if (youCtx.ownerKey.indexOf('user:') !== 0) return;
+    if (!u || !respUid) {
+      if (state.currentUser && state.currentUser.id && ('user:' + String(state.currentUser.id).trim()) === youCtx.ownerKey) {
+        applyUserToYouScreen(state.currentUser);
+      }
+      return;
+    }
+    if (('user:' + respUid) !== youCtx.ownerKey) {
+      return;
+    }
+  }
+
+  if (!_isScopedAsyncRequestCurrent(youCtx)) return;
+  if (!data || (!data.user && !data.success)) return;
+
+  if (u) {
     state.currentUser = Object.assign({}, state.currentUser || {}, u);
     try {
       localStorage.setItem('kandid_user', JSON.stringify(state.currentUser));
@@ -8994,6 +10663,8 @@ async function loadYouScreen() {
       updatePendingRequestsUI(reqCount);
       if (reqCount > 0) {
         apiRequest('/api/friend/requests').then(function(res) {
+          if (!_isScopedAsyncRequestCurrent(youCtx)) return;
+          if (_getActiveAuthTokenValue() !== (youCtx.authTokenSnapshot || '')) return;
           if (res && res.success && Array.isArray(res.requests)) {
             updatePendingRequestsUI(res.requests.length, res.requests);
           }
@@ -9012,7 +10683,9 @@ async function loadYouScreen() {
 
     // Load Real Moments & Real Journal Previews
     await loadMyMoments();
+    if (!_isScopedAsyncRequestCurrent(youCtx)) return;
     await loadYouJournalThumbnails();
+    if (!_isScopedAsyncRequestCurrent(youCtx)) return;
     await loadProgressScreen();
   }
 }
@@ -9117,7 +10790,13 @@ function renderYouCommunitiesList(communities) {
 
 
 async function loadProgressScreen() {
+  var progCtx = _beginScopedAsyncRequest({
+    bucket: 'scoped',
+    channel: 'youProgress'
+  });
+
   var data = await apiRequest('/api/me/progress');
+  if (!_isScopedAsyncRequestCurrent(progCtx)) return;
   if (data && data.success) {
     var xp = data.xp || 0;
     var level = 1 + Math.floor(xp / 250);
@@ -9216,7 +10895,13 @@ async function loadMyMoments() {
   var grid = document.getElementById('youMomentsGrid');
   if (!container && !grid) return;
 
+  var momentsCtx = _beginScopedAsyncRequest({
+    bucket: 'scoped',
+    channel: 'youMoments'
+  });
+
   var data = await apiRequest('/api/me/moments');
+  if (!_isScopedAsyncRequestCurrent(momentsCtx)) return;
   if (data && data.success && Array.isArray(data.moments)) {
     if (container) renderMomentsHorizontal(data.moments, container);
     if (grid) renderMomentsGrid(data.moments, grid);
@@ -9365,33 +11050,106 @@ window.findCachedMomentById = findCachedMomentById;
 // response can never replace the moment the user actually selected last.
 var _momentDetailInflight = {};
 var _momentDetailActiveId = '';
+var _momentDetailSeq = 0;
+
+function _resetMomentDetailState() {
+  _momentDetailInflight = {};
+  _momentDetailActiveId = '';
+  _momentDetailSeq += 1;
+}
+
+function _getMomentDetailSessionIdentity() {
+  var st = (typeof state !== 'undefined' && state) ? state : {};
+  var epoch = (typeof _getFeedSessionEpoch === 'function')
+    ? _getFeedSessionEpoch()
+    : (typeof st._feedSessionEpoch === 'number' ? st._feedSessionEpoch : 0);
+  var ownerKey;
+  if (typeof _currentFeedSessionOwnerKey === 'function') {
+    ownerKey = _currentFeedSessionOwnerKey();
+  } else {
+    var uid = (st.currentUser && st.currentUser.id !== undefined && st.currentUser.id !== null)
+      ? String(st.currentUser.id).trim()
+      : '';
+    var tok = (typeof st.token === 'string' && st.token.trim() && st.token.trim() !== 'null' && st.token.trim() !== 'undefined');
+    ownerKey = uid ? ('user:' + uid) : (tok ? 'auth_pending' : 'anon');
+  }
+  return {
+    epoch: epoch,
+    ownerKey: ownerKey,
+    activeOwnerKey: st._activeFeedSessionOwnerKey || ''
+  };
+}
 
 function openMomentDetailModal(momentId) {
   if (!momentId || typeof momentId !== 'string' || !momentId.trim()) {
     _momentDetailActiveId = '';
+    _momentDetailSeq += 1;
+    if (typeof _nextScopedChannelGen === 'function') {
+      _nextScopedChannelGen('scoped', 'momentDetail');
+    }
     switchScreenView('feed');
     showToast('That moment is no longer available');
     return;
+  }
+  if (typeof _syncFeedSessionOwner === 'function' && typeof _feedCacheOwnerId === 'function' && typeof _hasActiveAuthToken === 'function') {
+    _syncFeedSessionOwner(_feedCacheOwnerId(), _hasActiveAuthToken());
   }
   momentId = momentId.trim();
   _momentDetailActiveId = momentId;
 
   var cached = findCachedMomentById(momentId);
   if (cached) {
+    _momentDetailSeq += 1;
+    if (typeof _nextScopedChannelGen === 'function') {
+      _nextScopedChannelGen('scoped', 'momentDetail');
+    }
     openMomentDetail(cached);
     return;
   }
-  if (_momentDetailInflight[momentId]) return;
 
-  _momentDetailInflight[momentId] = true;
+  var startIdentity = _getMomentDetailSessionIdentity();
+  var existingReq = _momentDetailInflight[momentId];
+  if (
+    existingReq &&
+    existingReq.sessionEpoch === startIdentity.epoch &&
+    existingReq.ownerKey === startIdentity.ownerKey
+  ) {
+    return;
+  }
+
+  var reqCtx = (typeof _beginScopedAsyncRequest === 'function')
+    ? _beginScopedAsyncRequest({ bucket: 'scoped', channel: 'momentDetail' })
+    : null;
+  var seq = ++_momentDetailSeq;
+  var reqToken = {
+    sessionEpoch: startIdentity.epoch,
+    ownerKey: startIdentity.ownerKey,
+    requestSeq: seq
+  };
+  _momentDetailInflight[momentId] = reqToken;
   switchScreenView('feed');
 
+  function isDetailReqCurrent() {
+    if (_momentDetailActiveId !== momentId) return false;
+    if (_momentDetailSeq !== seq) return false;
+    if (reqCtx && typeof _isScopedAsyncRequestCurrent === 'function') {
+      if (!_isScopedAsyncRequestCurrent(reqCtx)) return false;
+    }
+    var curIdentity = _getMomentDetailSessionIdentity();
+    if (curIdentity.epoch !== startIdentity.epoch) return false;
+    if (curIdentity.ownerKey !== startIdentity.ownerKey) return false;
+    if (curIdentity.activeOwnerKey && curIdentity.activeOwnerKey !== startIdentity.ownerKey) return false;
+    return true;
+  }
+
   function finish() {
-    delete _momentDetailInflight[momentId];
+    if (_momentDetailInflight[momentId] === reqToken) {
+      delete _momentDetailInflight[momentId];
+    }
   }
 
   apiRequest('/api/moment/' + encodeURIComponent(momentId)).then(function(res) {
-    if (_momentDetailActiveId !== momentId) return;
+    if (!isDetailReqCurrent()) return;
     var moment = (res && res.success !== false && res.moment) ? res.moment : null;
     if (!moment || typeof moment !== 'object' || moment.id !== momentId) {
       showToast((res && res.error) ? res.error : 'Moment unavailable');
@@ -9401,7 +11159,7 @@ function openMomentDetailModal(momentId) {
     state.momentCache[moment.id] = moment;
     openMomentDetail(moment);
   }).catch(function() {
-    if (_momentDetailActiveId === momentId) showToast('Could not load that moment');
+    if (isDetailReqCurrent()) showToast('Could not load that moment');
   }).then(finish, finish);
 }
 window.openMomentDetailModal = openMomentDetailModal;
@@ -9728,11 +11486,20 @@ async function handleDeleteCurrentMoment() {
     return;
   }
 
+  var mutEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+  var mutToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
   showToast('Deleting moment... 🗑️');
   var res = await apiRequest('/api/moments/delete', {
     method: 'POST',
     body: JSON.stringify({ postId: postId })
   });
+
+  if (
+    (typeof _getFeedSessionEpoch === 'function' && _getFeedSessionEpoch() !== mutEpoch) ||
+    (typeof _getActiveAuthTokenValue === 'function' && _getActiveAuthTokenValue() !== mutToken)
+  ) {
+    return;
+  }
 
   if (res && res.success) {
     showToast('Moment deleted successfully! ✨');
@@ -9748,6 +11515,11 @@ async function handleDeleteCurrentMoment() {
 window.handleDeleteCurrentMoment = handleDeleteCurrentMoment;
 
 function closeMomentDetail() {
+  _momentDetailActiveId = '';
+  _momentDetailSeq += 1;
+  if (typeof _nextScopedChannelGen === 'function') {
+    _nextScopedChannelGen('scoped', 'momentDetail');
+  }
   var modal = document.getElementById('momentDetailModal');
   if (modal) modal.style.display = 'none';
   state.activeDetailMoment = null;
@@ -9819,10 +11591,24 @@ async function switchUserAccount(handle) {
   });
 
   if (res && res.success) {
+    if (typeof _resetFeedSessionState === 'function') _resetFeedSessionState();
+    else if (typeof _clearFeedLocalCaches === 'function') _clearFeedLocalCaches();
+    if (res.token) {
+      localStorage.setItem('kandid_token', res.token);
+      state.token = res.token;
+    }
+    if (res.user) {
+      localStorage.setItem('kandid_user', JSON.stringify(res.user));
+      if (res.user.id) localStorage.setItem('kandid_active_uid', res.user.id);
+      state.currentUser = res.user;
+    }
+    if (typeof _prepareFeedTabForAuthTransition === 'function') {
+      _prepareFeedTabForAuthTransition();
+    }
     showToast('Switched user to @' + handle + ' ✦');
     closeYouSettings();
     await loadYouScreen();
-    await loadFeedMoments();
+    await loadFeedMoments('foryou');
     await loadCampusScreen();
     await loadChatConversations();
     await loadNotifications();
@@ -9997,15 +11783,43 @@ document.addEventListener('DOMContentLoaded', async function() {
 
   // 5. Initialize Sub-modules
   setupCameraStudio();
-  // Primary critical screen: await initial feed render for immediate visual hydration
+  // Primary critical screen: render skeleton during auth_pending or public feed if anonymous
+  var _bootStartEpoch = _getFeedSessionEpoch();
+  var _bootAttempt = state._bootAuthAttempt;
+  var _bootYouPromise = (_bootAttempt || state._activeFeedSessionOwnerKey === 'auth_pending')
+    ? loadYouScreen()
+    : Promise.resolve();
   await loadFeedMoments('foryou');
-  // Secondary background modules: fetch notifications, search, chat, and profile concurrently
-  await Promise.allSettled([
-    loadNotifications(),
-    (state.activeScreen === 'search' ? loadSearchDiscovery() : Promise.resolve()),
-    loadChatConversations(),
-    loadYouScreen()
-  ]);
+
+  var _authOutcome = {
+    status: (state._activeFeedSessionOwnerKey && state._activeFeedSessionOwnerKey.indexOf('user:') === 0)
+      ? 'authenticated'
+      : 'anonymous'
+  };
+  if (_bootAttempt) {
+    _authOutcome = await _bootAttempt.promise;
+    while (
+      _authOutcome &&
+      _authOutcome.status === 'superseded' &&
+      _getFeedSessionEpoch() === _bootStartEpoch &&
+      state._bootAuthAttempt &&
+      state._bootAuthAttempt !== _bootAttempt
+    ) {
+      _bootAttempt = state._bootAuthAttempt;
+      _authOutcome = await _bootAttempt.promise;
+    }
+  }
+  state._bootListenerWaitCompleted = true;
+
+  // Secondary background modules: run authenticated notifications/chat only after server identity settles
+  if (_authOutcome && _authOutcome.status === 'authenticated' && _getFeedSessionEpoch() === _bootStartEpoch) {
+    await _runAuthenticatedBootFollowOn({ youPromise: _bootYouPromise });
+  } else if (_authOutcome && _authOutcome.status === 'anonymous' && _getFeedSessionEpoch() === _bootStartEpoch) {
+    await Promise.allSettled([
+      (state.activeScreen === 'search' ? loadSearchDiscovery() : Promise.resolve()),
+      _bootYouPromise
+    ]);
+  }
 
   // 5b. Real-time Heartbeat, Notification, & Presence Poller
   setInterval(function() {
@@ -10532,9 +12346,20 @@ window.handleGoogleCredentialResponse = async function(response) {
                 if (window.KandidObservability) {
                     window.KandidObservability.captureEvent('google_login_success', { is_new_user: false });
                 }
+                var _prevGoogleUid = (state && state.currentUser && state.currentUser.id) ? String(state.currentUser.id).trim() : '';
+                var _nextGoogleUid = (res.user && res.user.id) ? String(res.user.id).trim() : '';
+                if (!_prevGoogleUid || _prevGoogleUid !== _nextGoogleUid) {
+                    if (typeof _resetFeedSessionState === 'function') _resetFeedSessionState();
+                    else if (typeof _clearFeedLocalCaches === 'function') _clearFeedLocalCaches();
+                } else if (typeof _invalidateFeedSessionRequests === 'function') {
+                    _invalidateFeedSessionRequests();
+                }
                 localStorage.setItem('kandid_token', res.token);
                 localStorage.setItem('kandid_onboarded', 'true');
                 localStorage.setItem('kandid_user', JSON.stringify(res.user));
+                if (res.user && res.user.id) {
+                    localStorage.setItem('kandid_active_uid', res.user.id);
+                }
                 state.token = res.token;
                 state.currentUser = res.user;
 
@@ -10544,6 +12369,9 @@ window.handleGoogleCredentialResponse = async function(response) {
                 showToast('Welcome back, @' + res.user.handle + '! ✨');
 
                 switchScreenView('feed');
+                if (typeof _prepareFeedTabForAuthTransition === 'function') {
+                    _prepareFeedTabForAuthTransition();
+                }
                 await loadFeedMoments('foryou');
                 await loadCampusScreen();
                 await loadYouScreen();
@@ -11278,10 +13106,21 @@ window.submitFinalOnboarding = async function() {
                     duration_ms: durationMs
                 });
             }
+            var _prevOnbUid = (state && state.currentUser && state.currentUser.id) ? String(state.currentUser.id).trim() : '';
+            var _nextOnbUid = (res.user && res.user.id) ? String(res.user.id).trim() : '';
+            if (!_prevOnbUid || _prevOnbUid !== _nextOnbUid) {
+                if (typeof _resetFeedSessionState === 'function') _resetFeedSessionState();
+                else if (typeof _clearFeedLocalCaches === 'function') _clearFeedLocalCaches();
+            } else if (typeof _invalidateFeedSessionRequests === 'function') {
+                _invalidateFeedSessionRequests();
+            }
             localStorage.setItem('kandid_token', res.token);
             localStorage.setItem('kandid_onboarded', 'true');
             localStorage.setItem('kandid_user', JSON.stringify(res.user));
             localStorage.setItem('kandid_new_account_' + res.user.id, 'true');
+            if (res.user && res.user.id) {
+                localStorage.setItem('kandid_active_uid', res.user.id);
+            }
             state.token = res.token;
             state.currentUser = res.user;
 
@@ -11291,6 +13130,9 @@ window.submitFinalOnboarding = async function() {
             showToast('Welcome to Kindid, @' + res.user.handle + '! 📷 Your world is active.');
 
             switchScreenView('feed');
+            if (typeof _prepareFeedTabForAuthTransition === 'function') {
+                _prepareFeedTabForAuthTransition();
+            }
             await loadFeedMoments('foryou');
             await loadCampusScreen();
             await loadYouScreen();
@@ -11333,45 +13175,130 @@ window.copyInviteLink = function() {
 };
 
 async function checkOnboarding() {
-    var token = getStoredAuthToken();
+    var token = (typeof _getActiveAuthTokenValue === 'function')
+        ? _getActiveAuthTokenValue()
+        : (typeof getStoredAuthToken === 'function' ? getStoredAuthToken() : '');
     var obFlow = document.getElementById('onboardingFlow');
 
     if (!token) {
+        if (state._bootAuthAttempt && typeof _settleBootAuthAttempt === 'function') {
+            _settleBootAuthAttempt(state._bootAuthAttempt, {
+                status: 'anonymous',
+                attemptId: state._bootAuthAttempt.attemptId,
+                reason: 'no_token'
+            });
+            state._bootAuthAttempt = null;
+        }
+        try {
+            localStorage.removeItem('kandid_active_uid');
+            localStorage.removeItem('kandid_user');
+        } catch(e) {}
         state.token = null;
         state.currentUser = null;
-        localStorage.removeItem('kandid_active_uid');
+        if (state._activeFeedSessionOwnerKey !== 'anon') {
+            state._activeFeedSessionOwnerKey = 'anon';
+            if (typeof _resetFeedSessionState === 'function') _resetFeedSessionState();
+            else if (typeof _clearFeedLocalCaches === 'function') _clearFeedLocalCaches();
+        } else {
+            if (typeof _clearFeedLocalCaches === 'function') _clearFeedLocalCaches();
+        }
         if (obFlow) {
             obFlow.style.display = 'flex';
             switchScreen('entry');
         }
-    } else {
-        state.token = token;
-        if (obFlow) obFlow.style.display = 'none';
+        return;
+    }
 
-        try {
-            var res = await apiRequest('/api/auth/me');
-            if (res && res.user) {
-                state.currentUser = res.user;
-                localStorage.setItem('kandid_user', JSON.stringify(res.user));
-                if (res.user.id) {
-                    localStorage.setItem('kandid_active_uid', res.user.id);
+    state.token = token;
+    if (obFlow) obFlow.style.display = 'none';
+
+    var attempt = state._bootAuthAttempt;
+    if (
+        attempt &&
+        !attempt.claimedByOnboarding &&
+        typeof _isBootAuthAttemptCurrent === 'function' &&
+        _isBootAuthAttemptCurrent(attempt)
+    ) {
+        attempt.claimedByOnboarding = true;
+    } else if (state._activeFeedSessionOwnerKey === 'auth_pending' && typeof _createBootAuthAttempt === 'function') {
+        attempt = _createBootAuthAttempt('retry');
+        if (attempt) attempt.claimedByOnboarding = true;
+        if (typeof _nextScopedChannelGen === 'function') _nextScopedChannelGen('scoped', 'youScreen');
+    } else {
+        attempt = null;
+    }
+
+    var onbEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+    var onbToken = token;
+    var onbGen = (state._checkOnboardingSeq = (state._checkOnboardingSeq || 0) + 1);
+    var onbAttemptId = attempt ? attempt.attemptId : 0;
+
+    try {
+        var res = await apiRequest('/api/auth/me');
+        if (attempt && typeof _isBootAuthAttemptCurrent === 'function' && !_isBootAuthAttemptCurrent(attempt)) return;
+        if (!attempt && state._checkOnboardingSeq !== onbGen) return;
+        if (typeof _getFeedSessionEpoch === 'function' && _getFeedSessionEpoch() !== onbEpoch) return;
+        if (typeof _getActiveAuthTokenValue === 'function' && _getActiveAuthTokenValue() !== onbToken) return;
+
+        if (res && res.user) {
+            var _nextMeUid = (res.user && res.user.id !== undefined && res.user.id !== null) ? String(res.user.id).trim() : '';
+            if (!_nextMeUid) {
+                if (attempt && typeof _settleBootAuthAttempt === 'function') {
+                    _settleBootAuthAttempt(attempt, { status: 'unresolved', attemptId: onbAttemptId, reason: 'missing_uid' });
                 }
-            } else {
-                // If token invalid, force login
+                return;
+            }
+            var wasPending = (state._activeFeedSessionOwnerKey === 'auth_pending');
+            if (typeof _syncFeedSessionOwner === 'function') {
+                _syncFeedSessionOwner(_nextMeUid, typeof _hasActiveAuthToken === 'function' ? _hasActiveAuthToken() : true, {
+                    allowAuthPendingPromotion: wasPending,
+                    expectedAuthToken: onbToken
+                });
+            }
+            state.currentUser = res.user;
+            try {
+                localStorage.setItem('kandid_user', JSON.stringify(res.user));
+                localStorage.setItem('kandid_active_uid', res.user.id);
+            } catch(e) {}
+            if (attempt && typeof _settleBootAuthAttempt === 'function') {
+                _settleBootAuthAttempt(attempt, { status: 'authenticated', attemptId: onbAttemptId, uid: _nextMeUid });
+            }
+            if (wasPending && state._bootListenerWaitCompleted && typeof _runAuthenticatedBootFollowOn === 'function') {
+                _runAuthenticatedBootFollowOn({ reloadYouScreen: true });
+            }
+        } else if (typeof _isExplicitHttpAuthRejection === 'function' ? _isExplicitHttpAuthRejection(res) : (!res || (!res.user && !res._network && !res._timeout))) {
+            try {
                 localStorage.removeItem('kindid_jwt_token');
                 localStorage.removeItem('kandid_jwt_token');
                 localStorage.removeItem('kandid_token');
                 localStorage.removeItem('kandid_user');
                 localStorage.removeItem('kandid_active_uid');
-                state.token = null;
-                state.currentUser = null;
-                if (obFlow) {
-                    obFlow.style.display = 'flex';
-                    switchScreen('entry');
-                }
+            } catch(e) {}
+            state.token = null;
+            state.currentUser = null;
+            state._activeFeedSessionOwnerKey = 'anon';
+            if (attempt && typeof _settleBootAuthAttempt === 'function') {
+                _settleBootAuthAttempt(attempt, { status: 'anonymous', attemptId: onbAttemptId, reason: 'unauthenticated' });
             }
-        } catch(e) {
-            console.error('Auth check failed', e);
+            if (typeof _resetFeedSessionState === 'function') _resetFeedSessionState();
+            else if (typeof _clearFeedLocalCaches === 'function') _clearFeedLocalCaches();
+            if (obFlow) {
+                obFlow.style.display = 'flex';
+                switchScreen('entry');
+            }
+        } else {
+            if (attempt && typeof _settleBootAuthAttempt === 'function') {
+                _settleBootAuthAttempt(attempt, { status: 'unresolved', attemptId: onbAttemptId, reason: 'transient_error' });
+            }
+        }
+    } catch(e) {
+        console.error('Auth check failed', e);
+        if (attempt && typeof _isBootAuthAttemptCurrent === 'function' && _isBootAuthAttemptCurrent(attempt) && typeof _settleBootAuthAttempt === 'function') {
+            _settleBootAuthAttempt(attempt, { status: 'unresolved', attemptId: onbAttemptId, reason: 'exception' });
+        }
+    } finally {
+        if (attempt && typeof _isBootAuthAttemptCurrent === 'function' && _isBootAuthAttemptCurrent(attempt) && typeof _settleBootAuthAttempt === 'function') {
+            _settleBootAuthAttempt(attempt, { status: 'unresolved', attemptId: onbAttemptId, reason: 'aborted' });
         }
     }
 }
@@ -11407,6 +13334,14 @@ window.submitUserLogin = async function() {
         });
 
         if (res && res.success && res.token) {
+            var _prevLoginUid = (state && state.currentUser && state.currentUser.id) ? String(state.currentUser.id).trim() : '';
+            var _nextLoginUid = (res.user && res.user.id) ? String(res.user.id).trim() : '';
+            if (!_prevLoginUid || _prevLoginUid !== _nextLoginUid) {
+                if (typeof _resetFeedSessionState === 'function') _resetFeedSessionState();
+                else if (typeof _clearFeedLocalCaches === 'function') _clearFeedLocalCaches();
+            } else if (typeof _invalidateFeedSessionRequests === 'function') {
+                _invalidateFeedSessionRequests();
+            }
             localStorage.setItem('kandid_token', res.token);
             localStorage.setItem('kandid_onboarded', 'true');
             localStorage.setItem('kandid_user', JSON.stringify(res.user));
@@ -11424,6 +13359,9 @@ window.submitUserLogin = async function() {
             if (obFlow) obFlow.style.display = 'none';
 
             switchScreenView('feed');
+            if (typeof _prepareFeedTabForAuthTransition === 'function') {
+                _prepareFeedTabForAuthTransition();
+            }
             await loadFeedMoments('foryou');
             await loadCampusScreen();
             await loadYouScreen();
@@ -11579,9 +13517,20 @@ window.submitResetPassword = async function() {
     });
 
     if (res && res.success && res.token) {
+        var _prevResetUid = (state && state.currentUser && state.currentUser.id) ? String(state.currentUser.id).trim() : '';
+        var _nextResetUid = (res.user && res.user.id) ? String(res.user.id).trim() : '';
+        if (!_prevResetUid || _prevResetUid !== _nextResetUid) {
+            if (typeof _resetFeedSessionState === 'function') _resetFeedSessionState();
+            else if (typeof _clearFeedLocalCaches === 'function') _clearFeedLocalCaches();
+        } else if (typeof _invalidateFeedSessionRequests === 'function') {
+            _invalidateFeedSessionRequests();
+        }
         localStorage.setItem('kandid_token', res.token);
         localStorage.setItem('kandid_onboarded', 'true');
         localStorage.setItem('kandid_user', JSON.stringify(res.user));
+        if (res.user && res.user.id) {
+            localStorage.setItem('kandid_active_uid', res.user.id);
+        }
         state.token = res.token;
         state.currentUser = res.user;
 
@@ -11592,6 +13541,9 @@ window.submitResetPassword = async function() {
         if (obFlow) obFlow.style.display = 'none';
 
         switchScreenView('feed');
+        if (typeof _prepareFeedTabForAuthTransition === 'function') {
+            _prepareFeedTabForAuthTransition();
+        }
         await loadFeedMoments('foryou');
         await loadCampusScreen();
         await loadYouScreen();
@@ -12406,6 +14358,16 @@ function logoutUser() {
   state.chatReadInFlight = null;
   state.token = null;
   state.currentUser = null;
+  state._activeFeedSessionOwnerKey = 'anon';
+  if (typeof _resetFeedSessionState === 'function') {
+    _resetFeedSessionState();
+  } else if (typeof _clearFeedLocalCaches === 'function') {
+    _clearFeedLocalCaches();
+  }
+  var feedStreamEl = typeof document !== 'undefined' && document ? document.getElementById('feedStreamContainer') : null;
+  if (feedStreamEl) feedStreamEl.innerHTML = '';
+  var nearbyStreamEl = typeof document !== 'undefined' && document ? document.getElementById('nearbyMomentsContainer') : null;
+  if (nearbyStreamEl) nearbyStreamEl.innerHTML = '';
   showToast('Logged out successfully. Redirecting...');
   setTimeout(function() {
     window.location.reload();
@@ -12508,7 +14470,14 @@ async function loadConnectionRequests() {
   var header = document.getElementById('notificationsRequestsHeader');
   var youBadge = document.getElementById('youRequestsBadge');
 
+  var reqCtx = _beginScopedAsyncRequest({
+    bucket: 'scoped',
+    channel: 'connectionRequests'
+  });
+
   var res = await apiRequest('/api/friend/requests');
+  if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
+
   if (res && res.success && Array.isArray(res.requests)) {
     var reqs = res.requests;
 
@@ -12557,10 +14526,12 @@ async function loadConnectionRequests() {
 
       item.querySelector('.accept-btn').addEventListener('click', async function(e) {
         e.stopPropagation();
+        if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
         item.style.opacity = '0.5';
         playTactileFeedback('xp');
         showToast('Accepting request from @' + handle + '...');
         var acceptRes = await apiRequest('/api/friend/accept', { method: 'POST', body: { target_user_id: r.id } });
+        if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
         if (acceptRes && acceptRes.success) {
           showToast('Connected with ' + name + '! ✦ +25 XP');
           item.remove();
@@ -12570,8 +14541,10 @@ async function loadConnectionRequests() {
 
       item.querySelector('.decline-btn').addEventListener('click', async function(e) {
         e.stopPropagation();
+        if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
         item.style.opacity = '0.5';
         await apiRequest('/api/friend/reject', { method: 'POST', body: { target_user_id: r.id } });
+        if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
         showToast('Request declined.');
         item.remove();
         await loadConnectionRequests();
@@ -15371,9 +17344,27 @@ async function loadNearbyScreen() {
   if (locState) locState.style.display = 'none';
   if (banner) banner.style.display = 'flex';
 
+  try {
+    if (localStorage.getItem('kandid_feed_cache_nearby')) {
+      localStorage.removeItem('kandid_feed_cache_nearby');
+    }
+  } catch (e) {}
+
+  var reqCtx = (typeof _beginFeedAsyncRequest === 'function')
+    ? _beginFeedAsyncRequest('nearby', 'nearby')
+    : null;
+  if (reqCtx && reqCtx.ownerChanged && container) {
+    container.innerHTML = '';
+  }
+
   var data = await apiRequest('/api/feed?circle=nearby');
+  if (reqCtx && typeof _isFeedRequestCurrent === 'function' && !_isFeedRequestCurrent(reqCtx)) {
+    return;
+  }
   if (data && data.success && Array.isArray(data.feed)) {
-    if (data.feed.length === 0) {
+    var nearbyClusterCtx = data.clusters || data.clusters_by_id || data.clustersById || null;
+    var cleanNearby = _filterNonCommunityFeedPosts(data.feed, nearbyClusterCtx);
+    if (cleanNearby.length === 0) {
       if (emptyState) {
         emptyState.classList.remove('hidden');
         emptyState.style.display = 'flex';
@@ -15387,8 +17378,7 @@ async function loadNearbyScreen() {
         // 1. Happening Nearby Header & Moments Cards
         var momentsBox = document.createElement('div');
         momentsBox.className = 'space-y-4';
-        // Nearby is not For You: keep its community label row and card spacing.
-        renderFeedCards(data.feed, momentsBox, { circle: 'nearby' });
+        renderFeedCards(cleanNearby, momentsBox, { append: false, circle: 'nearby', clusters: nearbyClusterCtx });
         container.appendChild(momentsBox);
       }
     }
@@ -15729,6 +17719,7 @@ async function openMomentClusterModal(clusterId, momentId) {
   var modal = document.getElementById('momentClusterModal');
   if (!modal) return;
 
+  state.currentViewingCluster = null;
   state.activeClusterMomentId = momentId || null;
 
   var titleEl = document.getElementById('momentClusterTitle');
@@ -15748,9 +17739,16 @@ async function openMomentClusterModal(clusterId, momentId) {
   if (listEl) listEl.innerHTML = '<div class="p-4 text-center text-xs text-zinc-500 font-mono-tag">Loading perspectives...</div>';
   modal.style.display = 'flex';
 
+  var clusterCtx = _beginScopedAsyncRequest({
+    bucket: 'scoped',
+    channel: 'clusterModal',
+    requireVisibleModalId: 'momentClusterModal'
+  });
+
   var clusterData = null;
   if (clusterId) {
     var res = await apiRequest('/api/cluster/' + encodeURIComponent(clusterId));
+    if (!_isScopedAsyncRequestCurrent(clusterCtx)) return;
     if (res && res.success && res.cluster) {
       clusterData = res.cluster;
     }
@@ -15758,12 +17756,20 @@ async function openMomentClusterModal(clusterId, momentId) {
 
   if (!clusterData && momentId) {
     var eligRes = await apiRequest('/api/moment/' + encodeURIComponent(momentId) + '/eligibility');
+    if (!_isScopedAsyncRequestCurrent(clusterCtx)) return;
     if (eligRes && eligRes.success && eligRes.cluster_id) {
       var res2 = await apiRequest('/api/cluster/' + encodeURIComponent(eligRes.cluster_id));
+      if (!_isScopedAsyncRequestCurrent(clusterCtx)) return;
       if (res2 && res2.success && res2.cluster) {
         clusterData = res2.cluster;
       }
     }
+  }
+
+  if (!_isScopedAsyncRequestCurrent(clusterCtx)) return;
+
+  if (clusterData && typeof _recordKnownClusterMetadata === 'function') {
+    _recordKnownClusterMetadata(clusterData);
   }
 
   state.currentViewingCluster = clusterData;
@@ -15899,6 +17905,7 @@ async function openMomentClusterModal(clusterId, momentId) {
 window.openMomentClusterModal = openMomentClusterModal;
 
 function closeMomentClusterModal() {
+  _nextScopedChannelGen('scoped', 'clusterModal');
   var modal = document.getElementById('momentClusterModal');
   if (modal) modal.style.display = 'none';
   state.currentViewingCluster = null;
@@ -16101,12 +18108,20 @@ async function handleDeletePerspectiveMoment(postId) {
   if (!confirm('Are you sure you want to permanently delete your perspective?')) {
     return;
   }
+  var mutEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+  var mutToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
   showToast('Deleting perspective... 🗑️');
   try {
     var res = await apiRequest('/api/moments/delete', {
       method: 'POST',
       body: JSON.stringify({ postId: postId })
     });
+    if (
+      (typeof _getFeedSessionEpoch === 'function' && _getFeedSessionEpoch() !== mutEpoch) ||
+      (typeof _getActiveAuthTokenValue === 'function' && _getActiveAuthTokenValue() !== mutToken)
+    ) {
+      return;
+    }
     if (res && res.success) {
       showToast('Perspective deleted successfully.');
       var c = state.currentViewingCluster;
