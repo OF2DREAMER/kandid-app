@@ -191,8 +191,8 @@ console.log(JSON.stringify({ desc: mod.descEl.textContent }));
         self.assertEqual(me["user"]["joined_communities_count"], 0)
         self.assertEqual(me["user"]["communities_count"], 0)
 
-        # Real Profile UI renderer hides count as "Spaces you're part of." (never "1 community")
-        self.assertEqual(self._render_profile_card_text(me["user"]), "Spaces you're part of.")
+        # Real Profile UI renderer displays "0 communities" (never "1 community" or campus name)
+        self.assertEqual(self._render_profile_card_text(me["user"]), "0 communities")
 
     def test_02_one_actual_membership_produces_one(self):
         tok = self._seed_user("u_one_m", "onemember", campus="Standalone College")
@@ -246,7 +246,7 @@ console.log(JSON.stringify({ desc: mod.descEl.textContent }));
         self.assertEqual(st_me, 200)
         self.assertEqual(me["user"]["joined_communities"], [])
         self.assertEqual(me["user"]["joined_communities_count"], 0)
-        self.assertEqual(self._render_profile_card_text(me["user"]), "Spaces you're part of.")
+        self.assertEqual(self._render_profile_card_text(me["user"]), "0 communities")
 
         st_prof, prof = self._req("/api/user/profile", token=tok)
         self.assertEqual(st_prof, 200)
@@ -273,7 +273,7 @@ console.log(JSON.stringify({ desc: mod.descEl.textContent }));
         self.assertEqual(st_me2, 200)
         self.assertEqual(me2["user"]["joined_communities"], [])
         self.assertEqual(me2["user"]["joined_communities_count"], 0)
-        self.assertEqual(self._render_profile_card_text(me2["user"]), "Spaces you're part of.")
+        self.assertEqual(self._render_profile_card_text(me2["user"]), "0 communities")
 
         # 3) Google onboarding after skipCampus() sentinel ("Independent Creator / City", campus_id="none")
         self._seed_onboarding_session("onb_skip_sent", "skipsent@example.test", "sub_skip_sent", handle="skipsent")
@@ -315,7 +315,7 @@ console.log(JSON.stringify({ desc: mod.descEl.textContent }));
         self.assertEqual(st_me, 200)
         self.assertEqual(me["user"]["joined_communities"], [])
         self.assertEqual(me["user"]["joined_communities_count"], 0)
-        self.assertEqual(self._render_profile_card_text(me["user"]), "Spaces you're part of.")
+        self.assertEqual(self._render_profile_card_text(me["user"]), "0 communities")
 
     def test_06_07_frontend_and_backend_join_then_leave_updates_count(self):
         tok = self._seed_user("u_join_leave", "joinleave", campus="North City University", is_creator=1)
@@ -464,15 +464,15 @@ vm.runInContext(code, ctx);
             check=True,
         )
         res = json.loads(proc.stdout)
-        self.assertEqual(res["initialDesc"], "Spaces you're part of.")
+        self.assertEqual(res["initialDesc"], "0 communities")
         self.assertEqual(res["afterJoin1Optimistic"], "1 community")
         self.assertEqual(res["afterJoin1Backend"], "1 community")
         self.assertEqual(res["afterJoin2Optimistic"], "2 communities")
         self.assertEqual(res["afterJoin2Backend"], "2 communities")
         self.assertEqual(res["afterLeave1Optimistic"], "1 community")
         self.assertEqual(res["afterLeave1Backend"], "1 community")
-        self.assertEqual(res["afterLeave0Optimistic"], "Spaces you're part of.")
-        self.assertEqual(res["afterLeave0Backend"], "Spaces you're part of.")
+        self.assertEqual(res["afterLeave0Optimistic"], "0 communities")
+        self.assertEqual(res["afterLeave0Backend"], "0 communities")
         self.assertEqual(res["capturedCompletePayload"]["campus_name"], "")
         self.assertEqual(res["capturedCompletePayload"]["campus_id"], "")
 
@@ -683,7 +683,7 @@ vm.runInContext(code, ctx);
         # Real frontend openCampusPage() shows enabled [+ JOIN COMMUNITY] (not [ PRIMARY COMMUNITY ]),
         # and clicking it joins comm_1 cleanly so both detail button and Profile count reflect 1.
         js_res = self._run_campus_page_js(tok, "North City University", also_click_join=True)
-        self.assertEqual(js_res["profileDescBefore"], "Spaces you're part of.")
+        self.assertEqual(js_res["profileDescBefore"], "0 communities")
         self.assertEqual(js_res["initialBtnText"], "[ + JOIN COMMUNITY ]")
         self.assertFalse(js_res["initialBtnDisabled"])
         self.assertTrue(js_res["initialHasOnclick"])
@@ -857,6 +857,211 @@ vm.runInContext(code, ctx);
         st_sc, sc = self._req("/api/user/shared-context?target_id=u_status_peer", token=tok_u)
         self.assertEqual(st_sc, 200)
         self.assertEqual({c["id"] for c in sc["shared_communities"]}, {"c_act_null", "c_act_ok"})
+
+    def test_12_detail_moderation_and_closed_visibility(self):
+        tok_owner = self._seed_user("u_det_own", "detown", campus="Standalone", is_creator=1)
+        tok_other = self._seed_user("u_det_other", "detother", campus="Standalone")
+
+        conn = self._db()
+        specs = [
+            ("c_det_active", "Detail Active Club", "active", "active"),
+            ("c_det_null", "Detail Null Status Club", None, None),
+            ("c_det_closed", "Detail Closed Archive", " closed ", " archived "),
+            ("c_det_hidden", "Detail Hidden Club", "active", " Hidden "),
+            ("c_det_removed", "Detail Removed Club", "active", "REMOVED"),
+            ("c_det_susp", "Detail Suspended Club", "active", " suspended\t"),
+        ]
+        try:
+            for cid, cname, st_val, mod_val in specs:
+                conn.execute(
+                    """INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, visibility, status, moderation_status)
+                       VALUES (?, ?, 'Interest', ?, 'Bengaluru', 'u_det_own', 'detown', 'public', ?, ?)""",
+                    (cid, cname, f"Desc for {cname}", st_val, mod_val),
+                )
+                conn.execute(
+                    "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, 'u_det_own', 'owner', 'active')",
+                    (cid,),
+                )
+            # Seed a public post and collective memory in c_det_hidden to prove /api/community/detail never leaks them for moderated spaces
+            conn.execute(
+                """INSERT INTO posts (id, user_id, author_name, author_handle, main_img, pip_img, caption, campus, location_city, primary_community_id, is_private, moderation_status)
+                   VALUES ('p_det_hidden', 'u_det_own', 'Owner', 'detown', '/uploads/m.jpg', '/uploads/p.jpg', 'leaked', 'Detail Hidden Club', 'Bengaluru', 'c_det_hidden', 0, 'active')"""
+            )
+            conn.execute(
+                """INSERT INTO collective_memories (id, campus, community_id, community_name, title, date_str, moments_count, story)
+                   VALUES ('mem_det_hidden', 'Detail Hidden Club', 'c_det_hidden', 'Detail Hidden Club', 'Secret Mem', '2026', 1, 'Hidden mem')"""
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Active & NULL communities visible with "Active now"
+        for cid in ("c_det_active", "c_det_null"):
+            st, data = self._req(f"/api/community/detail?id={cid}", token=tok_other)
+            self.assertEqual(st, 200)
+            self.assertEqual(data["campus"]["id"], cid)
+            self.assertEqual(data["campus"]["status"], "Active now")
+            self.assertFalse(data["campus"]["is_closed"])
+
+        # Closed/archived read-only visibility preserved with "Closed / Archived" label for both owner and viewer
+        for tok in (tok_owner, tok_other):
+            st_cl, det_cl = self._req("/api/community/detail?id=c_det_closed", token=tok)
+            self.assertEqual(st_cl, 200)
+            self.assertEqual(det_cl["campus"]["status"], "Closed / Archived")
+            self.assertTrue(det_cl["campus"]["is_closed"])
+        # Still excluded from active Profile count ("0 communities")
+        _, me_other = self._req("/api/me", token=tok_other)
+        self.assertEqual(me_other["user"]["joined_communities_count"], 0)
+        self.assertEqual(self._render_profile_card_text(me_other["user"]), "0 communities")
+
+        # Hidden, removed, suspended communities return 404 for BOTH unrelated users AND owners (case/whitespace normalized)
+        for cid in ("c_det_hidden", "c_det_removed", "c_det_susp"):
+            for tok in (tok_other, tok_owner, None):
+                st_m, body_m = self._req(f"/api/community/detail?id={cid}", token=tok)
+                self.assertEqual(st_m, 404, f"Expected 404 for {cid}, got {st_m}: {body_m}")
+                self.assertFalse(body_m.get("success", True))
+                self.assertEqual(body_m.get("code"), "NOT_FOUND")
+                self.assertNotIn("moments", body_m)
+                self.assertNotIn("areas", body_m)
+                self.assertNotIn("collective_memories", body_m)
+                self.assertNotIn("campus", body_m)
+
+    def test_13_join_rejects_closed_archived_and_moderated_communities(self):
+        tok_owner = self._seed_user("u_jn_own", "jnown", campus="Standalone", is_creator=1)
+        tok_joiner = self._seed_user("u_jn_user", "jnuser", campus="North City University")
+
+        conn = self._db()
+        specs = [
+            ("c_jn_active", "Join Active Pub", "active", "active"),
+            ("c_jn_closed", "Join Closed Pub", " Closed ", "active"),
+            ("c_jn_archived", "Join Archived Pub", "active", " ARCHIVED "),
+            ("c_jn_hidden", "Join Hidden Pub", "active", " hidden "),
+            ("c_jn_removed", "Join Removed Pub", "active", "REMOVED"),
+            ("c_jn_susp", "Join Suspended Pub", "active", " Suspended "),
+        ]
+        for cid, cname, st_val, mod_val in specs:
+            conn.execute(
+                """INSERT INTO communities (id, name, type, creator_id, creator_handle, visibility, members_count, status, moderation_status)
+                   VALUES (?, ?, 'Interest', 'u_jn_own', 'jnown', 'public', 1, ?, ?)""",
+                (cid, cname, st_val, mod_val),
+            )
+            conn.execute(
+                "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, 'u_jn_own', 'owner', 'active')",
+                (cid,),
+            )
+        conn.commit()
+        conn.close()
+
+        # Verify rejected joins never insert rows or increment Profile count (remains "0 communities")
+        rejected_cases = [
+            ("c_jn_closed", 403),
+            ("c_jn_archived", 403),
+            ("c_jn_hidden", 404),
+            ("c_jn_removed", 404),
+            ("c_jn_susp", 404),
+        ]
+        for cid, expected_status in rejected_cases:
+            st, body = self._req("/api/community/join", method="POST", token=tok_joiner, body={"community_id": cid})
+            self.assertEqual(st, expected_status, f"{cid}: expected {expected_status}, got {st} {body}")
+            self.assertFalse(body.get("success", True))
+            self.assertFalse(body.get("is_joined", False))
+            conn = self._db()
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM community_members WHERE community_id = ? AND user_id = ?",
+                (cid, "u_jn_user"),
+            ).fetchone()[0]
+            conn.close()
+            self.assertEqual(cnt, 0)
+
+        _, me_before = self._req("/api/me", token=tok_joiner)
+        self.assertEqual(me_before["user"]["joined_communities_count"], 0)
+        self.assertEqual(self._render_profile_card_text(me_before["user"]), "0 communities")
+
+        # Owner cannot accidentally leave their own closed/active community
+        for own_cid in ("c_jn_active", "c_jn_closed"):
+            st_o, body_o = self._req("/api/community/join", method="POST", token=tok_owner, body={"community_id": own_cid})
+            self.assertEqual(st_o, 400)
+            self.assertEqual(body_o.get("code"), "CREATOR_CANNOT_LEAVE")
+
+        # Joining eligible active community still works and increments Profile count to 1 -> leave brings back to 0
+        st_ok, body_ok = self._req("/api/community/join", method="POST", token=tok_joiner, body={"community_id": "c_jn_active"})
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(body_ok["is_joined"])
+        _, me_after = self._req("/api/me", token=tok_joiner)
+        self.assertEqual(me_after["user"]["joined_communities_count"], 1)
+        self.assertEqual(self._render_profile_card_text(me_after["user"]), "1 community")
+
+        st_lv, body_lv = self._req("/api/community/join", method="POST", token=tok_joiner, body={"community_id": "c_jn_active"})
+        self.assertEqual(st_lv, 200)
+        self.assertFalse(body_lv["is_joined"])
+        _, me_left = self._req("/api/me", token=tok_joiner)
+        self.assertEqual(me_left["user"]["joined_communities_count"], 0)
+        self.assertEqual(self._render_profile_card_text(me_left["user"]), "0 communities")
+
+    def test_14_search_excludes_closed_and_moderated_communities(self):
+        tok_a = self._seed_user("u_srch_a", "srcha", campus="North City University")
+        tok_b = self._seed_user("u_srch_b", "srchb", campus="Other Campus")
+
+        conn = self._db()
+        # Clear posts so /api/search sectors fallback is also exercised cleanly!
+        conn.execute("DELETE FROM posts")
+        specs = [
+            ("c_sr_act", "Aurora Active Hub", "Place", "active", "active"),
+            ("c_sr_null", "Aurora Null Hub", "Interest", None, None),
+            ("c_sr_closed", "Aurora Closed Hub", "Place", " closed ", "active"),
+            ("c_sr_arch", "Aurora Archived Hub", "Place", "active", " ARCHIVED "),
+            ("c_sr_hidden", "Aurora Hidden Hub", "Interest", "active", " hidden "),
+            ("c_sr_removed", "Aurora Removed Hub", "Interest", "active", "removed"),
+            ("c_sr_susp", "Aurora Suspended Hub", "Place", "active", " SUSPENDED "),
+        ]
+        for cid, cname, ctype, st_val, mod_val in specs:
+            conn.execute(
+                """INSERT INTO communities (id, name, type, description, city, creator_id, visibility, members_count, status, moderation_status)
+                   VALUES (?, ?, ?, 'Aurora test space', 'Bengaluru', 'u_other_src', 'public', 999, ?, ?)""",
+                (cid, cname, ctype, st_val, mod_val),
+            )
+        # Join only u_srch_b to c_sr_act (u_srch_a has matching campus North City University but 0 memberships!)
+        conn.execute(
+            "INSERT INTO community_members (community_id, user_id, role, status) VALUES ('c_sr_act', 'u_srch_b', 'member', 'active')"
+        )
+        conn.commit()
+        conn.close()
+
+        excluded = {"c_sr_closed", "c_sr_arch", "c_sr_hidden", "c_sr_removed", "c_sr_susp"}
+        excluded_names_upper = {"AURORA CLOSED HUB", "AURORA ARCHIVED HUB", "AURORA SUSPENDED HUB"}
+
+        # Cross-user consistency: community-wide moderation/closure hides from ALL users (tok_a & tok_b)
+        for tok, expected_joined_act in ((tok_a, False), (tok_b, True)):
+            st_q, res_q = self._req("/api/search?q=Aurora&type=all", token=tok)
+            self.assertEqual(st_q, 200)
+            comm_ids = {c["id"] for c in res_q["communities"]}
+            self.assertEqual(comm_ids, {"c_sr_act", "c_sr_null"})
+            self.assertTrue(comm_ids.isdisjoint(excluded))
+
+            place_names = {p["name"] for p in res_q["places"]}
+            sector_names = {s["name"] for s in res_q["sectors"]}
+            self.assertTrue(place_names.isdisjoint(excluded_names_upper))
+            self.assertTrue(sector_names.isdisjoint(excluded_names_upper))
+
+            act_map = {c["id"]: c for c in res_q["communities"]}
+            self.assertEqual(act_map["c_sr_act"]["is_joined"], expected_joined_act)
+
+        # Unjoined user with campus="North City University" sees comm_1 in search as is_joined=False and Profile 0 communities
+        st_ncu, res_ncu = self._req("/api/search?q=North%20City&type=communities", token=tok_a)
+        self.assertEqual(st_ncu, 200)
+        ncu_matches = [c for c in res_ncu["communities"] if c["id"] == "comm_1"]
+        self.assertEqual(len(ncu_matches), 1)
+        self.assertFalse(ncu_matches[0]["is_joined"])
+
+        # Non-community search results (campuses, people) preserved cleanly
+        st_camp, res_camp = self._req("/api/search?q=North&type=all", token=tok_a)
+        self.assertEqual(st_camp, 200)
+        self.assertIn("campuses", res_camp)
+        self.assertIn("people", res_camp)
+
+        _, me_a = self._req("/api/me", token=tok_a)
+        self.assertEqual(me_a["user"]["joined_communities_count"], 0)
+        self.assertEqual(self._render_profile_card_text(me_a["user"]), "0 communities")
 
 
 if __name__ == "__main__":

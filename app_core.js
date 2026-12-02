@@ -10402,10 +10402,11 @@ function applyUserToYouScreen(u) {
     peopleDescEl.textContent = connCount > 0 ? (connCount + (connCount === 1 ? ' connection' : ' connections')) : 'People who matter.';
   }
   if (commDescEl) {
-    var jc = (typeof u.joined_communities_count === 'number')
+    var rawJc = (typeof u.joined_communities_count === 'number')
       ? u.joined_communities_count
       : (Array.isArray(u.joined_communities) ? u.joined_communities.length : 0);
-    commDescEl.textContent = jc > 0 ? (jc + (jc === 1 ? ' community' : ' communities')) : 'Spaces you\'re part of.';
+    var jc = (typeof rawJc === 'number' && isFinite(rawJc) && rawJc > 0) ? Math.floor(rawJc) : 0;
+    commDescEl.textContent = jc + (jc === 1 ? ' community' : ' communities');
   }
 
   var bioText = cleanProfileText(u.bio);

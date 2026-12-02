@@ -402,8 +402,8 @@ def get_user_joined_communities(cursor, user_id, public_only=False):
          AND cm.user_id = ?
          AND (cm.status IS NULL OR LOWER(cm.status) = 'active')
         WHERE (cm.user_id IS NOT NULL OR c.creator_id = ?)
-          AND (c.status IS NULL OR LOWER(c.status) != 'closed')
-          AND (c.moderation_status IS NULL OR LOWER(c.moderation_status) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
+          AND (c.status IS NULL OR LOWER(TRIM(c.status)) != 'closed')
+          AND (c.moderation_status IS NULL OR LOWER(TRIM(c.moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
           AND NOT EXISTS (
               SELECT 1 FROM community_suspensions cs
               WHERE cs.user_id = ?
@@ -8460,8 +8460,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # Fetch active, non-closed, non-moderated communities
             cursor.execute("""
                 SELECT * FROM communities 
-                WHERE (status IS NULL OR LOWER(status) != 'closed')
-                  AND (moderation_status IS NULL OR LOWER(moderation_status) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
+                WHERE (status IS NULL OR LOWER(TRIM(status)) != 'closed')
+                  AND (moderation_status IS NULL OR LOWER(TRIM(moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
                 ORDER BY created_at DESC
             """)
             all_raw = [dict(r) for r in cursor.fetchall()]
@@ -9874,7 +9874,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"})
             
+            comm_status = "active"
+            comm_mod_status = "active"
             if comm_row:
+                comm_row_dict = dict(comm_row)
+                comm_status = (comm_row_dict.get("status") or "").strip().lower()
+                comm_mod_status = (comm_row_dict.get("moderation_status") or "").strip().lower()
+                if comm_mod_status in ("hidden", "removed", "suspended"):
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"})
+
                 comm_id = comm_row["id"]
                 comm_name = comm_row["name"]
                 comm_type = comm_row["type"] or "Campus"
@@ -9930,6 +9939,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     })
 
             drops_list = []
+            is_closed_or_archived = (comm_status == "closed" or comm_mod_status == "archived")
 
             campus_info = {
                 "id": comm_id,
@@ -9937,7 +9947,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "type": comm_type,
                 "location": comm_city,
                 "tag": f"{comm_type.upper()} COMMUNITY",
-                "status": "Active now",
+                "status": "Closed / Archived" if is_closed_or_archived else "Active now",
+                "is_closed": is_closed_or_archived,
                 "description": comm_desc,
                 "icon": comm_icon,
                 "creator_id": comm_row["creator_id"] if comm_row else "",
@@ -10707,8 +10718,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                      AND cm2.user_id = ?
                      AND (cm2.status IS NULL OR LOWER(cm2.status) = 'active')
                     WHERE c.visibility = 'public'
-                      AND (c.status IS NULL OR LOWER(c.status) != 'closed')
-                      AND (c.moderation_status IS NULL OR LOWER(c.moderation_status) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
+                      AND (c.status IS NULL OR LOWER(TRIM(c.status)) != 'closed')
+                      AND (c.moderation_status IS NULL OR LOWER(TRIM(c.moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
                       AND NOT EXISTS (
                           SELECT 1 FROM community_suspensions cs
                           WHERE cs.user_id IN (?, ?)
@@ -11611,7 +11622,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 })
 
             if not sectors:
-                cursor.execute("SELECT name, city FROM communities WHERE type = 'Place' AND (visibility IS NULL OR visibility != 'private') LIMIT 4")
+                cursor.execute("""
+                    SELECT name, city FROM communities
+                    WHERE type = 'Place'
+                      AND (visibility IS NULL OR visibility != 'private')
+                      AND (status IS NULL OR LOWER(TRIM(status)) != 'closed')
+                      AND (moderation_status IS NULL OR LOWER(TRIM(moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
+                    LIMIT 4
+                """)
                 for idx, pr in enumerate(cursor.fetchall(), 1):
                     cursor.execute("SELECT COUNT(*) FROM posts WHERE campus = ? AND is_private = 0", (pr[0],))
                     real_cnt = cursor.fetchone()[0]
@@ -11708,6 +11726,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         SELECT id, name, type, city, description, icon, members_count, creator_id, visibility
                         FROM communities
                         WHERE (visibility IS NULL OR visibility != 'private')
+                          AND (status IS NULL OR LOWER(TRIM(status)) != 'closed')
+                          AND (moderation_status IS NULL OR LOWER(TRIM(moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
                           AND (LOWER(name) LIKE ? OR LOWER(city) LIKE ? OR LOWER(description) LIKE ?)
                         ORDER BY members_count DESC LIMIT 20
                     """, (f"%{q}%", f"%{q}%", f"%{q}%"))
@@ -11716,6 +11736,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         SELECT id, name, type, city, description, icon, members_count, creator_id, visibility
                         FROM communities
                         WHERE (visibility IS NULL OR visibility != 'private')
+                          AND (status IS NULL OR LOWER(TRIM(status)) != 'closed')
+                          AND (moderation_status IS NULL OR LOWER(TRIM(moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
                         ORDER BY members_count DESC LIMIT 10
                     """)
                 for crow in cursor.fetchall():
@@ -13834,6 +13856,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
             
             comm_dict = dict(comm)
+            comm_status = (comm_dict.get("status") or "").strip().lower()
+            comm_mod_status = (comm_dict.get("moderation_status") or "").strip().lower()
+
+            if comm_mod_status in ("hidden", "removed", "suspended"):
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
 
             # 1. Check if user is suspended from this community
             cursor.execute("""
@@ -13860,6 +13888,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(200, {"success": True, "is_joined": False, "joined": False})
             else:
+                if comm_status == "closed" or comm_mod_status == "archived":
+                    conn.close()
+                    return self.send_json(403, {
+                        "success": False,
+                        "error": "This community is closed or archived and no longer accepts new members.",
+                        "code": "COMMUNITY_CLOSED"
+                    })
                 # 2. Private Community Authorization Check
                 comm_vis = (comm_dict.get("visibility") or "public").lower()
                 is_creator = bool(comm_dict.get("creator_id") and comm_dict["creator_id"] == user["id"])
