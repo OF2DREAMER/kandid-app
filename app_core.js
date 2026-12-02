@@ -2487,27 +2487,23 @@ async function openCampusPage(campusName, initialTab) {
       var isModerator = Boolean(isOwner || cUserRole === 'moderator' || cUserRole === 'admin');
 
       if (joinBtn) {
-        var isPrimary = Boolean(state.currentUser && (
-          (state.currentUser.campus && state.currentUser.campus.toLowerCase() === c.name.toLowerCase()) ||
-          (state.currentUser.campus && state.currentUser.campus === c.id)
-        ));
         if (isOwner) {
+          joinBtn.disabled = false;
           joinBtn.textContent = '[ COMMUNITY OWNER ]';
           joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-zinc-800 text-amber-400 font-extrabold text-xs font-mono-tag uppercase cursor-default';
           joinBtn.onclick = null;
         } else if (cUserRole === 'moderator') {
+          joinBtn.disabled = false;
           joinBtn.textContent = '[ COMMUNITY MODERATOR ]';
           joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-zinc-800 text-amber-400 font-extrabold text-xs font-mono-tag uppercase cursor-default';
           joinBtn.onclick = null;
-        } else if (isPrimary) {
-          joinBtn.textContent = '[ PRIMARY COMMUNITY ]';
-          joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-zinc-800 text-amber-400 font-extrabold text-xs font-mono-tag uppercase cursor-default';
-          joinBtn.onclick = null;
         } else if (c.is_joined) {
+          joinBtn.disabled = false;
           joinBtn.textContent = '[ LEAVE COMMUNITY ]';
           joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-zinc-900 hover:bg-red-500/20 text-zinc-300 hover:text-red-400 border border-white/10 hover:border-red-500/30 font-extrabold text-xs font-mono-tag uppercase active:scale-95 transition cursor-pointer';
           joinBtn.onclick = toggleJoinCommunity;
         } else {
+          joinBtn.disabled = false;
           joinBtn.textContent = '[ + JOIN COMMUNITY ]';
           joinBtn.className = 'mt-2 w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs font-mono-tag uppercase active:scale-95 transition shadow-lg cursor-pointer';
           joinBtn.onclick = toggleJoinCommunity;
@@ -4013,6 +4009,39 @@ async function submitPublishCollectiveMemory() {
 }
 window.submitPublishCollectiveMemory = submitPublishCollectiveMemory;
 
+function _syncLocalJoinedCommunityMembership(commId, commName, isJoined) {
+  if (typeof state === 'undefined' || !state || !state.currentUser) return;
+  var curList = Array.isArray(state.currentUser.joined_communities)
+    ? state.currentUser.joined_communities.slice()
+    : [];
+  var cidStr = commId ? String(commId).trim() : '';
+  var cnameLower = commName ? String(commName).trim().toLowerCase() : '';
+  var matches = function(c) {
+    if (!c) return false;
+    if (cidStr && c.id && String(c.id).trim() === cidStr) return true;
+    return Boolean(cnameLower && c.name && String(c.name).trim().toLowerCase() === cnameLower);
+  };
+  var filtered = curList.filter(function(c) { return !matches(c); });
+  if (isJoined && (cidStr || cnameLower)) {
+    var existing = curList.find(matches);
+    filtered.unshift(existing || { id: cidStr || cnameLower, name: commName || cidStr });
+  }
+  state.currentUser.joined_communities = filtered;
+  state.currentUser.joined_communities_count = filtered.length;
+  state.currentUser.communities_count = filtered.length;
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      localStorage.setItem('kandid_user', JSON.stringify(state.currentUser));
+    }
+  } catch (e) {}
+  if (typeof applyUserToYouScreen === 'function') {
+    applyUserToYouScreen(state.currentUser);
+  }
+  if (typeof renderYouCommunitiesList === 'function') {
+    renderYouCommunitiesList(filtered);
+  }
+}
+
 async function toggleJoinCommunity(inviteCode) {
   var btn = document.getElementById('campusPageJoinBtn');
   var name = state.activeCommunity || 'North City University';
@@ -4036,6 +4065,9 @@ async function toggleJoinCommunity(inviteCode) {
     playTactileFeedback('xp');
     var shareBtn = document.getElementById('campusShareMomentBtn');
     var nonMemberNotice = document.getElementById('campusNonMemberNotice');
+    var resolvedCommId = commId || (state.activeCommunityData && state.activeCommunityData.id) || '';
+    var resolvedCommName = (state.activeCommunityData && state.activeCommunityData.name) || name;
+    _syncLocalJoinedCommunityMembership(resolvedCommId, resolvedCommName, Boolean(res.is_joined));
     if (res.is_joined) {
       if (window.KandidObservability && typeof window.KandidObservability.captureEvent === 'function') {
         window.KandidObservability.captureEvent('community_joined', {
@@ -4195,6 +4227,7 @@ async function submitNewCommunity() {
         type: String(type || 'Interest')
       });
     }
+    _syncLocalJoinedCommunityMembership(res.community.id, res.community.name || name, true);
     closeCreateCommunityModal();
     playTactileFeedback('xp');
     showToast('Community "' + name + '" created! ✦ +50 XP');
@@ -10463,8 +10496,11 @@ function applyUserToYouScreen(u) {
     peopleDescEl.textContent = connCount > 0 ? (connCount + (connCount === 1 ? ' connection' : ' connections')) : 'People who matter.';
   }
   if (commDescEl) {
-    var jc = (u.joined_communities && u.joined_communities.length) || 0;
-    commDescEl.textContent = jc > 0 ? (jc + (jc === 1 ? ' community' : ' communities')) : 'Spaces you\'re part of.';
+    var rawJc = (typeof u.joined_communities_count === 'number')
+      ? u.joined_communities_count
+      : (Array.isArray(u.joined_communities) ? u.joined_communities.length : 0);
+    var jc = (typeof rawJc === 'number' && isFinite(rawJc) && rawJc > 0) ? Math.floor(rawJc) : 0;
+    commDescEl.textContent = jc + (jc === 1 ? ' community' : ' communities');
   }
 
   var bioText = cleanProfileText(u.bio);
@@ -13061,8 +13097,8 @@ window.submitFinalOnboarding = async function() {
     var emailVal = (emailInput && emailInput.value.trim()) || '';
     var userVal = (usernameInput && usernameInput.value.trim().replace('@', '')) || 'user';
     var passVal = (passwordInput && passwordInput.value.trim()) || '';
-    var campusVal = (state.onboardingSession && state.onboardingSession.campusName) || '';
-    var campusIdVal = (state.onboardingSession && state.onboardingSession.campusId) || '';
+    var campusVal = (state.onboardingSession && state.onboardingSession.campusName && state.onboardingSession.campusId !== 'none') ? state.onboardingSession.campusName.trim() : '';
+    var campusIdVal = (state.onboardingSession && state.onboardingSession.campusId && state.onboardingSession.campusId !== 'none') ? state.onboardingSession.campusId : '';
     var cityVal = (state.onboardingSession && state.onboardingSession.city) || '';
     var avatarVal = state.onboardAvatarData || '';
 
