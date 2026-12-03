@@ -1,8 +1,9 @@
 // test_for_you_feed_card_layout.js
 // Regression tests verifying that For You feed cards omit the community label
-// and its reserved row/space, move the post timestamp onto the author row beside
-// @username, and preserve ambient audio playback, reactions, Share, and
-// untouched layouts for Nearby / Live Pulse / Collective Memory / Community / Global.
+// and its reserved row/space, stack the post timestamp under @username beside the
+// avatar, keep the subtle divider above the footer, and preserve ambient audio
+// playback, reactions, Share, and untouched layouts for Nearby / Live Pulse /
+// Collective Memory / Community / Global.
 
 'use strict';
 
@@ -291,30 +292,45 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
     n.tag === 'div' &&
     n.classes.includes('justify-between') &&
     n.classes.includes('gap-2') &&
-    !n.classes.includes('border-t')
+    n.classes.includes('border-white/10')
   )[0];
-  check('For You card footer row exists without the divider', Boolean(footerRow && footerRow.children.length === 2));
+  check('For You card footer row sits below the subtle divider', Boolean(footerRow && footerRow.children.length === 2));
+  check('Footer divider keeps breathing room under the Ambient Sound card',
+    Boolean(footerRow &&
+      footerRow.classes.includes('border-t') &&
+      footerRow.classes.includes('mt-2.5') &&
+      footerRow.classes.includes('pt-3') &&
+      html.indexOf('3.0s · Ambient Sound') < html.indexOf('border-t border-white/10'))
+  );
 
   const authorArea = footerRow && footerRow.children[0];
-  check('Footer left author area groups author, separator and compact timestamp on one line',
+  check('Footer left author block stacks @handle above the timestamp beside the avatar',
     Boolean(authorArea &&
       authorArea.classes.includes('flex-1') &&
       authorArea.classes.includes('flex') &&
       authorArea.classes.includes('items-center') &&
-      authorArea.classes.includes('gap-1.5') &&
-      authorArea.children.length === 3)
+      authorArea.classes.includes('gap-2') &&
+      authorArea.children.length === 2 &&
+      env.collectText(authorArea).includes('@maya.lens'))
   );
-  check('Author area first child is avatar + @maya.lens profile link',
+  check('Author block is the profile link and keeps the avatar',
     Boolean(authorArea &&
-      String(authorArea.children[0].attrs.onclick || '').includes("openUserProfile('u-42')") &&
-      env.collectText(authorArea.children[0]).includes('@maya.lens'))
+      String(authorArea.attrs.onclick || '').includes("openUserProfile('u-42')") &&
+      authorArea.children[0].classes.includes('rounded-full') &&
+      authorArea.children[0].classes.includes('overflow-hidden') &&
+      env.collectText(authorArea.children[0]).trim().length > 0)
   );
-  check('Author area places a separator then the compact timestamp beside the username',
+  check('Author text column stacks the username above the compact timestamp',
     Boolean(authorArea &&
-      env.collectText(authorArea.children[1]).trim() === '·' &&
-      authorArea.children[2].classes.includes('moment-live-timestamp') &&
-      env.collectText(authorArea.children[2]) === '2h ago')
+      authorArea.children[1].classes.includes('flex-col') &&
+      authorArea.children[1].children.length === 2 &&
+      authorArea.children[1].children[0].classes.includes('truncate') &&
+      env.collectText(authorArea.children[1].children[0]) === '@maya.lens' &&
+      authorArea.children[1].children[1].classes.includes('moment-live-timestamp') &&
+      env.collectText(authorArea.children[1].children[1]) === '2h ago')
   );
+  check('Footer no longer uses the inline separator dot',
+    !html.includes('aria-hidden="true">·</span>'));
 
   const actionsArea = footerRow && footerRow.children[1];
   const actionsText = env.collectText(actionsArea);
@@ -362,13 +378,13 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
     n.tag === 'div' &&
     n.classes.includes('justify-between') &&
     n.classes.includes('gap-2') &&
-    !n.classes.includes('border-t')
+    n.classes.includes('border-white/10')
   )[0];
 
-  check('Fallback For You card hides default CENTRAL CAMPUS and places timestamp on author row',
+  check('Fallback For You card hides default CENTRAL CAMPUS and stacks the timestamp under the handle',
     !html.includes('CENTRAL CAMPUS') &&
     Boolean(detailsBox && detailsBox.children[0] && detailsBox.children[0].tag === 'p') &&
-    Boolean(footerRow && footerRow.children[0].children[2].classes.includes('moment-live-timestamp'))
+    Boolean(footerRow && footerRow.children[0].children[1].children[1].classes.includes('moment-live-timestamp'))
   );
 }
 
@@ -481,28 +497,31 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
       env.collectText(allTimestamps[0]) === '2h ago');
 
   const footerRow = env.findAllNodes(tree, (n) =>
-    n.tag === 'div' && n.classes.includes('justify-between') && n.classes.includes('gap-2') && !n.classes.includes('border-t')
+    n.tag === 'div' && n.classes.includes('justify-between') && n.classes.includes('gap-2') && n.classes.includes('border-white/10')
   )[0];
-  check('Nearby footer holds the author group and the action group',
-    Boolean(footerRow && footerRow.children.length === 2));
+  check('Nearby footer holds the author group and the action group below the divider',
+    Boolean(footerRow && footerRow.children.length === 2 && footerRow.classes.includes('border-t')));
 
   const authorArea = footerRow && footerRow.children[0];
   check('Nearby footer author group can shrink (min-w-0 flex-1) with a truncating handle',
     Boolean(authorArea &&
       authorArea.classes.includes('min-w-0') &&
       authorArea.classes.includes('flex-1') &&
-      authorArea.children[0].classes.includes('min-w-0') &&
-      authorArea.children[0].classes.includes('flex-1') &&
-      env.findAllNodes(authorArea.children[0], (n) => n.classes.includes('truncate')).length === 1));
+      env.findAllNodes(authorArea.children[1], (n) => n.classes.includes('truncate')).length === 1));
   check('Nearby footer action group is shrink-0 so Share stays visible at 360px',
     Boolean(footerRow && footerRow.children[1].classes.includes('shrink-0')));
-  check('Nearby footer shows @handle · compact timestamp on the left',
+  check('Nearby footer stacks @handle above the compact timestamp beside the avatar',
     Boolean(authorArea &&
-      authorArea.children.length === 3 &&
-      env.collectText(authorArea.children[0]).includes('@nearby.creator') &&
-      env.collectText(authorArea.children[1]).trim() === '·' &&
-      env.collectText(authorArea.children[2]) === '2h ago' &&
-      authorArea.children[2].classes.includes('moment-live-timestamp')));
+      authorArea.children.length === 2 &&
+      authorArea.children[1].classes.includes('flex-col') &&
+      env.collectText(authorArea.children[1].children[0]) === '@nearby.creator' &&
+      env.collectText(authorArea.children[1].children[1]) === '2h ago' &&
+      authorArea.children[1].children[1].classes.includes('moment-live-timestamp')));
+  check('Nearby footer divider keeps its spacing under the audio card',
+    Boolean(footerRow &&
+      footerRow.classes.includes('mt-2.5') &&
+      footerRow.classes.includes('pt-3') &&
+      html.indexOf('3.0s · Ambient Sound') < html.indexOf('border-t border-white/10')));
 
   const actionsArea = footerRow && footerRow.children[1];
   check('Nearby actions keep the collective pill, Share and reaction trigger',
