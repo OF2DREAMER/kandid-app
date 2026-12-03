@@ -502,7 +502,7 @@ function createEnv() {
     check("no divider row reserves space above the footer",
       html.indexOf("border-t border-zinc-900") === -1);
     check("author avatar present once",
-      html.split("w-6 h-6 shrink-0 rounded-full").length - 1 === 1);
+      html.split("w-6 h-6 shrink-0 rounded-full bg-zinc-800").length - 1 === 1);
     check("username present", html.indexOf("@tester") >= 0);
     check("author identity stacks the username over the compact timestamp",
       html.indexOf('<div class="min-w-0 flex flex-col leading-tight">') >= 0 &&
