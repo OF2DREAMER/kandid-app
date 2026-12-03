@@ -694,31 +694,31 @@
           </div>
 
           <!-- 2. Live Community Pulse ("HAPPENING NOW") -->
-          <div class="p-3.5 rounded-2xl border border-white/[.07] bg-zinc-950/80 shadow-xl space-y-3" id="communityPulseCard">
+          <div class="p-2.5 rounded-2xl border border-white/[.07] bg-zinc-950/80 shadow-xl space-y-2" id="communityPulseCard">
             <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2">
+              <div class="flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" id="communityPulseDot"></span>
-                <p class="font-mono-tag text-[9px] uppercase tracking-[.2em] text-amber-500 font-bold" id="communityPulseStatusLabel">HAPPENING NOW</p>
+                <p class="font-mono-tag text-[8px] uppercase tracking-[.2em] text-amber-500 font-bold" id="communityPulseStatusLabel">HAPPENING NOW</p>
               </div>
-              <span class="font-mono-tag text-[9px] text-zinc-400" id="communityActiveCount">4 people active</span>
+              <span class="font-mono-tag text-[8px] text-zinc-400" id="communityActiveCount">4 people active</span>
             </div>
 
             <div>
-              <h2 class="text-sm font-extrabold text-white" id="communityPulseTitle">Life is happening here.</h2>
-              <p class="text-[11px] text-zinc-400 mt-0.5" id="communityPulseSubtitle">A living layer of what's happening around here right now.</p>
+              <h2 class="text-xs font-extrabold text-white leading-tight" id="communityPulseTitle">Life is happening here.</h2>
+              <p class="text-[10px] text-zinc-400 mt-0.5 leading-tight" id="communityPulseSubtitle">A living layer of what's happening around here right now.</p>
             </div>
 
             <!-- Horizontal preview tiles with OPEN PULSE card -->
-            <div class="flex gap-2 overflow-x-auto no-scroll pt-1" id="communityPulsePreviewTiles">
-              <div class="w-16 h-20 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[10px]" onclick="openLivePulse()">
+            <div class="flex gap-1.5 overflow-x-auto no-scroll" id="communityPulsePreviewTiles">
+              <div class="w-12 h-14 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[8px]" onclick="openLivePulse()">
                 <span>PULSE</span>
               </div>
-              <div class="w-16 h-20 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[10px]" onclick="openLivePulse()">
+              <div class="w-12 h-14 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[8px]" onclick="openLivePulse()">
                 <span>LIVE</span>
               </div>
-              <div onclick="openLivePulse()" class="w-16 h-20 shrink-0 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-col items-center justify-center text-center cursor-pointer hover:bg-amber-500/20 active:scale-95 transition shadow-sm">
-                <span class="text-amber-400 text-xs font-bold font-mono-tag">OPEN</span>
-                <span class="text-[8px] text-amber-300 font-mono-tag font-bold">PULSE →</span>
+              <div onclick="openLivePulse()" class="w-12 h-14 shrink-0 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-col items-center justify-center text-center cursor-pointer hover:bg-amber-500/20 active:scale-95 transition shadow-sm">
+                <span class="text-amber-400 text-[10px] font-bold font-mono-tag">OPEN</span>
+                <span class="text-[7px] text-amber-300 font-mono-tag font-bold">PULSE →</span>
               </div>
             </div>
           </div>
