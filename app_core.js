@@ -5657,9 +5657,6 @@ function renderFeedCards(moments, container, options) {
     (explicitCircle === 'nearby' ||
       (explicitCircle === 'foryou' && containerId !== 'nearbyMomentsContainer'))
   );
-  // Nearby shares the compact chrome and footer but keeps its own location line:
-  // #60 requires Nearby to render a plain, non-clickable location header.
-  var isNearbyCard = (explicitCircle === 'nearby');
   var isPersonalFeedContext = Boolean(
     !options.communityContext &&
     !isCommunityContainer &&
@@ -5797,7 +5794,9 @@ function renderFeedCards(moments, container, options) {
       : 'flex items-center justify-between pt-2 border-t border-zinc-900';
     var timestampHtml = '<span class="text-[10px] text-zinc-500 font-mono-tag uppercase select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' + timeAgo + '</span>';
     var compactTimestampHtml = '<span class="text-[10px] text-zinc-500 select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(m.created_at || '') + '">' + cardTime + '</span>';
-    var metaBannerHtml = (isCompactCard && !isNearbyCard)
+    // Compact cards (For You and Nearby) drop the label row entirely, so Nearby
+    // no longer renders its location header or any community/space chrome.
+    var metaBannerHtml = isCompactCard
       ? ''
       : '<div class="flex items-center justify-between text-[10px] font-mono-tag select-none">' +
           (commTarget
