@@ -755,22 +755,35 @@ class TestCommunityArchitectureGaps(unittest.TestCase):
         self.assertEqual(status, 400)
 
         # Owner closes community
-        status, data = self._req(
-            "/api/community/close",
-            method="POST",
-            token=TOKEN_OWNER,
-            body={"community_id": "comm_priv_gap", "confirmation": "CLOSE", "reason": "End of semester"}
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue(data.get("success"))
+        try:
+            status, data = self._req(
+                "/api/community/close",
+                method="POST",
+                token=TOKEN_OWNER,
+                body={"community_id": "comm_priv_gap", "confirmation": "CLOSE", "reason": "End of semester"}
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(data.get("success"))
 
-        conn = server.get_db()
-        cur = conn.cursor()
-        cur.execute("SELECT status, moderation_status FROM communities WHERE id = 'comm_priv_gap'")
-        row = cur.fetchone()
-        conn.close()
-        self.assertEqual(row[0], "closed")
-        self.assertEqual(row[1], "archived")
+            conn = server.get_db()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT status, moderation_status FROM communities WHERE id = 'comm_priv_gap'")
+                row = cur.fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(row[0], "closed")
+            self.assertEqual(row[1], "archived")
+        finally:
+            # Restore comm_priv_gap for subsequent tests in this shared class fixture
+            conn = server.get_db()
+            try:
+                conn.cursor().execute(
+                    "UPDATE communities SET status = 'active', moderation_status = 'active' WHERE id = 'comm_priv_gap'"
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
     def test_safe_account_deletion_blocks_if_active_owner(self):
         # u_owner_gap owns active community comm_pub_gap which has other members

@@ -1063,6 +1063,317 @@ vm.runInContext(code, ctx);
         self.assertEqual(me_a["user"]["joined_communities_count"], 0)
         self.assertEqual(self._render_profile_card_text(me_a["user"]), "0 communities")
 
+    def _assert_no_hidden_leak(self, payload, secret_markers):
+        serialized = json.dumps(payload).lower()
+        for marker in secret_markers:
+            self.assertNotIn(marker.lower(), serialized)
+
+    def test_15_join_request_blocks_closed_archived_and_moderated_without_mutations(self):
+        tok_owner = self._seed_user("u_jr_own", "jrown", campus="Standalone", is_creator=1)
+        tok_user1 = self._seed_user("u_jr_u1", "jru1", campus="North City University")
+        tok_susp = self._seed_user("u_jr_susp", "jrsusp", campus="Standalone")
+
+        conn = self._db()
+        specs = [
+            ("c_jr_act", "Private Active Space JR", "active", "active"),
+            ("c_jr_closed", "Private Closed Space JR", " Closed ", "active"),
+            ("c_jr_arch", "Private Archived Space JR", "active", " ARCHIVED "),
+            ("c_jr_hidden", "Secret Hidden Space JR", "active", " hidden "),
+            ("c_jr_removed", "Secret Removed Space JR", "active", "REMOVED"),
+            ("c_jr_susp", "Secret Suspended Space JR", "active", " SUSPENDED "),
+        ]
+        try:
+            for cid, cname, st_val, mod_val in specs:
+                conn.execute(
+                    """INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, visibility, members_count, status, moderation_status)
+                       VALUES (?, ?, 'Interest', 'Private JR space', 'Bengaluru', 'u_jr_own', 'jrown', 'private', 1, ?, ?)""",
+                    (cid, cname, st_val, mod_val),
+                )
+                conn.execute(
+                    "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, 'u_jr_own', 'owner', 'active')",
+                    (cid,),
+                )
+                conn.execute(
+                    """INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, expires_at, max_uses, accepted_count, status)
+                       VALUES (?, ?, 'u_jr_own', ?, '2099-01-01T00:00:00Z', 5, 0, 'active')""",
+                    (f"inv_{cid}", f"CODE_{cid}", cid),
+                )
+            # Inactive ('left') membership row on closed space must NOT be reactivated or changed
+            conn.execute(
+                "INSERT INTO community_members (community_id, user_id, role, status) VALUES ('c_jr_closed', 'u_jr_u1', 'member', 'left')"
+            )
+            # User-specific suspension for u_jr_susp ONLY on active c_jr_act
+            conn.execute(
+                "INSERT INTO community_suspensions (id, community_id, user_id, reason) VALUES ('susp_jr_u', 'c_jr_act', 'u_jr_susp', 'user susp')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        blocked = [
+            ("c_jr_closed", 403, "COMMUNITY_CLOSED", ()),
+            ("c_jr_arch", 403, "COMMUNITY_CLOSED", ()),
+            ("c_jr_hidden", 404, "COMMUNITY_NOT_FOUND", ("Secret Hidden Space JR", "private")),
+            ("c_jr_removed", 404, "COMMUNITY_NOT_FOUND", ("Secret Removed Space JR", "private")),
+            ("c_jr_susp", 404, "COMMUNITY_NOT_FOUND", ("Secret Suspended Space JR", "private")),
+        ]
+        for cid, exp_st, exp_code, leak_markers in blocked:
+            for body_extra in ({}, {"invite_code": f"CODE_{cid}"}):
+                payload = {"community_id": cid}
+                payload.update(body_extra)
+                st, res = self._req("/api/community/join-request", method="POST", token=tok_user1, body=payload)
+                self.assertEqual(st, exp_st, f"{cid} got {st}: {res}")
+                self.assertFalse(res.get("success", True))
+                self.assertEqual(res.get("code"), exp_code)
+                if leak_markers:
+                    self._assert_no_hidden_leak(res, leak_markers)
+
+                conn = self._db()
+                req_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM community_join_requests WHERE community_id = ? AND user_id = 'u_jr_u1'", (cid,)
+                ).fetchone()[0]
+                inv_used = conn.execute(
+                    "SELECT accepted_count FROM community_invites WHERE id = ?", (f"inv_{cid}",)
+                ).fetchone()[0]
+                act_mem = conn.execute(
+                    "SELECT COUNT(*) FROM community_members WHERE community_id = ? AND user_id = 'u_jr_u1' AND (status IS NULL OR status = 'active')", (cid,)
+                ).fetchone()[0]
+                conn.close()
+                self.assertEqual(req_cnt, 0)
+                self.assertEqual(inv_used, 0)
+                self.assertEqual(act_mem, 0)
+
+        # Suspended user u_jr_susp is rejected on active c_jr_act, while unrelated u_jr_u1 succeeds
+        st_sp, res_sp = self._req("/api/community/join-request", method="POST", token=tok_susp, body={"community_id": "c_jr_act"})
+        self.assertEqual(st_sp, 403)
+        self.assertEqual(res_sp.get("code"), "COMMUNITY_SUSPENDED")
+
+        st_ok, res_ok = self._req(
+            "/api/community/join-request", method="POST", token=tok_user1,
+            body={"community_id": "c_jr_act", "invite_code": "CODE_c_jr_act"}
+        )
+        self.assertEqual(st_ok, 201)
+        self.assertEqual(res_ok.get("status"), "pending")
+
+    def test_16_join_request_review_blocks_closed_archived_and_moderated_without_mutations(self):
+        tok_owner = self._seed_user("u_rev_own", "revown", campus="Standalone", is_creator=1)
+        tok_outsider = self._seed_user("u_rev_out", "revout", campus="Standalone")
+        tok_cand = self._seed_user("u_rev_cand", "revcand", campus="North City University")
+
+        conn = self._db()
+        specs = [
+            ("c_rv_act", "Review Active Hub", "active", "active"),
+            ("c_rv_closed", "Review Closed Hub", " Closed ", "active"),
+            ("c_rv_arch", "Review Archived Hub", "active", " ARCHIVED "),
+            ("c_rv_hidden", "Secret Hidden Review", "active", " hidden "),
+            ("c_rv_removed", "Secret Removed Review", "active", "REMOVED"),
+            ("c_rv_susp", "Secret Suspended Review", "active", " suspended "),
+        ]
+        try:
+            for cid, cname, st_val, mod_val in specs:
+                conn.execute(
+                    """INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, visibility, members_count, status, moderation_status)
+                       VALUES (?, ?, 'Interest', 'Private RV space', 'Bengaluru', 'u_rev_own', 'revown', 'private', 1, ?, ?)""",
+                    (cid, cname, st_val, mod_val),
+                )
+                conn.execute(
+                    "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, 'u_rev_own', 'owner', 'active')",
+                    (cid,),
+                )
+                conn.execute(
+                    """INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, expires_at, max_uses, accepted_count, status)
+                       VALUES (?, ?, 'u_rev_own', ?, '2099-01-01T00:00:00Z', 1, 0, 'active')""",
+                    (f"inv_{cid}", f"RVCODE_{cid}", cid),
+                )
+                conn.execute(
+                    """INSERT INTO community_join_requests (id, community_id, user_id, status, invite_code, created_at)
+                       VALUES (?, ?, 'u_rev_cand', 'pending', ?, CURRENT_TIMESTAMP)""",
+                    (f"req_{cid}", cid, f"RVCODE_{cid}"),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Unauthorized outsider still gets 403 FORBIDDEN on active/closed; 404 on hidden/removed/suspended
+        st_auth_cl, res_auth_cl = self._req(
+            "/api/community/join-requests/review", method="POST", token=tok_outsider,
+            body={"community_id": "c_rv_closed", "request_id": "req_c_rv_closed", "action": "approve"}
+        )
+        self.assertEqual(st_auth_cl, 403)
+        self.assertEqual(res_auth_cl.get("code"), "FORBIDDEN")
+
+        blocked = [
+            ("c_rv_closed", 403, "COMMUNITY_CLOSED", ()),
+            ("c_rv_arch", 403, "COMMUNITY_CLOSED", ()),
+            ("c_rv_hidden", 404, "COMMUNITY_NOT_FOUND", ("Secret Hidden Review",)),
+            ("c_rv_removed", 404, "COMMUNITY_NOT_FOUND", ("Secret Removed Review",)),
+            ("c_rv_susp", 404, "COMMUNITY_NOT_FOUND", ("Secret Suspended Review",)),
+        ]
+        for cid, exp_st, exp_code, leak_markers in blocked:
+            st, res = self._req(
+                "/api/community/join-requests/review", method="POST", token=tok_owner,
+                body={"community_id": cid, "request_id": f"req_{cid}", "action": "approve"}
+            )
+            self.assertEqual(st, exp_st, f"{cid} got {st}: {res}")
+            self.assertFalse(res.get("success", True))
+            self.assertEqual(res.get("code"), exp_code)
+            if leak_markers:
+                self._assert_no_hidden_leak(res, leak_markers)
+
+            conn = self._db()
+            req_row = conn.execute("SELECT status, reviewed_by FROM community_join_requests WHERE id = ?", (f"req_{cid}",)).fetchone()
+            inv_row = conn.execute("SELECT accepted_count FROM community_invites WHERE id = ?", (f"inv_{cid}",)).fetchone()
+            mem_cnt = conn.execute("SELECT COUNT(*) FROM community_members WHERE community_id = ? AND user_id = 'u_rev_cand'", (cid,)).fetchone()[0]
+            notif_cnt = conn.execute("SELECT COUNT(*) FROM notifications WHERE user_id = 'u_rev_cand'").fetchone()[0]
+            evt_cnt = conn.execute("SELECT COUNT(*) FROM community_invite_events WHERE invite_id = ?", (f"inv_{cid}",)).fetchone()[0]
+            aud_cnt = conn.execute("SELECT COUNT(*) FROM moderation_audit_log WHERE community_id = ?", (cid,)).fetchone()[0]
+            comm_mcnt = conn.execute("SELECT members_count FROM communities WHERE id = ?", (cid,)).fetchone()[0]
+            conn.close()
+
+            self.assertEqual(req_row["status"], "pending")
+            self.assertEqual(req_row["reviewed_by"] or "", "")
+            self.assertEqual(inv_row["accepted_count"], 0)
+            self.assertEqual(mem_cnt, 0)
+            self.assertEqual(notif_cnt, 0)
+            self.assertEqual(evt_cnt, 0)
+            self.assertEqual(aud_cnt, 0)
+            self.assertEqual(comm_mcnt, 1)
+
+        # Active community approval succeeds & updates membership, invite accepted_count, notification, and Profile count
+        st_ok, res_ok = self._req(
+            "/api/community/join-requests/review", method="POST", token=tok_owner,
+            body={"community_id": "c_rv_act", "request_id": "req_c_rv_act", "action": "approve"}
+        )
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(res_ok.get("success"))
+
+        # Re-reviewing already-approved request returns 409 REQUEST_ALREADY_REVIEWED
+        st_dup, res_dup = self._req(
+            "/api/community/join-requests/review", method="POST", token=tok_owner,
+            body={"community_id": "c_rv_act", "request_id": "req_c_rv_act", "action": "approve"}
+        )
+        self.assertEqual(st_dup, 409)
+        self.assertEqual(res_dup.get("code"), "REQUEST_ALREADY_REVIEWED")
+
+        _, me_cand = self._req("/api/me", token=tok_cand)
+        self.assertEqual(me_cand["user"]["joined_communities_count"], 1)
+        self.assertEqual([c["id"] for c in me_cand["user"]["joined_communities"]], ["c_rv_act"])
+        self.assertEqual(self._render_profile_card_text(me_cand["user"]), "1 community")
+
+    def test_17_invite_accept_blocks_closed_archived_and_moderated_without_mutations(self):
+        self._seed_user("u_ia_inviter", "iainviter", campus="Standalone", is_creator=1)
+        tok_user1 = self._seed_user("u_ia_u1", "iau1", campus="North City University")
+        tok_susp = self._seed_user("u_ia_susp", "iasusp", campus="Standalone")
+
+        conn = self._db()
+        specs = [
+            ("c_ia_act", "Invite Accept Active", "active", "active"),
+            ("c_ia_closed", "Invite Accept Closed", " Closed ", "active"),
+            ("c_ia_arch", "Invite Accept Archived", "active", " ARCHIVED "),
+            ("c_ia_hidden", "Secret Hidden Accept", "active", " hidden "),
+            ("c_ia_removed", "Secret Removed Accept", "active", "REMOVED"),
+            ("c_ia_susp", "Secret Suspended Accept", "active", " SUSPENDED "),
+        ]
+        try:
+            for cid, cname, st_val, mod_val in specs:
+                conn.execute(
+                    """INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, visibility, members_count, status, moderation_status)
+                       VALUES (?, ?, 'Interest', 'Invite accept test', 'Bengaluru', 'u_ia_inviter', 'iainviter', 'public', 1, ?, ?)""",
+                    (cid, cname, st_val, mod_val),
+                )
+                conn.execute(
+                    "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, 'u_ia_inviter', 'owner', 'active')",
+                    (cid,),
+                )
+                conn.execute(
+                    """INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, expires_at, max_uses, accepted_count, status)
+                       VALUES (?, ?, 'u_ia_inviter', ?, '2099-01-01T00:00:00Z', 5, 0, 'active')""",
+                    (f"inv_{cid}", f"IA_{cid.upper()}", cid),
+                )
+            # Expired invite on active & closed communities must still reject with INVITE_EXPIRED
+            conn.execute(
+                """INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, expires_at, max_uses, accepted_count, status)
+                   VALUES ('inv_ia_exp_act', 'IA_EXPIRED_ACT', 'u_ia_inviter', 'c_ia_act', '2020-01-01T00:00:00Z', 5, 0, 'active')"""
+            )
+            conn.execute(
+                """INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, expires_at, max_uses, accepted_count, status)
+                   VALUES ('inv_ia_exp_cl', 'IA_EXPIRED_CL', 'u_ia_inviter', 'c_ia_closed', '2020-01-01T00:00:00Z', 5, 0, 'active')"""
+            )
+            # User-specific suspension for u_ia_susp ONLY on active c_ia_act
+            conn.execute(
+                "INSERT INTO community_suspensions (id, community_id, user_id, reason) VALUES ('susp_ia_u', 'c_ia_act', 'u_ia_susp', 'user susp')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        blocked = [
+            ("c_ia_closed", 403, "COMMUNITY_CLOSED", ()),
+            ("c_ia_arch", 403, "COMMUNITY_CLOSED", ()),
+            ("c_ia_hidden", 404, "COMMUNITY_NOT_FOUND", ("Secret Hidden Accept",)),
+            ("c_ia_removed", 404, "COMMUNITY_NOT_FOUND", ("Secret Removed Accept",)),
+            ("c_ia_susp", 404, "COMMUNITY_NOT_FOUND", ("Secret Suspended Accept",)),
+        ]
+        for cid, exp_st, exp_code, leak_markers in blocked:
+            code = f"IA_{cid.upper()}"
+            st, res = self._req("/api/invite/accept", method="POST", token=tok_user1, body={"invite_code": code})
+            self.assertEqual(st, exp_st, f"{cid} got {st}: {res}")
+            self.assertFalse(res.get("success", True))
+            self.assertEqual(res.get("code"), exp_code)
+            if leak_markers:
+                self._assert_no_hidden_leak(res, leak_markers)
+
+            conn = self._db()
+            inv_cnt = conn.execute("SELECT accepted_count FROM community_invites WHERE invite_code = ?", (code,)).fetchone()[0]
+            mem_cnt = conn.execute("SELECT COUNT(*) FROM community_members WHERE community_id = ? AND user_id = 'u_ia_u1'", (cid,)).fetchone()[0]
+            evt_cnt = conn.execute("SELECT COUNT(*) FROM community_invite_events WHERE invite_code = ?", (code,)).fetchone()[0]
+            notif_cnt = conn.execute("SELECT COUNT(*) FROM notifications WHERE user_id = 'u_ia_inviter'").fetchone()[0]
+            comm_mcnt = conn.execute("SELECT members_count FROM communities WHERE id = ?", (cid,)).fetchone()[0]
+            conn.close()
+
+            self.assertEqual(inv_cnt, 0)
+            self.assertEqual(mem_cnt, 0)
+            self.assertEqual(evt_cnt, 0)
+            self.assertEqual(notif_cnt, 0)
+            self.assertEqual(comm_mcnt, 1)
+
+        # Expired & invalid invites remain rejected
+        for bad_code, exp_st, exp_code in (
+            ("IA_EXPIRED_ACT", 400, "INVITE_EXPIRED"),
+            ("IA_EXPIRED_CL", 400, "INVITE_EXPIRED"),
+            ("DOES_NOT_EXIST_99", 404, None),
+        ):
+            st_b, res_b = self._req("/api/invite/accept", method="POST", token=tok_user1, body={"invite_code": bad_code})
+            self.assertEqual(st_b, exp_st)
+            if exp_code:
+                self.assertEqual(res_b.get("code"), exp_code)
+
+        # User-specific suspension blocks u_ia_susp on active c_ia_act without blocking unrelated u_ia_u1
+        st_sp, res_sp = self._req("/api/invite/accept", method="POST", token=tok_susp, body={"invite_code": "IA_C_IA_ACT"})
+        self.assertEqual(st_sp, 403)
+        self.assertEqual(res_sp.get("code"), "COMMUNITY_SUSPENDED")
+
+        _, me_before = self._req("/api/me", token=tok_user1)
+        self.assertEqual(me_before["user"]["joined_communities_count"], 0)
+        self.assertEqual(self._render_profile_card_text(me_before["user"]), "0 communities")
+
+        st_ok, res_ok = self._req("/api/invite/accept", method="POST", token=tok_user1, body={"invite_code": "IA_C_IA_ACT"})
+        self.assertEqual(st_ok, 200)
+        self.assertTrue(res_ok.get("success"))
+        self.assertEqual(res_ok.get("community_id"), "c_ia_act")
+
+        conn = self._db()
+        inv_after = conn.execute("SELECT accepted_count FROM community_invites WHERE invite_code = 'IA_C_IA_ACT'").fetchone()[0]
+        notif_after = conn.execute("SELECT COUNT(*) FROM notifications WHERE user_id = 'u_ia_inviter'").fetchone()[0]
+        conn.close()
+        self.assertEqual(inv_after, 1)
+        self.assertEqual(notif_after, 1)
+
+        _, me_after = self._req("/api/me", token=tok_user1)
+        self.assertEqual(me_after["user"]["joined_communities_count"], 1)
+        self.assertEqual([c["id"] for c in me_after["user"]["joined_communities"]], ["c_ia_act"])
+        self.assertEqual(self._render_profile_card_text(me_after["user"]), "1 community")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

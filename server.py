@@ -453,6 +453,23 @@ def get_user_community_role(community_id, user_id, cursor):
         return "member"
     return None
 
+def _community_join_block_error(comm, include_closed=True):
+    """Return (status_code, payload) when community status or moderation blocks joining/access."""
+    if not comm:
+        return 404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"}
+    comm_dict = dict(comm) if not isinstance(comm, dict) else comm
+    comm_status = (comm_dict.get("status") or "").strip().lower()
+    comm_mod_status = (comm_dict.get("moderation_status") or "").strip().lower()
+    if comm_mod_status in ("hidden", "removed", "suspended"):
+        return 404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"}
+    if include_closed and (comm_status == "closed" or comm_mod_status == "archived"):
+        return 403, {
+            "success": False,
+            "error": "This community is closed or archived and no longer accepts new members.",
+            "code": "COMMUNITY_CLOSED",
+        }
+    return None
+
 def validate_drop_ownership(drop_id, user_id, cursor):
     drop_row = validate_drop_existence(drop_id, cursor)
     if not drop_row:
@@ -13856,12 +13873,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
             
             comm_dict = dict(comm)
-            comm_status = (comm_dict.get("status") or "").strip().lower()
-            comm_mod_status = (comm_dict.get("moderation_status") or "").strip().lower()
-
-            if comm_mod_status in ("hidden", "removed", "suspended"):
+            vis_err = _community_join_block_error(comm_dict, include_closed=False)
+            if vis_err:
                 conn.close()
-                return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
+                return self.send_json(*vis_err)
 
             # 1. Check if user is suspended from this community
             cursor.execute("""
@@ -13888,13 +13903,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(200, {"success": True, "is_joined": False, "joined": False})
             else:
-                if comm_status == "closed" or comm_mod_status == "archived":
+                block_err = _community_join_block_error(comm_dict)
+                if block_err:
                     conn.close()
-                    return self.send_json(403, {
-                        "success": False,
-                        "error": "This community is closed or archived and no longer accepts new members.",
-                        "code": "COMMUNITY_CLOSED"
-                    })
+                    return self.send_json(*block_err)
                 # 2. Private Community Authorization Check
                 comm_vis = (comm_dict.get("visibility") or "public").lower()
                 is_creator = bool(comm_dict.get("creator_id") and comm_dict["creator_id"] == user["id"])
@@ -14344,8 +14356,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
             comm = dict(comm_row)
             actual_cid = comm["id"]
 
-            # Suspension check
-            cursor.execute("SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ?", (user["id"], actual_cid))
+            block_err = _community_join_block_error(comm)
+            if block_err:
+                conn.close()
+                return self.send_json(*block_err)
+
+            # Suspension check (user-specific)
+            cursor.execute(
+                "SELECT 1 FROM community_suspensions WHERE user_id = ? AND (community_id = ? OR LOWER(community_id) = LOWER(?))",
+                (user["id"], actual_cid, comm.get("name") or "")
+            )
             if cursor.fetchone():
                 conn.close()
                 return self.send_json(403, {"error": "You are suspended from this community.", "code": "COMMUNITY_SUSPENDED", "success": False})
@@ -14410,6 +14430,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 ON CONFLICT(community_id, user_id) DO UPDATE SET status = 'pending', invite_code = excluded.invite_code, reviewed_by = '', reviewed_at = NULL, created_at = CURRENT_TIMESTAMP
             """, (req_id, actual_cid, user["id"], invite_code))
 
+            # Re-verify moderation/closure inside open write transaction before commit
+            cursor.execute("SELECT status, moderation_status FROM communities WHERE id = ?", (actual_cid,))
+            live_comm = cursor.fetchone()
+            live_err = _community_join_block_error(live_comm)
+            if live_err:
+                conn.rollback()
+                conn.close()
+                return self.send_json(*live_err)
+
             conn.commit()
             conn.close()
 
@@ -14444,6 +14473,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
             comm = dict(comm_row)
             actual_cid = comm["id"]
 
+            vis_err = _community_join_block_error(comm, include_closed=False)
+            if vis_err:
+                conn.close()
+                return self.send_json(*vis_err)
+
             caller_role = get_user_community_role(actual_cid, user["id"], cursor)
             if caller_role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
                 conn.close()
@@ -14472,19 +14506,48 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "success": False
                 })
 
+            if action == "approve":
+                block_err = _community_join_block_error(comm)
+                if block_err:
+                    conn.close()
+                    return self.send_json(*block_err)
+
             new_status = "approved" if action == "approve" else "rejected"
 
             # Concurrency-safe atomic state transition:
-            # Conditional UPDATE only succeeds if status is still 'pending'
-            cursor.execute("""
-                UPDATE community_join_requests
-                SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND community_id = ? AND status = 'pending'
-            """, (new_status, user["id"], req["id"], actual_cid))
+            # Conditional UPDATE only succeeds if status is still 'pending' AND community remains eligible.
+            if action == "approve":
+                cursor.execute("""
+                    UPDATE community_join_requests
+                    SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND community_id = ? AND status = 'pending'
+                      AND EXISTS (
+                          SELECT 1 FROM communities c
+                          WHERE c.id = ?
+                            AND (c.status IS NULL OR LOWER(TRIM(c.status)) != 'closed')
+                            AND (c.moderation_status IS NULL OR LOWER(TRIM(c.moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
+                      )
+                """, (new_status, user["id"], req["id"], actual_cid, actual_cid))
+            else:
+                cursor.execute("""
+                    UPDATE community_join_requests
+                    SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND community_id = ? AND status = 'pending'
+                      AND EXISTS (
+                          SELECT 1 FROM communities c
+                          WHERE c.id = ?
+                            AND (c.moderation_status IS NULL OR LOWER(TRIM(c.moderation_status)) NOT IN ('hidden', 'removed', 'suspended'))
+                      )
+                """, (new_status, user["id"], req["id"], actual_cid, actual_cid))
 
             if cursor.rowcount == 0:
+                cursor.execute("SELECT status, moderation_status FROM communities WHERE id = ?", (actual_cid,))
+                live_comm = cursor.fetchone()
+                live_err = _community_join_block_error(live_comm, include_closed=(action == "approve"))
                 conn.rollback()
                 conn.close()
+                if live_err:
+                    return self.send_json(*live_err)
                 return self.send_json(409, {
                     "error": "REQUEST_ALREADY_REVIEWED",
                     "code": "REQUEST_ALREADY_REVIEWED",
@@ -14523,11 +14586,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 """, (actual_cid, req_uid))
                 cursor.execute("UPDATE communities SET members_count = (SELECT COUNT(*) FROM community_members WHERE community_id = ? AND status = 'active') WHERE id = ?", (actual_cid, actual_cid))
 
-                if req_inv_code:
-                    cursor.execute("SELECT id FROM community_invites WHERE invite_code = ?", (req_inv_code,))
-                    inv_match = cursor.fetchone()
-                    if inv_match:
-                        track_invite_event(conn, inv_match["id"], req_inv_code, "community_joined", req_uid)
+                # Re-verify live community eligibility BEFORE emitting notifications or committing invite events
+                cursor.execute("SELECT status, moderation_status FROM communities WHERE id = ?", (actual_cid,))
+                live_comm_post = cursor.fetchone()
+                live_err_post = _community_join_block_error(live_comm_post)
+                if live_err_post:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(*live_err_post)
 
                 # Send acceptance notification
                 notif_id = "notif_" + secrets.token_hex(6)
@@ -14535,6 +14601,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     INSERT INTO notifications (id, user_id, title, body, type, is_read, created_at)
                     VALUES (?, ?, ?, ?, 'community', 0, CURRENT_TIMESTAMP)
                 """, (notif_id, req_uid, "Join Request Approved", f"Your request to join {comm.get('name', 'the community')} has been approved!"))
+
+                if req_inv_code:
+                    cursor.execute("SELECT id FROM community_invites WHERE invite_code = ?", (req_inv_code,))
+                    inv_match = cursor.fetchone()
+                    if inv_match:
+                        track_invite_event(conn, inv_match["id"], req_inv_code, "community_joined", req_uid)
 
             # Audit log
             audit_id = "aud_" + secrets.token_hex(6)
@@ -18131,6 +18203,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             invite = dict(inv_row)
 
+            # Check target community exists and is not hidden/removed/suspended before leaking invite/membership state
+            cursor.execute("SELECT * FROM communities WHERE id = ?", (invite["community_id"],))
+            comm_row = cursor.fetchone()
+            if not comm_row:
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Target community does not exist", "code": "COMMUNITY_NOT_FOUND"})
+
+            community = dict(comm_row)
+            vis_err = _community_join_block_error(community, include_closed=False)
+            if vis_err:
+                conn.close()
+                return self.send_json(*vis_err)
+
             # Check status & expiry
             if invite.get("status") != "active":
                 conn.close()
@@ -18158,14 +18243,20 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "Cannot join via this invite due to block restrictions", "code": "BLOCKED"})
 
-            # Suspension protection in community
+            # Suspension protection in community (user-specific)
             cursor.execute("""
                 SELECT 1 FROM community_suspensions
-                WHERE user_id = ? AND community_id = ?
-            """, (user["id"], invite["community_id"]))
+                WHERE user_id = ? AND (community_id = ? OR LOWER(community_id) = LOWER(?))
+            """, (user["id"], invite["community_id"], community.get("name") or ""))
             if cursor.fetchone():
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "You are suspended from joining this community", "code": "COMMUNITY_SUSPENDED"})
+
+            # Reject closed/archived communities before membership checks or invite consumption
+            block_err = _community_join_block_error(community)
+            if block_err:
+                conn.close()
+                return self.send_json(*block_err)
 
             # Check existing membership
             cursor.execute("SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ?", (invite["community_id"], user["id"]))
@@ -18178,23 +18269,26 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "message": "You are already a member of this community"
                 })
 
-            # Check if community exists
-            cursor.execute("SELECT * FROM communities WHERE id = ?", (invite["community_id"],))
-            comm_row = cursor.fetchone()
-            if not comm_row:
-                conn.close()
-                return self.send_json(404, {"success": False, "error": "Target community does not exist"})
-            
-            community = dict(comm_row)
-
-            # Atomic increment with conditional guard
+            # Atomic increment with conditional guard ensuring invite AND community remain eligible
             cursor.execute("""
                 UPDATE community_invites
                 SET accepted_count = accepted_count + 1
                 WHERE id = ? AND accepted_count < max_uses AND status = 'active'
-            """, (invite["id"],))
+                  AND EXISTS (
+                      SELECT 1 FROM communities c
+                      WHERE c.id = ?
+                        AND (c.status IS NULL OR LOWER(TRIM(c.status)) != 'closed')
+                        AND (c.moderation_status IS NULL OR LOWER(TRIM(c.moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
+                  )
+            """, (invite["id"], invite["community_id"]))
             if cursor.rowcount == 0:
+                cursor.execute("SELECT status, moderation_status FROM communities WHERE id = ?", (invite["community_id"],))
+                live_comm = cursor.fetchone()
+                live_err = _community_join_block_error(live_comm)
+                conn.rollback()
                 conn.close()
+                if live_err:
+                    return self.send_json(*live_err)
                 return self.send_json(400, {"success": False, "error": "Invite has reached maximum usage limit", "code": "INVITE_MAX_USES"})
 
             # Add member
@@ -18211,10 +18305,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 WHERE id = ?
             """, (invite["community_id"], invite["community_id"]))
 
-            # Record event
-            track_invite_event(conn, invite["id"], invite["invite_code"], "community_joined", user["id"])
-            if invite.get("cluster_id"):
-                record_viral_graph_event(conn, "CONTEXTUAL_INVITE_ACCEPTED", user["id"], target_user_id=invite["inviter_user_id"], cluster_id=invite["cluster_id"], community_id=invite.get("community_id", ""), invite_id=invite["id"])
+            # Re-verify live community eligibility inside open transaction before committing helper events/notifications
+            cursor.execute("SELECT status, moderation_status FROM communities WHERE id = ?", (invite["community_id"],))
+            live_comm_post = cursor.fetchone()
+            live_err_post = _community_join_block_error(live_comm_post)
+            if live_err_post:
+                conn.rollback()
+                conn.close()
+                return self.send_json(*live_err_post)
 
             # Send notification to inviter
             notif_id = f"notif_{uuid.uuid4().hex[:12]}"
@@ -18223,6 +18321,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 INSERT INTO notifications (id, user_id, title, body, type, is_read, created_at)
                 VALUES (?, ?, 'New Community Member', ?, 'moment', 0, ?)
             """, (notif_id, invite["inviter_user_id"], f"{joiner_name} joined {community['name']} through your invite.", joined_at))
+
+            # Record events (track_invite_event / record_viral_graph_event commit on conn)
+            track_invite_event(conn, invite["id"], invite["invite_code"], "community_joined", user["id"])
+            if invite.get("cluster_id"):
+                record_viral_graph_event(conn, "CONTEXTUAL_INVITE_ACCEPTED", user["id"], target_user_id=invite["inviter_user_id"], cluster_id=invite["cluster_id"], community_id=invite.get("community_id", ""), invite_id=invite["id"])
 
             conn.commit()
             conn.close()
