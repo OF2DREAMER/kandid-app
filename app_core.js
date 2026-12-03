@@ -5505,21 +5505,43 @@ function formatTimeAgoClean(createdStr) {
 }
 window.formatTimeAgoClean = formatTimeAgoClean;
 
+// Normalise a timestamp's zone designator before parsing. PostgreSQL returns
+// timestamptz as text with a two-digit offset ("2026-11-15 04:24:07.141077+00"),
+// which V8 rejects as an Invalid Date: the offset hour has no minutes. Left
+// unhandled, every production card aged to "just now" forever. Only the offset
+// text is rewritten, so the instant, the fractional seconds and every already
+// valid notation keep their exact meaning.
+function normalizeMomentTimestampZone(createdStr) {
+    var str = String(createdStr).trim();
+    if (!str) return '';
+    if (str.indexOf(' ') !== -1 && str.indexOf('T') === -1) {
+        str = str.replace(' ', 'T');
+    }
+    if (/[zZ]$/.test(str)) return str;              // already UTC
+    if (/[+-]\d{2}:\d{2}$/.test(str)) return str;    // already an ISO offset
+    // A trailing sign/digits block is only a zone when a time component
+    // precedes it, so the date's own dashes are never read as an offset.
+    if (!/\d{2}:\d{2}/.test(str)) return str + 'Z';
+    if (/[+-]\d{4}$/.test(str)) {
+        return str.replace(/([+-])(\d{2})(\d{2})$/, '$1$2:$3'); // +0530 -> +05:30
+    }
+    if (/[+-]\d{2}$/.test(str)) {
+        return str.replace(/([+-]\d{2})$/, '$1:00');             // +00/+05 -> +00:00/+05:00
+    }
+    return str + 'Z';                               // naive UTC (SQLite)
+}
+
 // Single tolerant parser for every server timestamp. The API sends naive UTC
-// strings ("2026-12-03 05:53:05") and ISO-8601 values with an explicit offset;
+// strings ("2026-12-03 05:53:05"), PostgreSQL's two-digit offset text
+// ("2026-12-03 05:53:05.123456+00") and ISO-8601 values with an explicit offset;
 // a value without a zone designator is UTC, so it is parsed as UTC instead of
 // being reinterpreted in the visitor's local time zone. Unusable input returns
 // null and can never age a card.
 function parseMomentTimestamp(createdStr) {
     if (createdStr === null || createdStr === undefined) return null;
     try {
-        var str = String(createdStr).trim();
+        var str = normalizeMomentTimestampZone(createdStr);
         if (!str) return null;
-        if (str.indexOf(' ') !== -1 && str.indexOf('T') === -1) {
-            str = str.replace(' ', 'T');
-        }
-        var hasZone = /[zZ]$/.test(str) || /[+-]\d{2}:?\d{2}$/.test(str);
-        if (!hasZone) str += 'Z';
         var dt = new Date(str);
         if (isNaN(dt.getTime())) return null;
         return dt;
