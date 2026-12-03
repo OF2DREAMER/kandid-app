@@ -1778,7 +1778,7 @@ function renderCommunityPulseWidget(pulseData) {
   }
   if (pulseLabel) {
     pulseLabel.textContent = 'HAPPENING NOW';
-    pulseLabel.className = 'font-mono-tag text-[9px] uppercase tracking-[.2em] text-amber-500 font-bold';
+    pulseLabel.className = 'font-mono-tag text-[8px] uppercase tracking-[.2em] text-amber-500 font-bold';
   }
   if (activeCountEl) {
     activeCountEl.textContent = hasLive
@@ -1792,7 +1792,7 @@ function renderCommunityPulseWidget(pulseData) {
   if (hasLive && liveMoments.length > 0) {
     liveMoments.slice(0, 6).forEach(function(m) {
       var tile = document.createElement('div');
-      tile.className = 'w-16 h-20 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer select-none group active:scale-95 transition-all';
+      tile.className = 'w-12 h-14 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer select-none group active:scale-95 transition-all';
       tile.onclick = function() {
         var comm = m.community_name || m.primary_community_name || m.campus || '';
         openLivePulse(comm);
@@ -1806,9 +1806,9 @@ function renderCommunityPulseWidget(pulseData) {
         '<img src="' + escapeHtml(thumbImg) + '" class="w-full h-full object-cover group-hover:scale-105 transition-transform" alt="Live Moment">' +
         '<div class="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent"></div>' +
         '<div class="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></div>' +
-        '<div class="absolute bottom-1.5 inset-x-1.5 space-y-0.5">' +
-          '<p class="text-[8px] font-bold text-white truncate font-mono-tag">' + commLabel + '</p>' +
-          '<p class="text-[7px] text-zinc-300 font-mono-tag">' + timeAgo + '</p>' +
+        '<div class="absolute bottom-1 inset-x-1 space-y-0.5">' +
+          '<p class="text-[7px] font-bold text-white truncate font-mono-tag">' + commLabel + '</p>' +
+          '<p class="text-[7px] text-zinc-300 font-mono-tag truncate">' + timeAgo + '</p>' +
         '</div>';
 
       tilesContainer.appendChild(tile);
@@ -1816,13 +1816,13 @@ function renderCommunityPulseWidget(pulseData) {
   } else {
     // Exact original preview tiles (PULSE | LIVE)
     var pulseTile1 = document.createElement('div');
-    pulseTile1.className = 'w-16 h-20 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[10px]';
+    pulseTile1.className = 'w-12 h-14 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[8px]';
     pulseTile1.onclick = function() { openLivePulse(); };
     pulseTile1.innerHTML = '<span>PULSE</span>';
     tilesContainer.appendChild(pulseTile1);
 
     var pulseTile2 = document.createElement('div');
-    pulseTile2.className = 'w-16 h-20 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[10px]';
+    pulseTile2.className = 'w-12 h-14 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[8px]';
     pulseTile2.onclick = function() { openLivePulse(); };
     pulseTile2.innerHTML = '<span>LIVE</span>';
     tilesContainer.appendChild(pulseTile2);
@@ -1830,11 +1830,11 @@ function renderCommunityPulseWidget(pulseData) {
 
   // Always append OPEN PULSE card
   var openPulseCard = document.createElement('div');
-  openPulseCard.className = 'w-16 h-20 shrink-0 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-col items-center justify-center text-center cursor-pointer hover:bg-amber-500/20 active:scale-95 transition shadow-sm';
+  openPulseCard.className = 'w-12 h-14 shrink-0 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-col items-center justify-center text-center cursor-pointer hover:bg-amber-500/20 active:scale-95 transition shadow-sm';
   openPulseCard.onclick = function() { openLivePulse(); };
   openPulseCard.innerHTML =
-    '<span class="text-amber-400 text-xs font-bold font-mono-tag">OPEN</span>' +
-    '<span class="text-[8px] text-amber-300 font-mono-tag font-bold">PULSE →</span>';
+    '<span class="text-amber-400 text-[10px] font-bold font-mono-tag">OPEN</span>' +
+    '<span class="text-[7px] text-amber-300 font-mono-tag font-bold">PULSE →</span>';
   tilesContainer.appendChild(openPulseCard);
 }
 window.renderCommunityPulseWidget = renderCommunityPulseWidget;
