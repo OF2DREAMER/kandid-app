@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /*
  * Behavioral coverage for the feed cursor / infinite-scroll frontend and the
- * For You card footer (no community label row; author, compact timestamp and
- * reaction pill/Share on one row).
+ * For You card footer (no community label row; stacked author identity with
+ * the compact timestamp under @handle, beside the reaction pill/Share).
  *
  * The real renderFeedCards, loadFeedMoments, setupFeedInfiniteScroll and
  * loadMoreFeedMoments functions are sliced out of app_core.js and executed in
@@ -473,7 +473,7 @@ function createEnv() {
     check("empty first page disables hasMore", t.state.feedState.foryou.hasMore === false);
   }
 
-  // ── 10. For You footer: no community label, author + time on one row ──
+  // ── 10. For You footer: no community label, stacked author identity ────
   console.log("\n--- 10. For You card footer layout ---");
   {
     const t = createEnv();
@@ -485,6 +485,7 @@ function createEnv() {
     moment.reaction_users = [{ user_id: "u1", handle: "aria", name: "Aria", avatar_url: "/uploads/a.png", emoji: "🔥" }];
     moment.reaction_emojis = ["🔥"];
     moment.my_reaction = "";
+    moment.audio_url = "https://example.test/ambient_p1.webm";
     t.act.renderFeedCards([moment], t.container, { append: false, circle: "foryou" });
     const html = t.container.children[0].innerHTML;
 
@@ -503,16 +504,22 @@ function createEnv() {
     check("author avatar present once",
       html.split("w-6 h-6 shrink-0 rounded-full").length - 1 === 1);
     check("username present", html.indexOf("@tester") >= 0);
-    check("dot separator present", html.indexOf('aria-hidden="true">·</span>') >= 0);
+    check("author identity stacks the username over the compact timestamp",
+      html.indexOf('<div class="min-w-0 flex flex-col leading-tight">') >= 0 &&
+        html.indexOf('<span class="min-w-0 truncate text-[11px] text-zinc-300 font-semibold">@tester</span>') >= 0);
+    check("inline separator dot is gone", html.indexOf('aria-hidden="true">·</span>') === -1);
+    check("subtle divider separates the audio card from the footer",
+      html.indexOf("3.0s · Ambient Sound") >= 0 &&
+        html.indexOf('border-t border-white/10') >= 0 &&
+        html.indexOf("3.0s · Ambient Sound") < html.indexOf('border-t border-white/10'));
     check("compact timestamp rendered", html.indexOf(">2h ago</span>") >= 0);
     check("timestamp marked compact for the live updater",
       html.indexOf('data-time-style="compact"') >= 0);
 
     const idxUser = html.indexOf("@tester");
-    const idxDot = html.indexOf("·");
     const idxTime = html.indexOf("2h ago");
     const idxCaption = html.indexOf("caption p1");
-    check("username then dot then time", idxUser >= 0 && idxDot > idxUser && idxTime > idxDot);
+    check("username then the timestamp stacked below it", idxUser >= 0 && idxTime > idxUser);
     check("time sits after the caption (footer, not header)", idxTime > idxCaption);
 
     check("reaction pill still renders", html.indexOf("collective-reaction-pill") >= 0);
