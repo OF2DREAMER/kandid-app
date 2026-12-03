@@ -484,20 +484,18 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
 
   check('Nearby card uses the compact padding and card gap',
     card.className.indexOf('p-2.5') >= 0 && card.className.indexOf('gap-2') >= 0);
-  check('Nearby card keeps its plain location line and drops the community/divider chrome',
-    html.includes('NORTH QUAD') && !html.includes('openCampusPage') && !html.includes('border-t border-zinc-900'));
+  check('Nearby card renders no location label and no community/spaces section',
+    !html.includes('NORTH QUAD') && !html.includes('Quad') && !html.includes('⌖') &&
+    !html.includes('openCampusPage') && !html.includes('location-chip') &&
+    !html.includes('WAS THERE') && !html.includes('Perspective') &&
+    !html.includes('border-t border-zinc-900'));
 
   const detailsBox = env.findAllNodes(tree, (n) =>
     n.tag === 'div' && n.classes.includes('space-y-1.5') && n.classes.includes('px-0.5')
   )[0];
-  const metaRow = detailsBox && detailsBox.children[0];
-  check('Nearby location row carries no duplicate uppercase timestamp',
-    Boolean(metaRow && metaRow.tag === 'div' &&
-      env.collectText(metaRow).includes('NORTH QUAD') &&
-      env.findAllNodes(metaRow, (n) => n.classes.includes('moment-live-timestamp')).length === 0));
-  check('Nearby caption follows the location row inside the compact details box',
-    Boolean(detailsBox && detailsBox.children[1] && detailsBox.children[1].tag === 'p' &&
-      env.collectText(detailsBox.children[1]).includes('Coffee on the corner')));
+  check('Nearby details box starts directly with the caption, like For You',
+    Boolean(detailsBox && detailsBox.children[0] && detailsBox.children[0].tag === 'p' &&
+      env.collectText(detailsBox.children[0]).includes('Coffee on the corner')));
 
   const allTimestamps = env.findAllNodes(tree, (n) => n.classes.includes('moment-live-timestamp'));
   check('Nearby card renders exactly one timestamp, the compact footer one',
@@ -557,6 +555,48 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
     html.includes('data-time-style="compact"'));
   check('Nearby Share handler is the real story-share call',
     html.includes("openStoryShareModal('n-401')"));
+
+  // 3c. Nearby must be visually identical to For You: identical footer markup
+  // (author block, reaction pill, circular iOS Share icon, react trigger) and
+  // no Nearby-only location/community chrome. Same moment id and timestamp, so
+  // the footer strings are directly comparable.
+  const footerMarker = '<div class="flex items-center justify-between gap-2 mt-2.5 pt-3 border-t border-white/10"';
+  const nearbyFooter = html.slice(html.indexOf(footerMarker));
+
+  const forYouBox = env.makeContainer('feedStreamContainer');
+  env.context.state.activeCircle = 'foryou';
+  env.context.renderFeedCards([{
+    id: 'n-401',
+    user_id: 'u-11',
+    author_handle: 'nearby.creator',
+    campus: 'North Quad',
+    location_city: 'North Quad',
+    caption: 'Coffee on the corner',
+    created_at: twoHoursAgo,
+    audio_url: 'https://cdn.example.com/ambient-401.webm',
+    realmojis: { '❤️': 2 },
+    reaction_users: [
+      { user_id: 'u-2', handle: 'aria', name: 'Aria', avatar_url: 'https://cdn.example.com/a2.jpg', emoji: '❤️' },
+      { user_id: 'u-3', handle: 'sam', name: 'Sam', avatar_url: 'https://cdn.example.com/a3.jpg', emoji: '🔥' }
+    ],
+    reaction_emojis: ['❤️', '🔥'],
+    my_reaction: '❤️'
+  }], forYouBox, { append: false, circle: 'foryou' });
+  const forYouHtml = forYouBox.children[0].innerHTML;
+  const forYouFooter = forYouHtml.slice(forYouHtml.indexOf(footerMarker));
+
+  check('Nearby footer markup is byte-identical to the For You footer',
+    Boolean(nearbyFooter && forYouFooter && nearbyFooter === forYouFooter));
+  check('Nearby caption sits directly above the audio row with no meta row between them',
+    Boolean(detailsBox && detailsBox.children[1] &&
+      env.collectText(detailsBox.children[1]).includes('3.0s · Ambient Sound')));
+  check('Nearby Share control is the circular iOS tray-and-arrow icon used by For You',
+    html.includes('rounded-full bg-zinc-900/60 border border-zinc-700') &&
+    html.includes('aria-label="Share"') &&
+    html.includes('M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8') &&
+    html.includes('points="16 6 12 2 8 6"') &&
+    html.includes('<line x1="12" y1="2" x2="12" y2="15"/>') &&
+    !html.includes('>Share</span>'));
 }
 
 // ---------------------------------------------------------------------------
