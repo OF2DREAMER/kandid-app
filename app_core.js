@@ -1763,11 +1763,6 @@ function renderCommunityPulseWidget(pulseData) {
   var pulseLabel = document.getElementById('communityPulseStatusLabel');
   var activeCountEl = document.getElementById('communityActiveCount');
   var tilesContainer = document.getElementById('communityPulsePreviewTiles');
-  var pulseTitle = document.getElementById('communityPulseTitle');
-  var pulseSubtitle = document.getElementById('communityPulseSubtitle');
-
-  if (pulseTitle) pulseTitle.textContent = 'Life is happening here.';
-  if (pulseSubtitle) pulseSubtitle.textContent = "A living layer of what's happening around here right now.";
 
   var hasLive = Boolean(pulseData && pulseData.has_live_activity && pulseData.active_count > 0);
   var activeCount = pulseData ? (pulseData.active_count || 0) : 0;
