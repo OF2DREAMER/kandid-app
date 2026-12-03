@@ -5793,7 +5793,7 @@ function renderFeedCards(moments, container, options) {
     }
 
     var footerClass = isCompactCard
-      ? 'flex items-center justify-between gap-2'
+      ? 'flex items-center justify-between gap-2 mt-2.5 pt-3 border-t border-white/10'
       : 'flex items-center justify-between pt-2 border-t border-zinc-900';
     var timestampHtml = '<span class="text-[10px] text-zinc-500 font-mono-tag uppercase select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' + timeAgo + '</span>';
     var compactTimestampHtml = '<span class="text-[10px] text-zinc-500 select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(m.created_at || '') + '">' + cardTime + '</span>';
@@ -5809,20 +5809,27 @@ function renderFeedCards(moments, container, options) {
               '</div>') +
           (isCompactCard ? '' : timestampHtml) +
         '</div>';
+    var authorAvatarHtml =
+      '<div class="w-6 h-6 ' + (isCompactCard ? 'shrink-0 ' : '') + 'rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
+        avatarHtml +
+      '</div>';
     var authorLinkHtml =
       '<div class="' + (isCompactCard ? 'min-w-0 flex-1 ' : '') + 'flex items-center gap-2 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
-        '<div class="w-6 h-6 ' + (isCompactCard ? 'shrink-0 ' : '') + 'rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' +
-          avatarHtml +
-        '</div>' +
+        authorAvatarHtml +
         '<span class="' + (isCompactCard ? 'min-w-0 truncate ' : '') + 'text-[11px] text-zinc-300 font-medium">@' + authorHandle + '</span>' +
       '</div>';
-    var footerAuthorHtml = isCompactCard
-      ? '<div class="min-w-0 flex-1 flex items-center gap-1.5">' +
-          authorLinkHtml +
-          '<span class="text-[10px] text-zinc-600 select-none shrink-0" aria-hidden="true">·</span>' +
+    // Compact author block: the avatar sits beside a vertical stack of the
+    // @handle and the compact timestamp, so the handle keeps a full line on
+    // narrow screens instead of sharing one row with the time.
+    var compactAuthorHtml =
+      '<div class="min-w-0 flex-1 flex items-center gap-2 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
+        authorAvatarHtml +
+        '<div class="min-w-0 flex flex-col leading-tight">' +
+          '<span class="min-w-0 truncate text-[11px] text-zinc-300 font-semibold">@' + authorHandle + '</span>' +
           compactTimestampHtml +
-        '</div>'
-      : authorLinkHtml;
+        '</div>' +
+      '</div>';
+    var footerAuthorHtml = isCompactCard ? compactAuthorHtml : authorLinkHtml;
 
     card.innerHTML =
       '<div class="w-full aspect-[4/5] bg-black rounded-2xl relative overflow-hidden border border-zinc-800/80 shadow-inner group select-none moment-viewport-stage cursor-pointer">' +
