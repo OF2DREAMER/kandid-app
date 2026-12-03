@@ -5341,6 +5341,63 @@ function _feedSetSentinelStatus(container, status) {
   sentinel.innerHTML = _feedSentinelHtml(status);
 }
 
+/** Build shimmer card placeholders matching the compact For You / Nearby moment card. */
+function _feedCardSkeletonHtml(count) {
+  var cardHtml =
+    '<div class="w-full bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-2.5 flex flex-col gap-2 animate-pulse">' +
+      '<div class="w-full aspect-[4/5] rounded-2xl bg-zinc-900/60 relative overflow-hidden">' +
+        '<div class="absolute top-3 left-3 w-20 h-28 rounded-xl bg-zinc-800/80 border border-zinc-800/80"></div>' +
+      '</div>' +
+      '<div class="space-y-2 px-0.5 pt-1">' +
+        '<div class="h-2.5 w-44 bg-zinc-800/80 rounded"></div>' +
+        '<div class="h-8 w-full bg-zinc-900/80 rounded-xl"></div>' +
+        '<div class="flex items-center justify-between pt-3 border-t border-white/10">' +
+          '<div class="flex items-center gap-2">' +
+            '<div class="w-6 h-6 rounded-full bg-zinc-800/80"></div>' +
+            '<div class="space-y-1.5">' +
+              '<div class="h-2 w-16 bg-zinc-800/80 rounded"></div>' +
+              '<div class="h-1.5 w-10 bg-zinc-900 rounded"></div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="flex items-center gap-1.5">' +
+            '<div class="h-6 w-14 rounded-full bg-zinc-800/80"></div>' +
+            '<div class="w-6 h-6 rounded-full bg-zinc-800/80"></div>' +
+            '<div class="w-6 h-6 rounded-full bg-zinc-800/80"></div>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  var total = Math.max(1, Number(count) || 1);
+  var out = '';
+  for (var i = 0; i < total; i++) {
+    out += cardHtml;
+  }
+  return out;
+}
+
+/** Render shared auth-expired or network/server retry state for feed containers. */
+function _feedErrorStateHtml(data, retryAttrExpr, fallbackLabel) {
+  if (data && (data._status === 401 || data._status === 403 || (data.error && (data.error + '').toLowerCase().includes('auth')))) {
+    return (
+      '<div class="flex flex-col items-center justify-center py-16 space-y-3 text-center px-6">' +
+        '<div class="w-12 h-12 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-amber-500 mx-auto text-xl">🔒</div>' +
+        '<h3 class="text-xs font-black text-white uppercase font-mono-tag tracking-wider">SESSION EXPIRED</h3>' +
+        '<p class="text-[11px] text-zinc-400">Please log in again to see your feed.</p>' +
+        '<button class="mt-2 px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer shadow-lg active:scale-95 transition" onclick="switchScreenView(\'login\')">LOG IN</button>' +
+      '</div>'
+    );
+  }
+  var errLabel = (data && data._timeout) ? "Couldn't reach server." : (fallbackLabel || "Couldn't load Moments.");
+  return (
+    '<div class="flex flex-col items-center justify-center py-16 space-y-3 text-center px-6">' +
+      '<div class="w-10 h-10 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-500 mx-auto text-lg">⚠</div>' +
+      '<h3 class="text-xs font-black text-white uppercase font-mono-tag tracking-wider">' + errLabel + '</h3>' +
+      '<p class="text-[11px] text-zinc-400">Check your connection and try again.</p>' +
+      '<button class="mt-2 px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white font-extrabold text-xs rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer active:scale-95 transition border border-zinc-700" onclick="' + retryAttrExpr + '">TRY AGAIN</button>' +
+    '</div>'
+  );
+}
+
 async function loadFeedMoments(circle, isRefresh) {
   var container = document.getElementById('feedStreamContainer');
   if (!container) return;
@@ -5354,30 +5411,7 @@ async function loadFeedMoments(circle, isRefresh) {
     container.innerHTML = '';
   }
 
-  var skeletonHtml = `
-      <div class="w-full bg-zinc-950 border border-zinc-900/50 rounded-3xl overflow-hidden mb-5 animate-pulse">
-        <div class="p-3 flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <div class="w-8 h-8 bg-zinc-800/80 rounded-full"></div>
-            <div class="space-y-2">
-              <div class="h-2 w-24 bg-zinc-800/80 rounded"></div>
-              <div class="h-1.5 w-16 bg-zinc-900 rounded"></div>
-            </div>
-          </div>
-        </div>
-        <div class="w-full aspect-[4/5] bg-zinc-900/60 relative">
-          <div class="absolute top-3 left-3 w-20 h-28 bg-zinc-800/80 rounded-xl border-2 border-zinc-900/50"></div>
-        </div>
-        <div class="p-4 space-y-3">
-          <div class="flex gap-2 mb-2">
-            <div class="w-6 h-6 rounded-full bg-zinc-800/80"></div>
-            <div class="w-6 h-6 rounded-full bg-zinc-800/80"></div>
-          </div>
-          <div class="h-2 w-48 bg-zinc-800/80 rounded"></div>
-          <div class="h-2 w-full bg-zinc-900/80 rounded"></div>
-        </div>
-      </div>
-    `;
+  var skeletonHtml = _feedCardSkeletonHtml(2);
 
   if (reqCtx.ownerKey === 'auth_pending') {
     state._feedBlockedByAuthPending = true;
@@ -5385,7 +5419,7 @@ async function loadFeedMoments(circle, isRefresh) {
     feedState.hasMore = false;
     feedState.isLoading = false;
     if (!container.children || container.children.length === 0) {
-      container.innerHTML = skeletonHtml + skeletonHtml;
+      container.innerHTML = skeletonHtml;
     }
     return;
   }
@@ -5437,7 +5471,7 @@ async function loadFeedMoments(circle, isRefresh) {
 
   if (!hasCache) {
     // Show Skeleton Loaders ONLY if no cache is available
-    container.innerHTML = skeletonHtml + skeletonHtml;
+    container.innerHTML = skeletonHtml;
   }
 
   var data = null;
@@ -5515,26 +5549,8 @@ async function loadFeedMoments(circle, isRefresh) {
     if (hasCache && data && !data.success) {
       // Silently fail if we have cache, keep cached cards
     } else {
-      if (data && (data._status === 401 || data._status === 403 || (data.error && (data.error + '').toLowerCase().includes('auth')))) {
-        // ── STATE C: AUTH FAILURE ─────────────────────────────────────
-        container.innerHTML =
-          '<div class="flex flex-col items-center justify-center py-16 space-y-3 text-center px-6">' +
-            '<div class="w-12 h-12 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-amber-500 mx-auto text-xl">🔒</div>' +
-            '<h3 class="text-xs font-black text-white uppercase font-mono-tag tracking-wider">SESSION EXPIRED</h3>' +
-            '<p class="text-[11px] text-zinc-400">Please log in again to see your feed.</p>' +
-            '<button class="mt-2 px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer shadow-lg active:scale-95 transition" onclick="switchScreenView(\'login\')">LOG IN</button>' +
-          '</div>';
-      } else {
-        // ── STATE D: SERVER / NETWORK / TIMEOUT ERROR ─────────────────
-        var errLabel = (data && data._timeout) ? "Couldn't reach server." : "Couldn't load Moments.";
-        container.innerHTML =
-          '<div class="flex flex-col items-center justify-center py-16 space-y-3 text-center px-6">' +
-            '<div class="w-10 h-10 rounded-full bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-500 mx-auto text-lg">⚠</div>' +
-            '<h3 class="text-xs font-black text-white uppercase font-mono-tag tracking-wider">' + errLabel + '</h3>' +
-            '<p class="text-[11px] text-zinc-400">Check your connection and try again.</p>' +
-            '<button class="mt-2 px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-white font-extrabold text-xs rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer active:scale-95 transition border border-zinc-700" onclick="loadFeedMoments(\'' + circle + '\')">TRY AGAIN</button>' +
-          '</div>';
-      }
+      var safeCircle = String(circle || 'foryou').replace(/[^a-zA-Z0-9_-]/g, '') || 'foryou';
+      container.innerHTML = _feedErrorStateHtml(data, "loadFeedMoments('" + safeCircle + "')", "Couldn't load Moments.");
     }
   }
 }
@@ -17545,15 +17561,46 @@ async function loadNearbyScreen() {
     : null;
   if (reqCtx && reqCtx.ownerChanged && container) {
     container.innerHTML = '';
+    if (container.dataset) {
+      delete container.dataset.nearbyLoading;
+      delete container.dataset.nearbyError;
+    }
   }
 
-  var data = await apiRequest('/api/feed?circle=nearby');
+  var hasRenderedNearbyCards = Boolean(
+    container &&
+    container.children &&
+    container.children.length > 0 &&
+    !(container.dataset && (container.dataset.nearbyLoading || container.dataset.nearbyError))
+  );
+  if (emptyState && !hasRenderedNearbyCards) {
+    emptyState.classList.add('hidden');
+    emptyState.style.display = 'none';
+  }
+  if (container && !hasRenderedNearbyCards) {
+    container.innerHTML = _feedCardSkeletonHtml(2);
+    if (container.dataset) {
+      container.dataset.nearbyLoading = '1';
+      delete container.dataset.nearbyError;
+    }
+  }
+
+  var data = null;
+  try {
+    data = await apiRequest('/api/feed?circle=nearby');
+  } catch (e) {
+    data = { success: false, error: e && e.message ? e.message : 'Network error', _network: true };
+  }
   if (reqCtx && typeof _isFeedRequestCurrent === 'function' && !_isFeedRequestCurrent(reqCtx)) {
     return;
   }
   if (data && data.success && Array.isArray(data.feed)) {
     var nearbyClusterCtx = data.clusters || data.clusters_by_id || data.clustersById || null;
     var cleanNearby = _filterNonCommunityFeedPosts(data.feed, nearbyClusterCtx);
+    if (container && container.dataset) {
+      delete container.dataset.nearbyLoading;
+      delete container.dataset.nearbyError;
+    }
     if (cleanNearby.length === 0) {
       if (emptyState) {
         emptyState.classList.remove('hidden');
@@ -17561,7 +17608,10 @@ async function loadNearbyScreen() {
       }
       if (container) container.innerHTML = '';
     } else {
-      if (emptyState) emptyState.style.display = 'none';
+      if (emptyState) {
+        emptyState.classList.add('hidden');
+        emptyState.style.display = 'none';
+      }
       if (container) {
         container.innerHTML = '';
 
@@ -17572,6 +17622,12 @@ async function loadNearbyScreen() {
         container.appendChild(momentsBox);
       }
     }
+  } else if (container && !hasRenderedNearbyCards) {
+    if (container.dataset) {
+      delete container.dataset.nearbyLoading;
+      container.dataset.nearbyError = '1';
+    }
+    container.innerHTML = _feedErrorStateHtml(data, 'loadNearbyScreen()', "Couldn't load Nearby Moments.");
   }
 }
 window.loadNearbyScreen = loadNearbyScreen;
