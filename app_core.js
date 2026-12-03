@@ -5857,8 +5857,8 @@ function renderFeedCards(moments, container, options) {
 
           '<div class="' + (isCompactCard ? 'shrink-0 ' : '') + 'flex items-center gap-1.5">' +
             '<div class="collective-reaction-slot" data-reaction-slot="' + escapeHtml(String(m.id || '')) + '" onclick="event.stopPropagation();">' + reactionPillHtml + '</div>' +
-            '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + m.id + '\')" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 text-[9px] font-mono-tag font-bold tracking-wider transition cursor-pointer active:scale-95 shadow-sm" title="Flex to Story">' +
-              '<span>↗</span> <span>Share</span>' +
+            '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + m.id + '\')" class="inline-flex items-center justify-center w-6 h-6 shrink-0 rounded-full bg-zinc-900/60 border border-zinc-700 text-white transition cursor-pointer active:scale-95 shadow-sm" title="Flex to Story" aria-label="Share">' +
+              '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>' +
             '</button>' +
             iWasThereHtml +
             '<div class="relative flex items-center gap-1 reaction-control-container">' +

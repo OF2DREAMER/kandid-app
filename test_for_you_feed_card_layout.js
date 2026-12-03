@@ -335,10 +335,19 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
   const actionsArea = footerRow && footerRow.children[1];
   const actionsText = env.collectText(actionsArea);
   const reactBtns = env.findAllNodes(actionsArea, (n) => n.classes.includes('mood-react-btn'));
-  check('Footer right actions preserve Share button and mood-react-btn trigger',
+  const shareBtn = actionsArea && env.findAllNodes(actionsArea, (n) => String(n.attrs.onclick || '').includes('openStoryShareModal'))[0];
+  const shareIcon = shareBtn && env.findAllNodes(shareBtn, (n) => n.tag === 'svg')[0];
+  check('Footer right actions preserve the circular iOS share button and mood-react-btn trigger',
     Boolean(actionsArea &&
-      actionsText.includes('Share') &&
-      html.includes("openStoryShareModal('m-101')") &&
+      shareBtn &&
+      shareBtn.classes.includes('rounded-full') &&
+      shareBtn.attrs.onclick.includes("openStoryShareModal('m-101')") &&
+      shareIcon &&
+      shareIcon.attrs.stroke === 'currentColor' &&
+      env.findAllNodes(shareIcon, (n) => n.tag === 'path' && String(n.attrs.d || '').indexOf('M4 12v8') === 0).length === 1 &&
+      env.findAllNodes(shareIcon, (n) => n.tag === 'line').length === 1 &&
+      env.findAllNodes(shareIcon, (n) => n.tag === 'polyline').length === 1 &&
+      !actionsText.includes('Share') &&
       reactBtns.length === 1)
   );
   check('For You card renders the count-free collective pill and no numeric reaction badges',
@@ -524,13 +533,14 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
       html.indexOf('3.0s · Ambient Sound') < html.indexOf('border-t border-white/10')));
 
   const actionsArea = footerRow && footerRow.children[1];
-  check('Nearby actions keep the collective pill, Share and reaction trigger',
+  check('Nearby actions keep the collective pill, icon-only Share button and reaction trigger',
     Boolean(actionsArea &&
       env.findAllNodes(actionsArea, (n) => n.classes.includes('collective-reaction-pill')).length === 1 &&
       env.findAllNodes(actionsArea, (n) => n.classes.includes('collective-reaction-avatar')).length === 2 &&
       env.findAllNodes(actionsArea, (n) => n.classes.includes('collective-reaction-emoji')).length === 2 &&
       env.findAllNodes(actionsArea, (n) => n.classes.includes('mood-react-btn')).length === 1 &&
-      env.collectText(actionsArea).includes('Share')));
+      !env.collectText(actionsArea).includes('Share') &&
+      env.findAllNodes(actionsArea, (n) => String(n.attrs.onclick || '').includes("openStoryShareModal('n-401')")).length === 1));
 
   check('Nearby card shows overlapping real avatars and emojis with no numeric count',
     env.findAllNodes(tree, (n) => n.classes.includes('collective-reaction-stack')).length === 1 &&
