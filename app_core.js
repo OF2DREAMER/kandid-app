@@ -2014,7 +2014,7 @@ function renderCommunityCards(moments, container, mode) {
           '<img class="w-full h-full object-cover main-stage-img" src="' + escapeHtml(mainImgSrc) + '" alt="" onerror="this.style.opacity=\'0\';">' +
           '<div class="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-black/35 pointer-events-none"></div>' +
           '<div class="absolute top-2 right-2 z-10 flex items-center gap-1">' +
-            '<span class="font-mono-tag text-[7.5px] text-white/90 bg-black/50 backdrop-blur-md px-1.5 py-0.5 rounded-full border border-white/10 moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' +
+            '<span class="font-mono-tag text-[7.5px] text-white/90 bg-black/50 backdrop-blur-md px-1.5 py-0.5 rounded-full border border-white/10 moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || m.createdAt || '') + '">' +
               timeAgo +
             '</span>' +
           '</div>' +
@@ -2059,7 +2059,7 @@ function renderCommunityCards(moments, container, mode) {
           '<img class="w-full h-full object-cover main-stage-img" src="' + escapeHtml(mainImgSrc) + '" alt="" onerror="this.style.opacity=\'0\';">' +
           '<div class="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-black/35 pointer-events-none"></div>' +
           '<div class="absolute top-4 right-4 z-10 flex items-center gap-1.5">' +
-            '<span class="font-mono-tag text-[9px] text-white/90 bg-black/60 backdrop-blur-md px-3 py-1.5 rounded-full border border-white/15 moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' +
+            '<span class="font-mono-tag text-[9px] text-white/90 bg-black/60 backdrop-blur-md px-3 py-1.5 rounded-full border border-white/15 moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || m.createdAt || '') + '">' +
               timeAgo +
             '</span>' +
           '</div>' +
@@ -5485,37 +5485,49 @@ function formatPostTime(createdStr) {
 }
 
 function formatTimeAgoClean(createdStr) {
-    if (!createdStr) return 'JUST NOW';
+    var dt = parseMomentTimestamp(createdStr);
+    if (!dt) return 'JUST NOW';
+    var diffSec = Math.floor((Date.now() - dt.getTime()) / 1000);
+    // Future timestamps (clock skew, a server running slightly ahead) are never
+    // aged into the past: they read as "just now" until the clock catches up.
+    if (diffSec < 60) return 'JUST NOW';
+    var mins = Math.floor(diffSec / 60);
+    if (mins < 60) return mins + ' MIN AGO';
+    var hrs = Math.floor(mins / 60);
+    if (hrs < 24) return hrs + ' HR AGO';
+    var days = Math.floor(hrs / 24);
+    if (days <= 6) return days + (days === 1 ? ' DAY AGO' : ' DAYS AGO');
+    var weeks = Math.floor(days / 7);
+    if (weeks < 5) return weeks + (weeks === 1 ? ' WEEK AGO' : ' WEEKS AGO');
+    var months = Math.floor(days / 30);
+    if (months < 12) return months + (months === 1 ? ' MONTH AGO' : ' MONTHS AGO');
+    return dt.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }).toUpperCase();
+}
+window.formatTimeAgoClean = formatTimeAgoClean;
+
+// Single tolerant parser for every server timestamp. The API sends naive UTC
+// strings ("2026-12-03 05:53:05") and ISO-8601 values with an explicit offset;
+// a value without a zone designator is UTC, so it is parsed as UTC instead of
+// being reinterpreted in the visitor's local time zone. Unusable input returns
+// null and can never age a card.
+function parseMomentTimestamp(createdStr) {
+    if (createdStr === null || createdStr === undefined) return null;
     try {
         var str = String(createdStr).trim();
+        if (!str) return null;
         if (str.indexOf(' ') !== -1 && str.indexOf('T') === -1) {
             str = str.replace(' ', 'T');
         }
-        if (!str.endsWith('Z') && str.indexOf('+') === -1 && str.lastIndexOf('-') <= 10) {
-            str += 'Z';
-        }
+        var hasZone = /[zZ]$/.test(str) || /[+-]\d{2}:?\d{2}$/.test(str);
+        if (!hasZone) str += 'Z';
         var dt = new Date(str);
-        if (isNaN(dt.getTime())) return 'JUST NOW';
-        var now = new Date();
-        var diffSec = Math.floor((now.getTime() - dt.getTime()) / 1000);
-        if (diffSec < 0) diffSec = Math.abs(diffSec); // Handle slight timezone/clock skew by treating future as past for relative math
-        if (diffSec < 60) return 'JUST NOW';
-        var mins = Math.floor(diffSec / 60);
-        if (mins < 60) return mins + ' MIN AGO';
-        var hrs = Math.floor(mins / 60);
-        if (hrs < 24) return hrs + ' HR AGO';
-        var days = Math.floor(hrs / 24);
-        if (days <= 6) return days + ' DAYS AGO';
-        var weeks = Math.floor(days / 7);
-        if (weeks < 5) return weeks + (weeks === 1 ? ' WEEK AGO' : ' WEEKS AGO');
-        var months = Math.floor(days / 30);
-        if (months < 12) return months + (months === 1 ? ' MONTH AGO' : ' MONTHS AGO');
-        return dt.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }).toUpperCase();
+        if (isNaN(dt.getTime())) return null;
+        return dt;
     } catch(e) {
-        return 'JUST NOW';
+        return null;
     }
 }
-window.formatTimeAgoClean = formatTimeAgoClean;
+window.parseMomentTimestamp = parseMomentTimestamp;
 
 // Compact, lowercase timestamp used beside the author handle on For You cards:
 // "just now", "2m ago", "2h ago", "3d ago". Reuses the relative math in
@@ -5531,9 +5543,36 @@ function formatFeedCardTime(createdStr) {
 }
 window.formatFeedCardTime = formatFeedCardTime;
 
+// Live relative timestamps: one shared ticker for every feed surface. Each
+// rendered card carries its server timestamp in data-created-at, so a label is
+// recomputed in place - cards are never re-rendered, and only labels whose text
+// actually changed are written back to the DOM.
+var MOMENT_TIMESTAMP_TICK_MS = 10000;
+var _momentTimestampTimer = null;
+
+function startMomentTimestampTicker() {
+    if (_momentTimestampTimer !== null) return; // never register a second timer
+    if (typeof setInterval !== 'function') return;
+    _momentTimestampTimer = setInterval(updateAllMomentTimestamps, MOMENT_TIMESTAMP_TICK_MS);
+    window._momentTimestampInterval = _momentTimestampTimer;
+}
+function stopMomentTimestampTicker() {
+    if (_momentTimestampTimer !== null && typeof clearInterval === 'function') {
+        clearInterval(_momentTimestampTimer);
+    }
+    _momentTimestampTimer = null;
+    window._momentTimestampInterval = null;
+}
+window.startMomentTimestampTicker = startMomentTimestampTicker;
+window.stopMomentTimestampTicker = stopMomentTimestampTicker;
+
 function updateAllMomentTimestamps() {
+    if (typeof document !== 'undefined' && document && document.hidden) return;
     var elements = document.querySelectorAll('.moment-live-timestamp[data-created-at]');
-    if (!elements || elements.length === 0) return;
+    if (!elements || elements.length === 0) {
+        stopMomentTimestampTicker(); // nothing on screen: release the timer
+        return;
+    }
     elements.forEach(function(el) {
         var raw = el.getAttribute('data-created-at');
         if (raw) {
@@ -5543,11 +5582,25 @@ function updateAllMomentTimestamps() {
             }
         }
     });
+    startMomentTimestampTicker();
 }
 window.updateAllMomentTimestamps = updateAllMomentTimestamps;
 
-if (!window._momentTimestampInterval) {
-    window._momentTimestampInterval = setInterval(updateAllMomentTimestamps, 10000);
+if (!window._momentTimestampTickerBound) {
+    window._momentTimestampTickerBound = true;
+    startMomentTimestampTicker();
+    // A hidden tab stops ticking entirely and refreshes the moment it is shown
+    // again, so a backgrounded feed neither burns timers nor shows stale labels.
+    if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', function() {
+            if (document.hidden) {
+                stopMomentTimestampTicker();
+            } else {
+                updateAllMomentTimestamps();
+                startMomentTimestampTicker();
+            }
+        });
+    }
 }
 
 function getApproxLocationString(m) {
@@ -5739,7 +5792,7 @@ function renderFeedCards(moments, container, options) {
     // Compact card: no community label row at all (no reserved space); the
     // lowercase timestamp lives in the footer, beside the author handle.
     var cardTime = isCompactCard
-      ? escapeHtml(m.created_at ? formatFeedCardTime(m.created_at) : formatFeedCardTime(m.timeAgo || m.time_ago || ''))
+      ? escapeHtml((m.created_at || m.createdAt) ? formatFeedCardTime(m.created_at || m.createdAt) : formatFeedCardTime(m.timeAgo || m.time_ago || ''))
       : '';
     var captionText = escapeHtml(m.caption || 'Raw unfiltered moment.');
 
@@ -5792,8 +5845,8 @@ function renderFeedCards(moments, container, options) {
     var footerClass = isCompactCard
       ? 'flex items-center justify-between gap-2 mt-2.5 pt-3 border-t border-white/10'
       : 'flex items-center justify-between pt-2 border-t border-zinc-900';
-    var timestampHtml = '<span class="text-[10px] text-zinc-500 font-mono-tag uppercase select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || '') + '">' + timeAgo + '</span>';
-    var compactTimestampHtml = '<span class="text-[10px] text-zinc-500 select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(m.created_at || '') + '">' + cardTime + '</span>';
+    var timestampHtml = '<span class="text-[10px] text-zinc-500 font-mono-tag uppercase select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || m.createdAt || '') + '">' + timeAgo + '</span>';
+    var compactTimestampHtml = '<span class="text-[10px] text-zinc-500 select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(m.created_at || m.createdAt || '') + '">' + cardTime + '</span>';
     // Compact cards (For You and Nearby) drop the label row entirely, so Nearby
     // no longer renders its location header or any community/space chrome.
     var metaBannerHtml = isCompactCard
