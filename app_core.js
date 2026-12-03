@@ -1950,9 +1950,12 @@ function renderCommunityCards(moments, container, mode) {
     var card = document.createElement('article');
     card.dataset.postId = m.id;
 
+    var postIdAttr = jsAttr(m.id || '');
+    var postIdHtml = escapeHtml(m.id || '');
     var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'student');
     var timeAgo = escapeHtml(m.created_at ? formatTimeAgoClean(m.created_at) : (m.timeAgo || m.time_ago || 'JUST NOW').toUpperCase());
-    var captionText = escapeHtml(m.caption || 'Unfiltered moment.');
+    var rawCaption = (m.caption || '').trim();
+    var captionText = escapeHtml(rawCaption || 'Unfiltered moment.');
     var rawLoc = m.location_city || m.campus || 'Near Quad';
     if (rawLoc.toUpperCase() === 'INDEPENDENT CREATOR / CITY') {
       rawLoc = m.location_city || 'Around You';
@@ -1961,10 +1964,44 @@ function renderCommunityCards(moments, container, mode) {
     if (!locName.toLowerCase().startsWith('near ')) locName = 'Near ' + locName;
     var commTarget = m.community_name || m.primary_community_name || m.primary_community_id || (m.campus ? m.campus.replace(/^Near\s+/i, '') : '');
 
-    var avatarLetter = (m.author_name || authorHandle).substring(0, 2).toUpperCase();
+    // Deduplicated lowercase location / community context ("near quad · independent creator / city")
+    var rawSpot = (m.location_city || m.context_location || '').trim();
+    if (rawSpot && !/^near\s+/i.test(rawSpot)) rawSpot = 'Near ' + rawSpot;
+    var rawCommLabel = (
+      m.community_name ||
+      m.primary_community_name ||
+      (state.activeCommunityData && state.activeCommunityData.name) ||
+      (m.campus ? m.campus.replace(/^Near\s+/i, '') : '') ||
+      ''
+    ).trim();
+    if (!commTarget && rawCommLabel) commTarget = rawCommLabel;
+
+    var spotNorm = rawSpot.replace(/^near\s+/i, '').trim().toLowerCase();
+    var commNorm = rawCommLabel.replace(/^near\s+/i, '').trim().toLowerCase();
+    var metaLabel = '';
+    if (rawSpot && rawCommLabel && spotNorm !== commNorm) {
+      metaLabel = rawSpot + ' · ' + rawCommLabel;
+    } else if (rawSpot) {
+      metaLabel = rawSpot;
+    } else if (rawCommLabel) {
+      metaLabel = rawCommLabel;
+    } else {
+      metaLabel = 'Near Quad';
+    }
+
+    var avatarLetterSeq = escapeHtml((m.author_name || authorHandle).substring(0, 2).toUpperCase());
+    var avatarLetter = escapeHtml((m.author_avatar_letter || m.avatar_letter || m.author_name || authorHandle || 'K').substring(0, 1).toUpperCase());
+    var avatarSrc = m.author_avatar_url || m.avatar_url || '';
 
     var mainImgSrc = kandidCloudinaryFeedUrl(m.main_img || m.mainImg || '', KANDID_FEED_MAIN_MAX_WIDTH);
     var pipImgSrc = kandidCloudinaryFeedUrl(m.pip_img || m.pipImg || '', KANDID_FEED_PIP_MAX_WIDTH);
+    var audioUrl = m.audio_url || m.audioData || '';
+    var motionUrl = m.motion_url || m.motionData || '';
+
+    if (m && m.id) {
+      if (!state.momentCache) state.momentCache = {};
+      state.momentCache[m.id] = m;
+    }
 
     // Authoritative Community Moment Evaluation
     var isPrivatePost = Boolean(m.is_private);
@@ -1988,21 +2025,40 @@ function renderCommunityCards(moments, container, mode) {
     var perspectiveBtnHtml = '';
     if (isEligibleCommunityMoment) {
       var pCount = m.perspectives_count || 0;
-      var perspLabel = pCount > 0 ? (pCount + ' Perspective' + (pCount === 1 ? '' : 's')) : '+ Perspective';
-      perspectiveBtnHtml = '<button type="button" onclick="event.stopPropagation(); openMomentClusterModal(\'' + jsAttr(m.cluster_id || '') + '\', \'' + m.id + '\')" class="inline-flex items-center justify-center gap-1 ' + (isSequence ? 'w-full px-2 py-0.5 text-[7px] rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-amber-400/90 hover:text-amber-300' : 'px-3 py-1 text-[9px] rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 text-amber-400 hover:text-amber-300') + ' font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition shadow-sm whitespace-nowrap" title="View or add perspective">' +
-        '<span>📷</span> <span>' + escapeHtml(perspLabel) + '</span>' +
-      '</button>';
+      if (isSequence) {
+        var perspLabelSeq = pCount > 0 ? (pCount + ' Perspective' + (pCount === 1 ? '' : 's')) : '+ Perspective';
+        perspectiveBtnHtml = '<button type="button" onclick="event.stopPropagation(); openMomentClusterModal(\'' + jsAttr(m.cluster_id || '') + '\', \'' + postIdAttr + '\')" class="inline-flex items-center justify-center gap-1 w-full px-2 py-0.5 text-[7px] rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-amber-400/90 hover:text-amber-300 font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition shadow-sm whitespace-nowrap" title="View or add perspective">' +
+          '<span>📷</span> <span>' + escapeHtml(perspLabelSeq) + '</span>' +
+        '</button>';
 
-      if (!state.currentUser || state.currentUser.id !== m.user_id) {
-        var isAttended = Boolean(m.is_attended || m.user_attended || (state.attendedMoments && state.attendedMoments.has(m.id)));
-        if (isAttended) {
-          iWasThereHtml = '<button type="button" class="i-was-there-btn inline-flex items-center justify-center gap-0.5 ' + (isSequence ? 'px-2 py-0.5 text-[7.5px] rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400' : 'px-3 py-1 text-[9px] rounded-xl bg-zinc-900/60 border border-zinc-800 text-zinc-400') + ' font-mono-tag font-semibold tracking-wider uppercase cursor-default select-none whitespace-nowrap" data-moment-id="' + m.id + '" disabled>' +
-            '<span class="font-bold">✓</span> <span>WAS THERE</span>' +
-          '</button>';
-        } else {
-          iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + m.id + '\')" class="i-was-there-btn inline-flex items-center justify-center gap-1 ' + (isSequence ? 'px-2 py-0.5 text-[7.5px] rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white' : 'px-3 py-1 text-[9px] rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 hover:border-zinc-700 text-zinc-300 hover:text-white') + ' font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition shadow-sm whitespace-nowrap" data-moment-id="' + m.id + '" title="Self-assert contextual attendance">' +
-            '<span>📍</span> <span>WAS THERE</span>' +
-          '</button>';
+        if (!state.currentUser || state.currentUser.id !== m.user_id) {
+          var isAttendedSeq = Boolean(m.is_attended || m.user_attended || (state.attendedMoments && state.attendedMoments.has(m.id)));
+          if (isAttendedSeq) {
+            iWasThereHtml = '<button type="button" class="i-was-there-btn inline-flex items-center justify-center gap-0.5 px-2 py-0.5 text-[7.5px] rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 font-mono-tag font-semibold tracking-wider uppercase cursor-default select-none whitespace-nowrap" data-moment-id="' + postIdHtml + '" disabled>' +
+              '<span class="font-bold">✓</span> <span>WAS THERE</span>' +
+            '</button>';
+          } else {
+            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center gap-1 px-2 py-0.5 text-[7.5px] rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition shadow-sm whitespace-nowrap" data-moment-id="' + postIdHtml + '" title="Self-assert contextual attendance">' +
+              '<span>📍</span> <span>WAS THERE</span>' +
+            '</button>';
+          }
+        }
+      } else {
+        perspectiveBtnHtml = '<button type="button" onclick="event.stopPropagation(); openMomentClusterModal(\'' + jsAttr(m.cluster_id || '') + '\', \'' + postIdAttr + '\')" class="inline-flex items-center justify-center px-3 py-1.5 rounded-full bg-white text-black text-[11px] font-bold tracking-tight cursor-pointer active:scale-95 transition whitespace-nowrap" style="text-transform:lowercase;" title="View or add perspective">' +
+          '<span>Perspective</span>' +
+        '</button>';
+
+        if (!state.currentUser || state.currentUser.id !== m.user_id) {
+          var isAttended = Boolean(m.is_attended || m.user_attended || (state.attendedMoments && state.attendedMoments.has(m.id)));
+          if (isAttended) {
+            iWasThereHtml = '<button type="button" class="i-was-there-btn inline-flex items-center justify-center px-3 py-1.5 rounded-full text-zinc-400 text-[11px] font-bold tracking-tight cursor-default select-none whitespace-nowrap" style="background:#1a191e;border:1px solid #2c2b30;" data-moment-id="' + postIdHtml + '" aria-pressed="true" disabled>' +
+              '<span>was there</span>' +
+            '</button>';
+          } else {
+            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center px-3 py-1.5 rounded-full bg-white text-black text-[11px] font-bold tracking-tight cursor-pointer active:scale-95 transition whitespace-nowrap" data-moment-id="' + postIdHtml + '" title="Self-assert contextual attendance">' +
+              '<span>was there</span>' +
+            '</button>';
+          }
         }
       }
     }
@@ -2036,66 +2092,96 @@ function renderCommunityCards(moments, container, mode) {
             '<p class="text-[9.5px] font-medium text-white/95 leading-tight line-clamp-1">"' + captionText + '"</p>' +
             '<div class="flex items-center justify-between pt-1 border-t border-white/10">' +
               '<div class="flex items-center gap-1 min-w-0">' +
-                '<div class="w-4 h-4 rounded-full bg-zinc-900 border border-white/20 flex items-center justify-center text-[6px] font-bold text-amber-400 font-mono-tag shrink-0">' + avatarLetter + '</div>' +
+                '<div class="w-4 h-4 rounded-full bg-zinc-900 border border-white/20 flex items-center justify-center text-[6px] font-bold text-amber-400 font-mono-tag shrink-0">' + avatarLetterSeq + '</div>' +
                 '<span class="text-[8.5px] font-semibold text-white/90 font-mono-tag truncate max-w-[80px]">@' + authorHandle + '</span>' +
               '</div>' +
-              '<button onclick="openMomentMenu(\'' + m.id + '\')" class="text-zinc-400 hover:text-white text-[10px] cursor-pointer px-0.5" aria-label="More">···</button>' +
+              '<button onclick="openMomentMenu(\'' + postIdAttr + '\')" class="text-zinc-400 hover:text-white text-[10px] cursor-pointer px-0.5" aria-label="More">···</button>' +
             '</div>' +
           '</div>' +
         '</div>' +
         '<div class="space-y-1 px-0.5">' +
           '<div class="flex items-center justify-between gap-1">' +
             (iWasThereHtml || '<span></span>') +
-            '<button onclick="openReactions(\'' + m.id + '\')" class="px-2 py-0.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white text-[7.5px] font-mono-tag flex items-center gap-1 cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm">' +
+            '<button onclick="openReactions(\'' + postIdAttr + '\')" class="px-2 py-0.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white text-[7.5px] font-mono-tag flex items-center gap-1 cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm">' +
               '<span class="text-amber-400">✦</span> React' +
             '</button>' +
           '</div>' +
           (perspectiveBtnHtml ? '<div class="w-full">' + perspectiveBtnHtml + '</div>' : '') +
         '</div>';
     } else {
-      card.className = 'moment-article space-y-2.5 pb-2 border-b border-white/[.05]';
+      var motionVideoHtml = motionUrl
+        ? '<video src="' + escapeHtml(motionUrl) + '" playsinline loop muted class="live-moment-video absolute inset-0 w-full h-full object-cover z-[5]" style="display:none;"></video>'
+        : '';
+
+      var captionHtml = rawCaption
+        ? '<p class="text-sm font-medium text-white leading-snug px-0.5">"' + escapeHtml(rawCaption) + '"</p>'
+        : '';
+
+      var audioDurationLabel = escapeHtml(((m.audio_duration || '3.0s') + '').toLowerCase()) + ' · ambient sound';
+      var audioPlayerBarHtml = audioUrl
+        ? '<div class="rounded-xl px-3.5 py-2 flex items-center justify-between gap-2" style="background:#1a191e;border:1px solid #26252b;">' +
+            '<div class="flex items-center gap-2 min-w-0">' +
+              '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0" style="color:#7b7a7f;" aria-hidden="true">' +
+                '<path d="M9 18V5l12-2v13"></path>' +
+                '<circle cx="6" cy="18" r="3"></circle>' +
+                '<circle cx="18" cy="16" r="3"></circle>' +
+              '</svg>' +
+              '<span class="text-[12px] font-medium truncate" style="color:#98979d;">' + audioDurationLabel + '</span>' +
+            '</div>' +
+            '<button type="button" onclick="event.stopPropagation(); playFeedAudio(\'' + jsAttr(audioUrl) + '\')" class="shrink-0 px-4 py-1 rounded-full bg-white text-black text-[12px] font-bold cursor-pointer active:scale-95 transition">' +
+              'play' +
+            '</button>' +
+          '</div>'
+        : '';
+
+      var avatarInnerHtml = avatarSrc
+        ? '<img src="' + escapeHtml(avatarSrc) + '" alt="" class="w-full h-full object-cover" loading="lazy" decoding="async" onerror="this.style.display=\'none\';var fb=this.nextElementSibling;if(fb)fb.style.display=\'flex\';">' +
+          '<span style="display:none;" class="w-full h-full items-center justify-center text-[10px] font-bold text-zinc-300">' + avatarLetter + '</span>'
+        : '<span class="w-full h-full flex items-center justify-center text-[10px] font-bold text-zinc-300">' + avatarLetter + '</span>';
+
+      card.className = 'moment-article rounded-3xl p-3.5 flex flex-col gap-3 shadow-2xl relative select-none border';
+      card.style.background = '#111015';
+      card.style.borderColor = '#26252b';
+
       card.innerHTML =
-        '<div class="moment-image aspect-[4/5] rounded-[28px] overflow-hidden relative border border-white/[.08] shadow-2xl moment-viewport-stage cursor-pointer select-none bg-zinc-950">' +
-          '<img class="w-full h-full object-cover main-stage-img" src="' + escapeHtml(mainImgSrc) + '" alt="" onerror="this.style.opacity=\'0\';">' +
-          '<div class="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-black/35 pointer-events-none"></div>' +
-          '<div class="absolute top-4 right-4 z-10 flex items-center gap-1.5">' +
-            '<span class="font-mono-tag text-[9px] text-white/90 bg-black/60 backdrop-blur-md px-3 py-1.5 rounded-full border border-white/15 moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || m.createdAt || '') + '">' +
-              timeAgo +
-            '</span>' +
+        '<div class="w-full bg-black rounded-2xl relative overflow-hidden border border-white/10 group select-none moment-viewport-stage cursor-pointer" style="aspect-ratio:19/20;">' +
+          motionVideoHtml +
+          '<img class="w-full h-full object-cover main-stage-img" src="' + escapeHtml(mainImgSrc) + '" alt="" onerror="this.style.opacity=\'0\';" loading="lazy" decoding="async">' +
+          '<div class="sub-camera-pip absolute top-3 left-3 rounded-xl overflow-hidden shadow-2xl bg-black cursor-pointer z-10 active:scale-95 transition-transform" style="width:74px;height:98px;border:1.5px solid rgba(255,255,255,0.28);" title="Tap to Swap Views">' +
+            '<img src="' + escapeHtml(pipImgSrc) + '" class="w-full h-full object-cover pip-sub-img" alt="" onerror="this.style.opacity=\'0\';" loading="lazy" decoding="async">' +
           '</div>' +
-          '<div class="sub-camera-pip absolute top-4 left-4 w-20 h-28 rounded-2xl overflow-hidden border-2 border-white/20 shadow-2xl bg-black cursor-pointer z-20 active:scale-95 transition-transform" title="Tap to Swap Views">' +
-            '<img src="' + escapeHtml(pipImgSrc) + '" class="w-full h-full object-cover pip-sub-img" alt="" onerror="this.style.opacity=\'0\';">' +
-          '</div>' +
-          '<div class="absolute bottom-4 inset-x-4 z-10 space-y-2.5">' +
-            '<div class="flex items-center gap-1.5 flex-wrap">' +
-              (commTarget
-                ? '<button type="button" onclick="event.stopPropagation(); openCampusPage(\'' + jsAttr(commTarget) + '\')" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl location-chip bg-black/60 backdrop-blur-md border border-white/10 hover:border-amber-500/50 hover:bg-black/80 transition cursor-pointer text-left active:scale-95" title="Open Community Page">' +
-                    '<span class="text-amber-400 text-xs">⌖</span>' +
-                    '<span class="text-[10px] text-zinc-200 hover:text-amber-300 font-medium font-mono-tag">' + locName + '</span>' +
-                  '</button>'
-                : '<div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl location-chip bg-black/60 backdrop-blur-md border border-white/10">' +
-                    '<span class="text-amber-400 text-xs">⌖</span>' +
-                    '<span class="text-[10px] text-zinc-200 font-medium">' + locName + '</span>' +
-                  '</div>') +
-            '</div>' +
-            '<p class="text-[13px] font-medium text-white leading-snug">"' + captionText + '"</p>' +
-            '<div class="flex items-center justify-between pt-2 border-t border-white/15">' +
-              '<div class="flex items-center gap-2">' +
-                '<div class="w-7 h-7 rounded-full bg-zinc-950 border border-white/20 flex items-center justify-center text-[9px] font-bold text-amber-400 font-mono-tag">' + avatarLetter + '</div>' +
-                '<span class="text-xs font-bold text-white font-mono-tag">@' + authorHandle + '</span>' +
-              '</div>' +
-              '<button onclick="openMomentMenu(\'' + m.id + '\')" class="text-zinc-400 hover:text-white text-sm cursor-pointer px-1" aria-label="More">···</button>' +
-            '</div>' +
-          '</div>' +
+          '<div class="double-tap-burst">🔥</div>' +
         '</div>' +
-        '<div class="mt-2 flex items-center justify-between px-1">' +
-          '<div class="reaction-badge-group flex items-center gap-1.5" id="realmojis-' + m.id + '">' +
+
+        '<div class="flex items-center justify-between gap-2 px-0.5">' +
+          (commTarget
+            ? '<button type="button" onclick="event.stopPropagation(); openCampusPage(\'' + jsAttr(commTarget) + '\')" class="min-w-0 truncate text-left text-[12px] text-zinc-400 hover:text-zinc-200 transition cursor-pointer" style="text-transform:lowercase;" title="Open Community Page">' + escapeHtml(metaLabel) + '</button>'
+            : '<span class="min-w-0 truncate text-[12px] text-zinc-400" style="text-transform:lowercase;">' + escapeHtml(metaLabel) + '</span>') +
+          '<span class="shrink-0 whitespace-nowrap text-[12px] text-zinc-400 moment-live-timestamp" style="text-transform:lowercase;" data-created-at="' + escapeHtml(m.created_at || m.createdAt || '') + '">' +
+            timeAgo +
+          '</span>' +
+        '</div>' +
+
+        captionHtml +
+
+        audioPlayerBarHtml +
+
+        '<div class="flex items-center justify-between gap-2 pt-3" style="border-top:1px solid #1f1e24;">' +
+          '<div class="flex items-center gap-2 min-w-0 flex-1 cursor-pointer" onclick="event.stopPropagation(); openUserProfile(\'' + jsAttr(m.user_id || '') + '\')">' +
+            '<div class="w-7 h-7 rounded-full overflow-hidden shrink-0 bg-zinc-900 border border-white/15 flex items-center justify-center">' +
+              avatarInnerHtml +
+            '</div>' +
+            '<span class="text-[12px] font-semibold text-white truncate">@' + authorHandle + '</span>' +
           '</div>' +
-          '<div class="flex items-center gap-2 flex-wrap justify-end">' +
+          '<div class="flex items-center gap-1.5 shrink-0">' +
             iWasThereHtml +
             perspectiveBtnHtml +
-            '<button onclick="openReactions(\'' + m.id + '\')" class="px-4 py-2 rounded-2xl bg-zinc-950 border border-white/[.07] text-zinc-300 hover:text-white text-[11px] font-mono-tag flex items-center gap-1.5 cursor-pointer active:scale-95 transition shadow-sm">' +
-              '<span class="text-amber-400">✦</span> React' +
+            '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + postIdAttr + '\')" class="w-8 h-8 rounded-xl flex items-center justify-center text-zinc-200 hover:text-white cursor-pointer active:scale-95 transition shrink-0" style="background:#1a191e;border:1px solid #2c2b30;" title="Share Moment" aria-label="Share Moment">' +
+              '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+                '<path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"></path>' +
+                '<polyline points="16 6 12 2 8 6"></polyline>' +
+                '<line x1="12" y1="2" x2="12" y2="15"></line>' +
+              '</svg>' +
             '</button>' +
           '</div>' +
         '</div>';
