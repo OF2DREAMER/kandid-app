@@ -15,6 +15,8 @@ import unittest
 from pathlib import Path
 
 SERVER_SOURCE = Path(__file__).resolve().with_name("server.py")
+# Local modules server.py imports; the temporary fixture must receive them too.
+LOCAL_RUNTIME_MODULES = ("conditional_requests.py", "release_identity.py")
 STRONG_SECRET = "9f8e7d6c5b4a3928170e1f2a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4"
 WEAK_SECRET = "kandid_super_secure_session_secret_2026"
 DEV_FALLBACK = "kandid_dev_only_session_key_do_not_use_in_prod"
@@ -49,6 +51,10 @@ class EnvironmentSecretMatrixTests(unittest.TestCase):
     def _copy_server(self, directory):
         destination = os.path.join(directory, "server.py")
         shutil.copy2(SERVER_SOURCE, destination)
+        for module_name in LOCAL_RUNTIME_MODULES:
+            shutil.copy2(
+                SERVER_SOURCE.with_name(module_name), os.path.join(directory, module_name)
+            )
         return destination
 
     def _free_port(self):
