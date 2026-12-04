@@ -2029,11 +2029,11 @@ function renderCommunityCards(moments, container, mode) {
         if (!state.currentUser || state.currentUser.id !== m.user_id) {
           var isAttendedSeq = Boolean(m.is_attended || m.user_attended || (state.attendedMoments && state.attendedMoments.has(m.id)));
           if (isAttendedSeq) {
-            iWasThereHtml = '<button type="button" class="i-was-there-btn inline-flex items-center justify-center gap-0.5 px-2 py-0.5 text-[7.5px] rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 font-mono-tag font-semibold tracking-wider uppercase cursor-default select-none whitespace-nowrap" data-moment-id="' + postIdHtml + '" disabled>' +
+            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center gap-0.5 px-2 py-0.5 text-[7.5px] rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition select-none whitespace-nowrap" data-moment-id="' + postIdHtml + '" data-cluster-id="' + jsAttr(m.cluster_id || '') + '" data-variant="sequence" data-attended="1" aria-pressed="true" title="You marked: WAS THERE">' +
               '<span class="font-bold">✓</span> <span>WAS THERE</span>' +
             '</button>';
           } else {
-            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center gap-1 px-2 py-0.5 text-[7.5px] rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition shadow-sm whitespace-nowrap" data-moment-id="' + postIdHtml + '" title="Self-assert contextual attendance">' +
+            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center gap-1 px-2 py-0.5 text-[7.5px] rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition shadow-sm whitespace-nowrap" data-moment-id="' + postIdHtml + '" data-cluster-id="' + jsAttr(m.cluster_id || '') + '" data-variant="sequence" aria-pressed="false" title="Self-assert contextual attendance">' +
               '<span>📍</span> <span>WAS THERE</span>' +
             '</button>';
           }
@@ -2046,11 +2046,11 @@ function renderCommunityCards(moments, container, mode) {
         if (!state.currentUser || state.currentUser.id !== m.user_id) {
           var isAttended = Boolean(m.is_attended || m.user_attended || (state.attendedMoments && state.attendedMoments.has(m.id)));
           if (isAttended) {
-            iWasThereHtml = '<button type="button" class="i-was-there-btn inline-flex items-center justify-center h-6 px-2.5 rounded-full bg-zinc-900/40 border border-zinc-800 text-zinc-500 text-[9px] font-semibold tracking-tight cursor-default select-none whitespace-nowrap" data-moment-id="' + postIdHtml + '" aria-pressed="true" disabled>' +
-              '<span>was there</span>' +
+            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 text-[9px] font-semibold tracking-tight cursor-pointer active:scale-95 transition select-none whitespace-nowrap shadow-sm" data-moment-id="' + postIdHtml + '" data-cluster-id="' + jsAttr(m.cluster_id || '') + '" data-variant="stream" data-attended="1" aria-pressed="true" title="You marked: was there">' +
+              '<span class="font-bold">✓</span> <span>was there</span>' +
             '</button>';
           } else {
-            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center h-6 px-2.5 rounded-full bg-zinc-900/60 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 hover:text-white text-[9px] font-semibold tracking-tight cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm" data-moment-id="' + postIdHtml + '" title="Self-assert contextual attendance">' +
+            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center h-6 px-2.5 rounded-full bg-zinc-900/60 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 hover:text-white text-[9px] font-semibold tracking-tight cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm" data-moment-id="' + postIdHtml + '" data-cluster-id="' + jsAttr(m.cluster_id || '') + '" data-variant="stream" aria-pressed="false" title="Self-assert contextual attendance">' +
               '<span>was there</span>' +
             '</button>';
           }
@@ -18191,13 +18191,9 @@ async function handleClusterModalIWasThere() {
         c.is_attended = true;
         c.attendance_count = res.attendance_count || ((c.attendance_count || 0) + (res.already_participated ? 0 : 1));
       }
-      if (!state.attendedMoments) state.attendedMoments = new Set();
-      state.attendedMoments.add(momentId);
-      document.querySelectorAll('.i-was-there-btn[data-moment-id="' + momentId + '"]').forEach(function(btn) {
-        btn.innerHTML = '<span class="text-amber-400 font-bold">✓</span> <span>I WAS THERE</span>';
-        btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-1 px-3 py-1 rounded-lg bg-zinc-900/60 border border-zinc-800 text-zinc-400 text-[9px] font-mono-tag font-semibold tracking-wider uppercase cursor-default select-none whitespace-nowrap';
-        btn.setAttribute('disabled', 'true');
-        btn.onclick = null;
+      _syncAttendedMomentCache(momentId, res.cluster_id || (c && c.id) || '');
+      _getIWasThereBtns(momentId).forEach(function(btn) {
+        _applyIWasThereBtnAttended(btn, momentId, res.cluster_id || (c && c.id) || '');
       });
       if (iWasThereBtn) {
         iWasThereBtn.innerHTML = '<span class="text-zinc-400 font-bold">✓</span> <span>I Was There</span>';
@@ -18229,13 +18225,136 @@ async function handleClusterModalIWasThere() {
 }
 window.handleClusterModalIWasThere = handleClusterModalIWasThere;
 
+function _getIWasThereBtns(momentId) {
+  var targetId = String(momentId || '');
+  var matches = [];
+  if (!targetId || typeof document === 'undefined' || !document || !document.querySelectorAll) {
+    return matches;
+  }
+  document.querySelectorAll('.i-was-there-btn').forEach(function(btn) {
+    if (btn && btn.dataset && btn.dataset.momentId === targetId) {
+      matches.push(btn);
+    }
+  });
+  return matches;
+}
+
+function _applyIWasThereBtnAttended(btn, momentId, clusterId) {
+  if (!btn) return;
+  var variant = (btn.dataset && btn.dataset.variant) || 'stream';
+  if (variant === 'sequence') {
+    btn.innerHTML = '<span class="font-bold">✓</span> <span>WAS THERE</span>';
+    btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-0.5 px-2 py-0.5 text-[7.5px] rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition select-none whitespace-nowrap';
+  } else {
+    btn.innerHTML = '<span class="font-bold">✓</span> <span>was there</span>';
+    btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 text-[9px] font-semibold tracking-tight cursor-pointer active:scale-95 transition select-none whitespace-nowrap shadow-sm';
+  }
+  if (btn.dataset) {
+    btn.dataset.attended = '1';
+    if (clusterId) btn.dataset.clusterId = clusterId;
+    delete btn.dataset.pending;
+  }
+  btn.removeAttribute('disabled');
+  btn.disabled = false;
+  btn.setAttribute('aria-pressed', 'true');
+  btn.setAttribute('title', variant === 'sequence' ? 'You marked: WAS THERE' : 'You marked: was there');
+  btn.onclick = function(e) {
+    if (e) e.stopPropagation();
+    handleIWasThereClick(momentId);
+  };
+}
+
+function _restoreIWasThereBtns(originalStates) {
+  originalStates.forEach(function(s) {
+    s.el.innerHTML = s.html;
+    s.el.className = s.className;
+    if (s.el.dataset) {
+      delete s.el.dataset.pending;
+      if (s.attendedAttr) s.el.dataset.attended = s.attendedAttr;
+      else delete s.el.dataset.attended;
+    }
+    if (s.disabledAttr !== null) {
+      s.el.setAttribute('disabled', s.disabledAttr);
+      s.el.disabled = true;
+    } else {
+      s.el.removeAttribute('disabled');
+      s.el.disabled = false;
+    }
+    if (s.ariaPressed !== null) s.el.setAttribute('aria-pressed', s.ariaPressed);
+    else s.el.removeAttribute('aria-pressed');
+    if (s.onclickAttr !== null) s.el.setAttribute('onclick', s.onclickAttr);
+    if (typeof s.onclick === 'function') s.el.onclick = s.onclick;
+  });
+}
+
+function _syncAttendedMomentCache(momentId, clusterId) {
+  if (!momentId) return;
+  if (!state.attendedMoments) state.attendedMoments = new Set();
+  state.attendedMoments.add(momentId);
+  if (state.momentCache && state.momentCache[momentId]) {
+    state.momentCache[momentId].is_attended = true;
+    if (clusterId) state.momentCache[momentId].cluster_id = clusterId;
+  }
+  if (Array.isArray(state.campusLastLoadedMoments)) {
+    state.campusLastLoadedMoments.forEach(function(item) {
+      if (item && item.id === momentId) {
+        item.is_attended = true;
+        if (clusterId) item.cluster_id = clusterId;
+      }
+    });
+  }
+}
+
 async function handleIWasThereClick(momentId, openCaptureAfter) {
+  if (!momentId) {
+    showToast('Moment reference not found.');
+    return;
+  }
+  var btns = _getIWasThereBtns(momentId);
+  if (!openCaptureAfter) {
+    if (btns.some(function(b) { return b.dataset && b.dataset.pending === '1'; })) {
+      return;
+    }
+    var alreadyMarked = btns.some(function(b) { return b.dataset && b.dataset.attended === '1'; });
+    if (alreadyMarked) {
+      var knownClusterId = '';
+      for (var i = 0; i < btns.length; i++) {
+        if (btns[i].dataset && btns[i].dataset.clusterId) {
+          knownClusterId = btns[i].dataset.clusterId;
+          break;
+        }
+      }
+      if (!knownClusterId && state.momentCache && state.momentCache[momentId] && state.momentCache[momentId].cluster_id) {
+        knownClusterId = state.momentCache[momentId].cluster_id;
+      }
+      showToast('You marked "was there" ✓');
+      openMomentClusterModal(knownClusterId, momentId);
+      return;
+    }
+  }
+
   var originalStates = [];
-  document.querySelectorAll('.i-was-there-btn[data-moment-id="' + momentId + '"]').forEach(function(btn) {
-    originalStates.push({ el: btn, html: btn.innerHTML, className: btn.className, onclick: btn.onclick });
-    btn.innerHTML = '<span class="text-amber-400 font-bold">✓</span> <span>I WAS THERE</span>';
-    btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-1 px-3 py-1 rounded-lg bg-zinc-900/60 border border-zinc-800 text-zinc-400 text-[9px] font-mono-tag font-semibold tracking-wider uppercase cursor-default select-none whitespace-nowrap';
+  btns.forEach(function(btn) {
+    originalStates.push({
+      el: btn,
+      html: btn.innerHTML,
+      className: btn.className,
+      onclick: btn.onclick,
+      onclickAttr: btn.getAttribute ? btn.getAttribute('onclick') : null,
+      disabledAttr: btn.getAttribute ? btn.getAttribute('disabled') : null,
+      ariaPressed: btn.getAttribute ? btn.getAttribute('aria-pressed') : null,
+      attendedAttr: (btn.dataset && btn.dataset.attended) || ''
+    });
+    if (btn.dataset) btn.dataset.pending = '1';
+    var variant = (btn.dataset && btn.dataset.variant) || 'stream';
+    if (variant === 'sequence') {
+      btn.innerHTML = '<span class="font-bold">✓</span> <span>WAS THERE</span>';
+    } else {
+      btn.innerHTML = '<span class="font-bold">✓</span> <span>was there</span>';
+      btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 text-[9px] font-semibold tracking-tight cursor-default select-none whitespace-nowrap shadow-sm';
+    }
     btn.setAttribute('disabled', 'true');
+    btn.disabled = true;
     btn.onclick = null;
   });
 
@@ -18246,24 +18365,26 @@ async function handleIWasThereClick(momentId, openCaptureAfter) {
     });
     if (res && res.success) {
       showToast(res.message || 'Participation recorded! ✦');
-      if (!state.attendedMoments) state.attendedMoments = new Set();
-      state.attendedMoments.add(momentId);
+      _syncAttendedMomentCache(momentId, res.cluster_id || '');
+      btns.forEach(function(btn) {
+        _applyIWasThereBtnAttended(btn, momentId, res.cluster_id || '');
+      });
 
       if (openCaptureAfter) {
         closeMomentClusterModal();
-        openPerspectiveCapture(res.cluster_id, (res.context && res.context.community_id) || '', (res.context && res.context.location) || '');
+        var commId = (res.context && res.context.community_id) || (res.cluster && res.cluster.community_id) || '';
+        var loc = (res.context && res.context.location) || (res.cluster && res.cluster.originating_context) || '';
+        openPerspectiveCapture(res.cluster_id, commId, loc);
       } else {
         openMomentClusterModal(res.cluster_id, momentId);
       }
     } else {
-      originalStates.forEach(function(s) {
-        s.el.innerHTML = s.html;
-        s.el.className = s.className;
-        s.el.removeAttribute('disabled');
-        s.el.onclick = s.onclick;
-      });
+      _restoreIWasThereBtns(originalStates);
 
-      if (res && (res.code === 'COMMUNITY_MEMBERSHIP_REQUIRED' || res.code === 'COMMUNITY_RESTRICTED')) {
+      if (res && (res._status === 401 || res.code === 'UNAUTHORIZED')) {
+        showToast('Please log in to mark "was there".');
+        if (typeof switchScreenView === 'function') switchScreenView('login');
+      } else if (res && (res.code === 'COMMUNITY_MEMBERSHIP_REQUIRED' || res.code === 'COMMUNITY_RESTRICTED')) {
         showToast('This private event is only accessible to community members.');
       } else {
         var err = 'Participation not authorized.';
@@ -18281,12 +18402,7 @@ async function handleIWasThereClick(momentId, openCaptureAfter) {
     }
   } catch(e) {
     console.error('Error in handleIWasThereClick:', e);
-    originalStates.forEach(function(s) {
-      s.el.innerHTML = s.html;
-      s.el.className = s.className;
-      s.el.removeAttribute('disabled');
-      s.el.onclick = s.onclick;
-    });
+    _restoreIWasThereBtns(originalStates);
     showToast('Failed to record participation.');
   }
 }

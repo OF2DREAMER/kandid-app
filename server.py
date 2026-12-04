@@ -4984,7 +4984,11 @@ def check_moment_context_eligibility(conn, moment, viewer, invite_code=None):
         # Public Community Rule for I Was There / Attendance:
         # If community is PUBLIC, non-member can declare attendance without joining.
         # If community is PRIVATE, non-member requires valid invitation or is blocked.
-        is_private = bool(is_priv_cluster or (c_found and dict(c_found).get("visibility") == "private"))
+        if c_found:
+            c_vis = (dict(c_found).get("visibility") or "public").strip().lower()
+            is_private = c_vis in ("private", "secret")
+        else:
+            is_private = bool(is_priv_cluster)
         if not is_private:
             return True, "PUBLIC_COMMUNITY_ATTENDEE", 2
         else:
@@ -5075,6 +5079,25 @@ def create_or_get_moment_cluster(conn, moment, originator_user_id):
 
     cursor.execute("SELECT * FROM moment_clusters WHERE id = ?", (cluster_id,))
     return dict(cursor.fetchone())
+
+
+def _get_moment_cluster_viewer_flags(cursor, cluster_id, user_id=None):
+    """Return authoritative (perspectives_count, is_attended) for a cluster and optional viewer."""
+    if not cluster_id:
+        return 0, False
+    cursor.execute(
+        "SELECT COUNT(*) FROM moment_cluster_members WHERE cluster_id = ? AND participation_type = 'perspective'",
+        (cluster_id,),
+    )
+    perspectives_count = cursor.fetchone()[0]
+    is_attended = False
+    if user_id:
+        cursor.execute(
+            "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? AND participation_type = 'participant' LIMIT 1",
+            (cluster_id, user_id),
+        )
+        is_attended = bool(cursor.fetchone())
+    return perspectives_count, is_attended
 
 def get_campus_network_state(conn, college_id=None, campus_slug=None, campus_name=None):
     cursor = conn.cursor()
@@ -9251,17 +9274,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     p["primary_community_id"] = p.get("community_id", "")
                     p["primary_community_name"] = p.get("community_name", "")
                     c_id = p.get("cluster_id")
-                    if c_id:
-                        cursor.execute("SELECT COUNT(*) FROM moment_cluster_members WHERE cluster_id = ? AND participation_type = 'perspective'", (c_id,))
-                        p["perspectives_count"] = cursor.fetchone()[0]
-                        if user and user.get("id"):
-                            cursor.execute("SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ?", (c_id, user["id"]))
-                            p["is_attended"] = bool(cursor.fetchone())
-                        else:
-                            p["is_attended"] = False
-                    else:
-                        p["perspectives_count"] = 0
-                        p["is_attended"] = False
+                    p["perspectives_count"], p["is_attended"] = _get_moment_cluster_viewer_flags(
+                        cursor, c_id, user["id"] if user and user.get("id") else None
+                    )
                     live_pulse_moments.append(p)
 
             has_live = len(live_pulse_moments) > 0
@@ -9315,17 +9330,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 m["primary_community_id"] = m.get("community_id", "")
                 m["primary_community_name"] = m.get("community_name", "")
                 c_id = m.get("cluster_id")
-                if c_id:
-                    cursor.execute("SELECT COUNT(*) FROM moment_cluster_members WHERE cluster_id = ? AND participation_type = 'perspective'", (c_id,))
-                    m["perspectives_count"] = cursor.fetchone()[0]
-                    if user and user.get("id"):
-                        cursor.execute("SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ?", (c_id, user["id"]))
-                        m["is_attended"] = bool(cursor.fetchone())
-                    else:
-                        m["is_attended"] = False
-                else:
-                    m["perspectives_count"] = 0
-                    m["is_attended"] = False
+                m["perspectives_count"], m["is_attended"] = _get_moment_cluster_viewer_flags(
+                    cursor, c_id, user["id"] if user and user.get("id") else None
+                )
 
             conn.close()
             return self.send_json(200, {
@@ -9404,6 +9411,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 p["area_tag"] = f"Near {aname} · {p['timeAgo']}"
                 if p.get("drop_id"):
                     p["drop_context"] = {"drop_id": p["drop_id"], "label": "From this Drop"}
+                p["perspectives_count"], p["is_attended"] = _get_moment_cluster_viewer_flags(
+                    cursor, p.get("cluster_id"), user["id"] if user and user.get("id") else None
+                )
 
             # Calculate real authoritative "NOW" metrics (within 2-hour live window: 7200s)
             now_utc = datetime.now(timezone.utc)
@@ -10058,6 +10068,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 p["area"] = loc.replace("Near ", "").strip() or "Quad"
                 if p.get("drop_id"):
                     p["drop_context"] = {"drop_id": p["drop_id"], "label": "From this Drop"}
+                p["perspectives_count"], p["is_attended"] = _get_moment_cluster_viewer_flags(
+                    cursor, p.get("cluster_id"), user["id"] if user and user.get("id") else None
+                )
 
             # Compute authoritative pulse_state from recent moments
             pulse_state = "QUIET RIGHT NOW"
@@ -16066,6 +16079,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
             cluster = create_or_get_moment_cluster(conn, moment, moment["user_id"])
 
             # 4. Idempotency Check
+            cluster_summary = {
+                "id": cluster["id"],
+                "originating_context": cluster.get("originating_context", ""),
+                "cluster_type": cluster.get("cluster_type", "context"),
+                "community_id": cluster.get("community_id", "")
+            }
+            cluster_context = {
+                "community_id": cluster.get("community_id", ""),
+                "drop_id": cluster.get("drop_id", ""),
+                "location": cluster.get("originating_context", "")
+            }
+
             cursor.execute("SELECT * FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? AND participation_type = 'participant'", (cluster["id"], user["id"]))
             existing = cursor.fetchone()
             if existing:
@@ -16078,11 +16103,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "cluster_id": cluster["id"],
                     "attendance_count": att_cnt,
                     "is_attended": True,
-                    "cluster": {
-                        "id": cluster["id"],
-                        "originating_context": cluster.get("originating_context", ""),
-                        "cluster_type": cluster.get("cluster_type", "context")
-                    },
+                    "cluster": cluster_summary,
+                    "context": cluster_context,
                     "message": "You have already self-asserted participation in this moment."
                 })
 
@@ -16101,10 +16123,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "code": "CLUSTER_COOLDOWN"
                 })
 
-            # 6. Register Member
+            # 6. Register Member (idempotent across concurrent taps)
             clsm_id = f"clsm_{uuid.uuid4().hex[:12]}"
             cursor.execute("""
-                INSERT INTO moment_cluster_members (id, cluster_id, user_id, moment_id, participation_type, joined_at)
+                INSERT OR IGNORE INTO moment_cluster_members (id, cluster_id, user_id, moment_id, participation_type, joined_at)
                 VALUES (?, ?, ?, '', 'participant', ?)
             """, (clsm_id, cluster["id"], user["id"], datetime.now().isoformat()))
             conn.commit()
@@ -16127,11 +16149,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "attendance_count": att_cnt,
                 "is_attended": True,
                 "participation_type": "participant",
-                "cluster": {
-                    "id": cluster["id"],
-                    "originating_context": cluster.get("originating_context", ""),
-                    "cluster_type": cluster.get("cluster_type", "context")
-                },
+                "cluster": cluster_summary,
+                "context": cluster_context,
                 "message": "Participation recorded. You can now add your perspective to this moment."
             })
 
