@@ -229,5 +229,80 @@ class ShellIdentityTests(_HandlerFixture):
             self.assertEqual(hashlib.sha256(served).hexdigest()[:12], key, asset_path)
 
 
+class ConditionalRequestTests(_HandlerFixture):
+    """If-None-Match semantics on the dynamic shell and on a static asset."""
+
+    def test_shell_strong_validator_matches(self):
+        etag = self.request("/")[2]["ETag"]
+        status, body, headers = self.request("/", {"If-None-Match": etag})
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+        self.assertEqual(headers.get("ETag"), etag)
+
+    def test_shell_weak_validator_matches(self):
+        etag = self.request("/")[2]["ETag"]
+        status, body, _ = self.request("/", {"If-None-Match": "W/" + etag})
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+
+    def test_shell_multiple_validators_match(self):
+        etag = self.request("/")[2]["ETag"]
+        status, _, _ = self.request("/", {"If-None-Match": '"other-etag", W/%s' % etag})
+        self.assertEqual(status, 304)
+
+    def test_shell_wildcard_matches(self):
+        self.assertEqual(self.request("/", {"If-None-Match": "*"})[0], 304)
+
+    def test_shell_non_matching_validator_returns_full_body(self):
+        status, body, headers = self.request("/", {"If-None-Match": '"stale-etag"'})
+        self.assertEqual(status, 200)
+        self.assertGreater(len(body), 0)
+        self.assertEqual(len(body), int(headers["Content-Length"]))
+
+    def test_static_asset_strong_validator_matches(self):
+        etag = self.request("/app_core.js")[2]["ETag"]
+        status, body, _ = self.request("/app_core.js", {"If-None-Match": etag})
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+
+    def test_static_asset_weak_validator_matches(self):
+        etag = self.request("/app_core.js")[2]["ETag"]
+        self.assertEqual(self.request("/app_core.js", {"If-None-Match": "W/" + etag})[0], 304)
+
+    def test_static_asset_wildcard_matches(self):
+        self.assertEqual(self.request("/app_core.js", {"If-None-Match": "*"})[0], 304)
+
+    def test_static_asset_non_matching_validator_serves_body(self):
+        status, body, _ = self.request("/app_core.js", {"If-None-Match": '"stale-etag"'})
+        self.assertEqual(status, 200)
+        with open(os.path.join(ROOT, "app_core.js"), "rb") as handle:
+            self.assertEqual(body, handle.read())
+
+
+class ShellFallbackTests(_HandlerFixture):
+    """A shell that cannot be rendered must fail observably, never serve stale keys."""
+
+    def test_untransformed_shell_is_never_served(self):
+        with patch.object(server.release_identity, "render_index_html", side_effect=ValueError("boom")):
+            with patch("builtins.print") as printed:
+                status, body, headers = self.request("/")
+        self.assertEqual(status, 503)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(headers.get("Retry-After"), "5")
+        self.assertEqual(len(body), int(headers["Content-Length"]))
+        self.assertNotIn(b"?v=3.4.1", body)
+        self.assertNotIn(b'name="build-commit"', body)
+        self.assertTrue(printed.called, "the failure must be observable")
+        logged = " ".join(str(arg) for call in printed.call_args_list for arg in call.args)
+        self.assertIn("shell_render_failed", logged)
+
+    def test_shell_recovers_after_a_failure(self):
+        with patch.object(server.release_identity, "render_index_html", side_effect=ValueError("boom")):
+            self.assertEqual(self.request("/")[0], 503)
+        status, body, _ = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'name="build-commit"', body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

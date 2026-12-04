@@ -31,6 +31,7 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 
+import conditional_requests
 import release_identity
 
 try:
@@ -7074,11 +7075,34 @@ class KandidHandler(SimpleHTTPRequestHandler):
             target = os.path.abspath(os.path.join(target, "index.html"))
         return target if target == self._root_index_document() else None
 
+    def log_shell_render_failure(self, index_document, error):
+        """Report a shell rendering failure without leaking file or env values."""
+        try:
+            print(
+                "shell_render_failed file=%s error=%s detail=%s"
+                % (os.path.basename(str(index_document)), type(error).__name__, error),
+                flush=True,
+            )
+        except Exception:
+            pass
+
+    def _send_shell_unavailable(self):
+        """Explicit, uncached failure instead of a stale-reference shell."""
+        import io as _io
+        body = b"Kindid is temporarily unavailable. Please retry in a moment.\n"
+        self._cache_control_override = "no-store"
+        self._skip_static_etag = True
+        self.send_response(503)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Retry-After", "5")
+        self.end_headers()
+        return _io.BytesIO(body)
+
     def _send_index_body(self, body):
         """Send the generated shell with a content-derived ETag (200 or 304)."""
         etag = '"%s"' % hashlib.sha256(body).hexdigest()[:32]
-        if_none_match = self.headers.get("If-None-Match", "")
-        if if_none_match and etag in [candidate.strip() for candidate in if_none_match.split(",")]:
+        if conditional_requests.not_modified(self.headers.get("If-None-Match"), etag):
             self.send_response(304)
             self.send_header("ETag", etag)
             self.end_headers()
@@ -7105,15 +7129,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     with open(index_document, "r", encoding="utf-8") as handle:
                         generated = release_identity.render_index_html(handle.read(), STATIC_DIR)
                     return self._send_index_body(generated.encode("utf-8"))
-                except Exception:
-                    pass  # fall back to plain static serving of the shell
+                except Exception as error:
+                    # Never fall through to the raw shell: its asset keys are the
+                    # stale literals this feature exists to replace. Fail loudly,
+                    # observably and without caching.
+                    self.log_shell_render_failure(index_document, error)
+                    return self._send_shell_unavailable()
         try:
             fs_path = self.translate_path(self.path)
             if os.path.isfile(fs_path):
                 etag = self._static_asset_etag(fs_path)
                 if etag:
-                    if_none_match = self.headers.get("If-None-Match", "")
-                    if if_none_match and etag in [candidate.strip() for candidate in if_none_match.split(",")]:
+                    if conditional_requests.not_modified(self.headers.get("If-None-Match"), etag):
                         self.send_response(304)
                         self.send_header("ETag", etag)
                         self.end_headers()

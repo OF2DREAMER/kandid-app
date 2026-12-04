@@ -5,22 +5,38 @@ No production access is required or attempted: the fixture serves controlled
 bytes and a throwaway Git repository supplies the expected blobs.
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(ROOT, "scripts", "verify_deploy.py")
 
+# Pin the test process before importing server so an ambient .env cannot select
+# a real database or a production media provider.
+_TEST_ENV = {
+    "ENVIRONMENT": "test",
+    "DATABASE_URL": "",
+    "BREVO_API_KEY": "",
+    "RESEND_API_KEY": "",
+    "RENDER": "",
+}
+os.environ.update(_TEST_ENV)
+
 import release_identity as release  # noqa: E402
+import server  # noqa: E402
 
 
 def _load_script():
@@ -190,6 +206,120 @@ class VerifyDeployScriptTests(unittest.TestCase):
         result = self.run_script("b" * 40)
         self.assertEqual(result.returncode, 2)
         self.assertIn("not found", result.stderr)
+
+
+class RealHandlerVerifierTests(unittest.TestCase):
+    """The verifier against the real handler and a real Git repository.
+
+    Everything stays on the loopback interface: the expected commit is a
+    temporary repository built from this checkout and the server under test is a
+    local ``server.KandidHandler``. No production host is contacted.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.repo = os.path.join(cls.tmp.name, "expected")
+        os.makedirs(cls.repo)
+        for entry in verify_deploy.MANIFEST + verify_deploy.ACCESS_CONTROL:
+            destination = os.path.join(cls.repo, entry.blob_path)
+            source = os.path.join(ROOT, entry.blob_path)
+            if os.path.exists(source):
+                shutil.copy(source, destination)
+            else:
+                with open(destination, "wb") as handle:
+                    handle.write(b"/* fixture %s */\n" % entry.blob_path.encode())
+        cls._commit("expected assets")
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.KandidHandler)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=5)
+        cls.tmp.cleanup()
+
+    @staticmethod
+    def _git(*args, cwd):
+        subprocess.run(
+            ["git", "-c", "user.email=t@example.com", "-c", "user.name=Fixture", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+        )
+
+    @classmethod
+    def _commit(cls, message):
+        if not os.path.isdir(os.path.join(cls.repo, ".git")):
+            cls._git("init", "-q", cwd=cls.repo)
+        cls._git("add", "-A", cwd=cls.repo)
+        cls._git("commit", "-q", "--allow-empty", "-m", message, cwd=cls.repo)
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=cls.repo, text=True
+        ).strip()
+
+    def setUp(self):
+        # Every test starts from an identical expected state, even after a test
+        # that removed or rewrote a file in the temporary repository.
+        self._git("checkout", "--", ".", cwd=self.repo)
+        self._git("clean", "-fdq", cwd=self.repo)
+        self.commit = self._commit("state for %s" % self._testMethodName)
+
+    def run_script(self, commit):
+        return subprocess.run(
+            [sys.executable, SCRIPT, commit, "--base-url", self.base, "--repo", self.repo],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_loopback_only(self):
+        self.assertTrue(self.base.startswith("http://127.0.0.1:"))
+
+    def test_matching_deployment_passes(self):
+        with patch.dict(os.environ, {"RENDER_GIT_COMMIT": self.commit}):
+            result = self.run_script(self.commit)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASSED", result.stdout)
+
+    def test_modified_asset_is_reported(self):
+        with open(os.path.join(self.repo, "app_core.js"), "wb") as handle:
+            handle.write(b"/* drifted copy */\n")
+        drifted = self._commit("drifted app_core.js")
+        with patch.dict(os.environ, {"RENDER_GIT_COMMIT": drifted}):
+            result = self.run_script(drifted)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("/app_core.js", result.stdout)
+        self.assertIn("content differs", result.stdout)
+
+    def test_missing_build_identity_is_reported(self):
+        without_identity = {k: v for k, v in os.environ.items() if k != "RENDER_GIT_COMMIT"}
+        with patch.dict(os.environ, without_identity, clear=True):
+            result = self.run_script(self.commit)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("/health", result.stdout)
+        self.assertIn("unknown", result.stdout)
+
+    def test_missing_asset_in_commit_is_reported(self):
+        os.remove(os.path.join(self.repo, "observability.js"))
+        missing = self._commit("drop observability.js")
+        with patch.dict(os.environ, {"RENDER_GIT_COMMIT": missing}):
+            result = self.run_script(missing)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("observability.js", result.stdout)
+        self.assertIn("cannot read", result.stdout)
+
+    def test_unexpected_redirect_is_reported_not_treated_as_a_match(self):
+        report = verify_deploy.Report()
+        entry = verify_deploy.Entry(
+            "/about.html", "about.html", "redirect", expect_status=200, expect_location="/"
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify_deploy.check_access_control(report, self.base, entry, 10.0)
+        self.assertEqual(len(report.failures), 1)
+        self.assertIn("expected HTTP 200, got 301", report.failures[0][1])
 
 
 if __name__ == "__main__":
