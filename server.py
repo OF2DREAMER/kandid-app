@@ -31,6 +31,8 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 
+import release_identity
+
 try:
     sys.stdout.reconfigure(line_buffering=True)
     sys.stderr.reconfigure(line_buffering=True)
@@ -6975,6 +6977,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
         # cannot leak into a later response handled by this connection.
         cache_override = getattr(self, "_cache_control_override", None)
         self._cache_control_override = None
+        # The generated SPA shell sets its own content-derived ETag. The on-disk
+        # metadata ETag would describe bytes this response did not serve.
+        skip_static_etag = getattr(self, "_skip_static_etag", False)
+        self._skip_static_etag = False
 
         if cache_override:
             cache_control = cache_override
@@ -6992,7 +6998,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if cache_control.startswith("no-cache"):
                 self.send_header("Pragma", "no-cache")
                 self.send_header("Expires", "0")
-            elif status == 200:
+            elif status == 200 and not skip_static_etag:
                 etag_path = "/index.html" if req_path == "/" else req_path
                 etag = self._static_asset_etag(self.translate_path(etag_path))
                 if etag:
@@ -7055,8 +7061,52 @@ class KandidHandler(SimpleHTTPRequestHandler):
         self.send_json(403, {"error": "Access denied"})
         return None
 
+    def _root_index_document(self):
+        return os.path.abspath(os.path.join(STATIC_DIR, "index.html"))
+
+    def _index_document_for(self, fs_path):
+        """The SPA shell for this request path, or None for any other static file."""
+        try:
+            target = os.path.abspath(fs_path)
+        except (TypeError, ValueError):
+            return None
+        if os.path.isdir(target):
+            target = os.path.abspath(os.path.join(target, "index.html"))
+        return target if target == self._root_index_document() else None
+
+    def _send_index_body(self, body):
+        """Send the generated shell with a content-derived ETag (200 or 304)."""
+        etag = '"%s"' % hashlib.sha256(body).hexdigest()[:32]
+        if_none_match = self.headers.get("If-None-Match", "")
+        if if_none_match and etag in [candidate.strip() for candidate in if_none_match.split(",")]:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.end_headers()
+            return None
+        import io as _io
+        self._skip_static_etag = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", etag)
+        self.end_headers()
+        return _io.BytesIO(body)
+
     def send_head(self):
         """Static file serving with conditional GET (If-None-Match -> 304). API routes never reach here."""
+        try:
+            fs_path = self.translate_path(self.path)
+        except Exception:
+            fs_path = None
+        if fs_path:
+            index_document = self._index_document_for(fs_path)
+            if index_document:
+                try:
+                    with open(index_document, "r", encoding="utf-8") as handle:
+                        generated = release_identity.render_index_html(handle.read(), STATIC_DIR)
+                    return self._send_index_body(generated.encode("utf-8"))
+                except Exception:
+                    pass  # fall back to plain static serving of the shell
         try:
             fs_path = self.translate_path(self.path)
             if os.path.isfile(fs_path):
@@ -7985,6 +8035,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             flags=re.DOTALL,
                         )
 
+                    html_content = release_identity.render_index_html(html_content, STATIC_DIR)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.end_headers()
@@ -8004,6 +8055,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "resend_from_email": FROM_EMAIL,
                 "app_url": APP_URL,
                 "version": "v5.2.2",
+                "commit": release_identity.get_build_commit(),
+                "commit_source": release_identity.get_build_commit_source(),
                 "time": datetime.now().isoformat()
             })
 
