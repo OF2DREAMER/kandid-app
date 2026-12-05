@@ -1,0 +1,72 @@
+name: Python 3.14 compatibility
+
+# Production is reported to run CPython 3.14.3, while the P0-3 workflow pins
+# 3.12 for its pgserver-backed PostgreSQL regression (pgserver publishes wheels
+# up to cp312 only). This job proves the build-identity and cache suites on the
+# production interpreter without touching that 3.12 gate.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: py314-compat-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-3-14-3:
+    name: Build identity and cache suites on Python 3.14.3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14.3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.3"
+
+      - name: Confirm the interpreter matches production
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import sys
+          version = sys.version.split()[0]
+          assert version == "3.14.3", "expected 3.14.3, got %s" % version
+          print("Python", version, sys.executable)
+          PY
+
+      - name: Install production requirements
+        run: python -m pip install -r requirements.txt
+
+      - name: Run build identity and cache suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m unittest -v \
+            test_conditional_requests \
+            test_build_identity \
+            test_asset_cache_busting \
+            test_verify_deploy_script \
+            test_environment_secret_matrix 2>&1 | tee unittest-py314.log
+
+      - name: Require every test to execute
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -s unittest-py314.log ]; then
+            echo "::error::unittest-py314.log is missing or empty; the tests did not run."
+            exit 1
+          fi
+          if grep -Eq "skipped=[1-9]|skipped '" unittest-py314.log; then
+            echo "::error::A test was skipped on Python 3.14.3."
+            grep -nE "skipped=[1-9]|skipped '" unittest-py314.log
+            exit 1
+          fi
+          echo "All Python 3.14.3 tests executed and passed."
