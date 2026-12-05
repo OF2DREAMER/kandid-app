@@ -15,6 +15,7 @@ readable. Runs against the real HTTP handler with an isolated temporary SQLite
 database; no production database, no network geocoder, no Cloudinary.
 """
 
+import base64
 import contextlib
 import glob
 import http.client
@@ -233,6 +234,7 @@ class NearbyGeoPolicyTest(unittest.TestCase):
             self.assertEqual(nearby_geo.normalize_city_label(raw), expected)
 
     def test_07_cursor_is_versioned_and_tamper_evident(self):
+        secret = "unit-cursor-secret-0123456789abcdef"
         cursor = nearby_geo.encode_nearby_cursor({
             "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
             "m": nearby_geo.RADIUS_SCOPE,
@@ -240,25 +242,41 @@ class NearbyGeoPolicyTest(unittest.TestCase):
             "d": 2.5,
             "ts": _ts(0),
             "id": "post_abc",
-        })
-        decoded = nearby_geo.decode_nearby_cursor(cursor)
+        }, secret=secret)
+        self.assertTrue(cursor.startswith("enc2."))
+        # Ciphertext never leaks JSON or float distance to clients.
+        raw_blob = base64.urlsafe_b64decode(cursor[5:] + "=" * (-len(cursor[5:]) % 4))
+        self.assertNotIn(b'"d"', raw_blob)
+        self.assertNotIn(b'"ts"', raw_blob)
+        self.assertNotIn(b"post_abc", raw_blob)
+        self.assertFalse(raw_blob.lstrip().startswith(b"{"))
+
+        decoded = nearby_geo.decode_nearby_cursor(cursor, secret=secret)
         self.assertEqual(decoded["t"], 1)
         self.assertEqual(decoded["d"], 2.5)
+        self.assertIsNone(nearby_geo.decode_nearby_cursor(cursor, secret="wrong-secret"))
+        # Plaintext unsigned JSON Base64 cursors are rejected.
+        unsigned = base64.urlsafe_b64encode(
+            json.dumps({"v": nearby_geo.NEARBY_ELIGIBILITY_VERSION, "m": "radius", "t": 0, "d": 0.0, "ts": _ts(0), "id": "post_abc"}).encode("utf-8")
+        ).decode("ascii").rstrip("=")
+        self.assertIsNone(nearby_geo.decode_nearby_cursor(unsigned, secret=secret))
         # Another eligibility version is not reinterpreted.
         self.assertIsNone(nearby_geo.decode_nearby_cursor(
             nearby_geo.encode_nearby_cursor({
                 "v": "old-version", "m": "radius", "t": 0, "d": 0.0,
                 "ts": _ts(0), "id": "post_abc",
-            })
+            }, secret=secret),
+            secret=secret,
         ))
         for bad in (
             "not-base64!!",
+            "enc2.not-base64!!",
             cursor[:-4] + "AAAA",
-            nearby_geo.encode_nearby_cursor({"v": nearby_geo.NEARBY_ELIGIBILITY_VERSION, "m": "radius", "t": 99, "d": 1.0, "ts": _ts(0), "id": "post_abc"}),
-            nearby_geo.encode_nearby_cursor({"v": nearby_geo.NEARBY_ELIGIBILITY_VERSION, "m": "radius", "t": 0, "d": "far", "ts": _ts(0), "id": "post_abc"}),
+            nearby_geo.encode_nearby_cursor({"v": nearby_geo.NEARBY_ELIGIBILITY_VERSION, "m": "radius", "t": 99, "d": 1.0, "ts": _ts(0), "id": "post_abc"}, secret=secret),
+            nearby_geo.encode_nearby_cursor({"v": nearby_geo.NEARBY_ELIGIBILITY_VERSION, "m": "radius", "t": 0, "d": "far", "ts": _ts(0), "id": "post_abc"}, secret=secret),
             "x" * (nearby_geo.NEARBY_CURSOR_MAX_LEN + 1),
         ):
-            self.assertIsNone(nearby_geo.decode_nearby_cursor(bad))
+            self.assertIsNone(nearby_geo.decode_nearby_cursor(bad, secret=secret))
 
     def test_08_ordering_is_deterministic_on_ties(self):
         rows = [
@@ -352,7 +370,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         server.rate_limiter.buckets.clear()
         conn = server.get_db()
         try:
-            for table in ("reactions", "moment_cluster_members", "moment_clusters", "posts"):
+            for table in ("collective_memory_moments", "collective_memories", "reactions", "moment_cluster_members", "moment_clusters", "posts"):
                 conn.execute("DELETE FROM " + table)
             conn.commit()
         finally:
@@ -890,12 +908,13 @@ class NearbyGeographicFeedTest(unittest.TestCase):
     def test_36_responses_never_carry_raw_distance_or_coordinates(self):
         conn = server.get_db()
         try:
-            _seed(conn, "p_close", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_close_1", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_close_2", coords=NEARBY_3KM, created_at=_ts(2))
             conn.commit()
         finally:
             conn.close()
 
-        status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru")
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=1)
         self.assertEqual(status, 200, body)
         post = body["feed"][0]
         for key in ("distance_km", "_distance_km", "distance", "lat", "lon", "location_coords", "location_lat", "location_lon"):
@@ -905,26 +924,35 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertNotIn("77.595", raw)
         # Only a coarse bucket is exposed.
         self.assertIn(post["distance_bucket"], ("Within 1 km", "1-5 km", "5-25 km", "Same city"))
+        # Next cursor is encrypted and never exposes distance for trilateration.
+        nc = body.get("next_cursor") or ""
+        self.assertTrue(nc.startswith("enc2."), nc)
+        decoded_raw = base64.urlsafe_b64decode(nc[5:] + "=" * (-len(nc[5:]) % 4))
+        self.assertNotIn(b'"d"', decoded_raw)
+        self.assertNotIn(b'"ts"', decoded_raw)
+        self.assertFalse(decoded_raw.lstrip().startswith(b"{"))
+        self.assertIsNone(nearby_geo.decode_nearby_cursor(nc, secret="wrong-secret"))
 
     # -- transport: location never travels in a URL ----------------------
     def test_37_get_with_coordinates_is_refused(self):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            status, body, headers = self._request(
-                "/api/feed?circle=nearby&lat=%s&lon=%s&accuracy=20" % (VIEWER_LAT, VIEWER_LON),
-                token=TOKEN_VIEWER,
-            )
-        log_text = out.getvalue() + err.getvalue()
-        # Even a refused coordinate URL is redacted before it reaches a log.
-        self.assertIn("[redacted]", log_text)
-        self.assertNotIn(str(VIEWER_LAT), log_text)
-        self.assertNotIn(str(VIEWER_LON), log_text)
-        self.assertEqual(status, 400, body)
-        self.assertEqual(body.get("code"), "LOCATION_IN_BODY_REQUIRED")
-        self.assertEqual(headers.get("Cache-Control"), "private, no-store")
-        raw = json.dumps(body)
-        self.assertNotIn(str(VIEWER_LAT), raw)
-        self.assertNotIn(str(VIEWER_LON), raw)
+        for url in (
+            "/api/feed?circle=nearby&lat=%s&lon=%s&accuracy=20" % (VIEWER_LAT, VIEWER_LON),
+            "/api/feed?circle=nearby&%%6cat=%s&%%6con=%s&accuracy=20" % (VIEWER_LAT, VIEWER_LON),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status, body, headers = self._request(url, token=TOKEN_VIEWER)
+            log_text = out.getvalue() + err.getvalue()
+            # Even a refused coordinate URL (raw or percent-encoded) is redacted before logging.
+            self.assertIn("[redacted]", log_text)
+            self.assertNotIn(str(VIEWER_LAT), log_text)
+            self.assertNotIn(str(VIEWER_LON), log_text)
+            self.assertEqual(status, 400, body)
+            self.assertEqual(body.get("code"), "LOCATION_IN_BODY_REQUIRED")
+            self.assertEqual(headers.get("Cache-Control"), "private, no-store")
+            raw = json.dumps(body)
+            self.assertNotIn(str(VIEWER_LAT), raw)
+            self.assertNotIn(str(VIEWER_LON), raw)
         # The endpoint this suite drives carries no coordinates at all.
         self.assertNotIn("lat=", NEARBY_ENDPOINT)
         self.assertNotIn("lon=", NEARBY_ENDPOINT)
@@ -1312,6 +1340,147 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_52_rate_limit_ignores_spoofed_ip_headers_from_untrusted_peer(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_rl_ok", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        prev = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        try:
+            hit_429 = False
+            for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT + 5):
+                status, body, _ = self._request(
+                    NEARBY_ENDPOINT,
+                    method="POST",
+                    body=_nearby_body(lat=12.0 + i * 0.05),
+                    headers_extra={
+                        "CF-Connecting-IP": f"198.51.100.{(i % 250) + 1}",
+                        "X-Forwarded-For": f"203.0.113.{(i % 250) + 1}",
+                    },
+                )
+                if status == 429:
+                    hit_429 = True
+                    self.assertEqual(body.get("code"), "NEARBY_RATE_LIMITED")
+                    break
+                self.assertEqual(status, 200, body)
+            self.assertTrue(hit_429, "Untrusted spoofed IP headers bypassed per-client rate limit")
+        finally:
+            server.rate_limiter.buckets.clear()
+            if prev is not None:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = prev
+
+    def test_53_memories_detail_never_exposes_raw_coordinates(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "m_mem_pub_root", coords=(12.972111, 77.595222), circle="campus", primary_community_id=COMM_PUBLIC, cluster_id="cls_mem_pub", created_at=_ts(1))
+            _seed(conn, "m_mem_pub_persp", coords=(12.972333, 77.595444), circle="campus", primary_community_id=COMM_PUBLIC, cluster_id="cls_mem_pub", created_at=_ts(2))
+            _seed(conn, "m_mem_priv_root", coords=(12.972555, 77.595666), circle="campus", primary_community_id=COMM_PRIVATE, created_at=_ts(3))
+            conn.execute(
+                "INSERT INTO moment_clusters (id, cluster_type, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status) "
+                "VALUES ('cls_mem_pub', 'context', 'm_mem_pub_root', ?, ?, '', 'public', 'active')",
+                (UID_AUTHOR, COMM_PUBLIC),
+            )
+            conn.execute(
+                "INSERT INTO moment_cluster_members (id, cluster_id, moment_id, user_id, participation_type) "
+                "VALUES ('mcm_mem_p1', 'cls_mem_pub', 'm_mem_pub_persp', ?, 'perspective')",
+                (UID_OTHER,),
+            )
+            conn.execute(
+                "INSERT INTO collective_memories (id, campus, community_id, community_name, title, creator_id) "
+                "VALUES ('mem_pub_1', 'Nearby Public Hub', ?, 'Nearby Public Hub', 'Public Memory', ?)",
+                (COMM_PUBLIC, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO collective_memories (id, campus, community_id, community_name, title, creator_id) "
+                "VALUES ('mem_priv_1', 'Nearby Private Vault', ?, 'Nearby Private Vault', 'Private Memory', ?)",
+                (COMM_PRIVATE, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO collective_memory_moments (id, memory_id, moment_id, sort_order) "
+                "VALUES ('cmm_1', 'mem_pub_1', 'm_mem_pub_root', 0)"
+            )
+            conn.execute(
+                "INSERT INTO collective_memory_moments (id, memory_id, moment_id, sort_order) "
+                "VALUES ('cmm_2', 'mem_priv_1', 'm_mem_priv_root', 0)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        st_pub, body_pub, _ = self._request("/api/community/memories/detail?id=mem_pub_1")
+        self.assertEqual(st_pub, 200, body_pub)
+        self.assertEqual(len(body_pub["moments"]), 1)
+        m_pub = body_pub["moments"][0]
+        self.assertEqual(len(m_pub["perspectives"]), 1)
+        p_pub = m_pub["perspectives"][0]
+        for obj in (m_pub, p_pub):
+            for field in server.PRIVATE_LOCATION_FIELDS:
+                self.assertNotIn(field, obj)
+        raw_pub = json.dumps(body_pub)
+        for coord_part in ("12.972111", "77.595222", "12.972333", "77.595444"):
+            self.assertNotIn(coord_part, raw_pub)
+
+        st_priv, body_priv, _ = self._request("/api/community/memories/detail?id=mem_priv_1", token=TOKEN_AUTHOR)
+        self.assertEqual(st_priv, 200, body_priv)
+        m_priv = body_priv["moments"][0]
+        for field in server.PRIVATE_LOCATION_FIELDS:
+            self.assertNotIn(field, m_priv)
+        raw_priv = json.dumps(body_priv)
+        for coord_part in ("12.972555", "77.595666"):
+            self.assertNotIn(coord_part, raw_priv)
+
+    def test_54_nearby_tier_probing_city_fallback_starvation_boundary_and_antimeridian(self):
+        conn = server.get_db()
+        try:
+            for idx in range(2100):
+                _seed(conn, f"p_edge_{idx:04d}", coords=NEARBY_10KM, created_at=_ts(5000 + idx))
+            _seed(conn, "p_ultra_close_1", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_ultra_close_2", coords=HERE, created_at=_ts(2))
+
+            for idx in range(2100):
+                _seed(conn, f"p_mum_city_{idx:04d}", coords=None, city="Mumbai", created_at=_ts(5000 + idx))
+            _seed(conn, "p_blr_city_1", coords=None, city="Bengaluru", created_at=_ts(10))
+            _seed(conn, "p_blr_city_2", coords=None, city="Bengaluru", created_at=_ts(11))
+            conn.commit()
+        finally:
+            conn.close()
+
+        st_a, body_a, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=20)
+        self.assertEqual(st_a, 200, body_a)
+        ids_a = self._ids(body_a["feed"])
+        self.assertIn("p_ultra_close_1", ids_a)
+        self.assertIn("p_ultra_close_2", ids_a)
+
+        conn = server.get_db()
+        try:
+            conn.execute("DELETE FROM posts WHERE id LIKE 'p_edge_%' OR id LIKE 'p_ultra_close_%'")
+            _seed(conn, "p_25k_a", coords=NEARBY_10KM, created_at=_ts(20))
+            _seed(conn, "p_25k_b", coords=(13.0716, 77.5946), created_at=_ts(21))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=2, limit_pages=5)
+        self.assertEqual(seen, ["p_25k_a", "p_25k_b", "p_blr_city_2", "p_blr_city_1"])
+        self.assertTrue(pages[0]["has_more"])
+        self.assertTrue(pages[0]["next_cursor"])
+
+        conn = server.get_db()
+        try:
+            conn.execute("DELETE FROM posts")
+            _seed(conn, "p_seam", coords=(0.0, -179.999), created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+        bands = nearby_geo.longitude_bands(0.0, 179.999, 1.0)
+        self.assertEqual(len(bands), 2)
+        st_seam, body_seam, _ = self._nearby(lat=0.0, lon=179.999, accuracy=10, token=TOKEN_VIEWER, limit=10)
+        self.assertEqual(st_seam, 200, body_seam)
+        self.assertEqual(self._ids(body_seam["feed"]), ["p_seam"])
+
 
 class NearbyGeographicFeedPostgresTest(unittest.TestCase):
     """Real isolated PostgreSQL verification for Nearby geography & exclusion."""
@@ -1361,6 +1530,15 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             cp = os.path.join(prefix, "pg_ctl")
             if os.path.isfile(ci) and os.path.isfile(cp):
                 return ci, cp
+        try:
+            import pgserver
+            pg_bin = os.path.join(os.path.dirname(os.path.abspath(pgserver.__file__)), "pginstall", "bin")
+            ci = os.path.join(pg_bin, "initdb")
+            cp = os.path.join(pg_bin, "pg_ctl")
+            if os.path.isfile(ci) and os.path.isfile(cp):
+                return ci, cp
+        except Exception:
+            pass
         return None, None
 
     @classmethod
@@ -1528,14 +1706,14 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
         server.rate_limiter.buckets.clear()
         conn = server.get_db()
         try:
-            for table in ("reactions", "moment_cluster_members", "moment_clusters", "posts"):
+            for table in ("collective_memory_moments", "collective_memories", "reactions", "moment_cluster_members", "moment_clusters", "posts"):
                 conn.execute("DELETE FROM " + table)
             conn.commit()
         finally:
             conn.close()
 
-    def _request(self, path, token=None, city=None, method="GET", body=None):
-        headers = {}
+    def _request(self, path, token=None, city=None, method="GET", body=None, headers_extra=None):
+        headers = dict(headers_extra or {})
         if token:
             headers["Authorization"] = "Bearer " + token
         if city:
@@ -1562,6 +1740,9 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             except Exception:
                 return code, {"raw": raw}, hdrs
 
+    def _ids(self, feed):
+        return [item["id"] for item in feed]
+
     def _nearby(self, token=None, city=None, lat=VIEWER_LAT, lon=VIEWER_LON, accuracy=20, cursor="", limit=None):
         return self._request(
             NEARBY_ENDPOINT,
@@ -1571,9 +1752,9 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             body=_nearby_body(lat, lon, accuracy, cursor, limit),
         )
 
-    def _walk_nearby(self, token=TOKEN_VIEWER, city=None, limit=None):
+    def _walk_nearby(self, token=TOKEN_VIEWER, city=None, limit=None, limit_pages=30):
         seen, pages, cursor = [], [], ""
-        for _ in range(30):
+        for _ in range(limit_pages):
             status, body, _ = self._nearby(token=token, city=city, cursor=cursor, limit=limit)
             self.assertEqual(status, 200, body)
             pages.append(body)
@@ -2060,6 +2241,10 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
         self.assertEqual(mig.redact_dsn("postgresql://admin:supersecret@db.example.com:5432/prod"), "postgresql://db.example.com:5432/prod")
         secured = mig.enforce_secure_postgres_dsn("postgresql://u:pw@db.example.com:5432/prod")
         self.assertIn("sslmode=require", secured)
+        # hostaddr & empty host override must NOT bypass TLS enforcement.
+        secured_ha = mig.enforce_secure_postgres_dsn("postgresql://u:pw@localhost:5432/prod?hostaddr=203.0.113.10&sslmode=disable")
+        self.assertIn("sslmode=require", secured_ha)
+        self.assertNotIn("sslmode=disable", secured_ha)
 
         p_no_confirm = subprocess.run(
             [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--target-host", self._target_host, "--apply"],
@@ -2535,6 +2720,147 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
             )
             shutil.rmtree(tcp_dir, ignore_errors=True)
+
+    def test_52_rate_limit_ignores_spoofed_ip_headers_from_untrusted_peer(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_rl_ok", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        prev = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        try:
+            hit_429 = False
+            for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT + 5):
+                status, body, _ = self._request(
+                    NEARBY_ENDPOINT,
+                    method="POST",
+                    body=_nearby_body(lat=12.0 + i * 0.05),
+                    headers_extra={
+                        "CF-Connecting-IP": f"198.51.100.{(i % 250) + 1}",
+                        "X-Forwarded-For": f"203.0.113.{(i % 250) + 1}",
+                    },
+                )
+                if status == 429:
+                    hit_429 = True
+                    self.assertEqual(body.get("code"), "NEARBY_RATE_LIMITED")
+                    break
+                self.assertEqual(status, 200, body)
+            self.assertTrue(hit_429, "Untrusted spoofed IP headers bypassed per-client rate limit")
+        finally:
+            server.rate_limiter.buckets.clear()
+            if prev is not None:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = prev
+
+    def test_53_memories_detail_never_exposes_raw_coordinates(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "m_mem_pub_root", coords=(12.972111, 77.595222), circle="campus", primary_community_id=COMM_PUBLIC, cluster_id="cls_mem_pub", created_at=_ts(1))
+            _seed(conn, "m_mem_pub_persp", coords=(12.972333, 77.595444), circle="campus", primary_community_id=COMM_PUBLIC, cluster_id="cls_mem_pub", created_at=_ts(2))
+            _seed(conn, "m_mem_priv_root", coords=(12.972555, 77.595666), circle="campus", primary_community_id=COMM_PRIVATE, created_at=_ts(3))
+            conn.execute(
+                "INSERT INTO moment_clusters (id, cluster_type, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status) "
+                "VALUES ('cls_mem_pub', 'context', 'm_mem_pub_root', ?, ?, '', 'public', 'active')",
+                (UID_AUTHOR, COMM_PUBLIC),
+            )
+            conn.execute(
+                "INSERT INTO moment_cluster_members (id, cluster_id, moment_id, user_id, participation_type) "
+                "VALUES ('mcm_mem_p1', 'cls_mem_pub', 'm_mem_pub_persp', ?, 'perspective')",
+                (UID_OTHER,),
+            )
+            conn.execute(
+                "INSERT INTO collective_memories (id, campus, community_id, community_name, title, creator_id) "
+                "VALUES ('mem_pub_1', 'Nearby Public Hub', ?, 'Nearby Public Hub', 'Public Memory', ?)",
+                (COMM_PUBLIC, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO collective_memories (id, campus, community_id, community_name, title, creator_id) "
+                "VALUES ('mem_priv_1', 'Nearby Private Vault', ?, 'Nearby Private Vault', 'Private Memory', ?)",
+                (COMM_PRIVATE, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO collective_memory_moments (id, memory_id, moment_id, sort_order) "
+                "VALUES ('cmm_1', 'mem_pub_1', 'm_mem_pub_root', 0)"
+            )
+            conn.execute(
+                "INSERT INTO collective_memory_moments (id, memory_id, moment_id, sort_order) "
+                "VALUES ('cmm_2', 'mem_priv_1', 'm_mem_priv_root', 0)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        st_pub, body_pub, _ = self._request("/api/community/memories/detail?id=mem_pub_1")
+        self.assertEqual(st_pub, 200, body_pub)
+        self.assertEqual(len(body_pub["moments"]), 1)
+        m_pub = body_pub["moments"][0]
+        self.assertEqual(len(m_pub["perspectives"]), 1)
+        p_pub = m_pub["perspectives"][0]
+        for obj in (m_pub, p_pub):
+            for field in server.PRIVATE_LOCATION_FIELDS:
+                self.assertNotIn(field, obj)
+        raw_pub = json.dumps(body_pub)
+        for coord_part in ("12.972111", "77.595222", "12.972333", "77.595444"):
+            self.assertNotIn(coord_part, raw_pub)
+
+        st_priv, body_priv, _ = self._request("/api/community/memories/detail?id=mem_priv_1", token=TOKEN_AUTHOR)
+        self.assertEqual(st_priv, 200, body_priv)
+        m_priv = body_priv["moments"][0]
+        for field in server.PRIVATE_LOCATION_FIELDS:
+            self.assertNotIn(field, m_priv)
+        raw_priv = json.dumps(body_priv)
+        for coord_part in ("12.972555", "77.595666"):
+            self.assertNotIn(coord_part, raw_priv)
+
+    def test_54_nearby_tier_probing_city_fallback_starvation_boundary_and_antimeridian(self):
+        conn = server.get_db()
+        try:
+            for idx in range(2100):
+                _seed(conn, f"p_edge_{idx:04d}", coords=NEARBY_10KM, created_at=_ts(5000 + idx))
+            _seed(conn, "p_ultra_close_1", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_ultra_close_2", coords=HERE, created_at=_ts(2))
+
+            for idx in range(2100):
+                _seed(conn, f"p_mum_city_{idx:04d}", coords=None, city="Mumbai", created_at=_ts(5000 + idx))
+            _seed(conn, "p_blr_city_1", coords=None, city="Bengaluru", created_at=_ts(10))
+            _seed(conn, "p_blr_city_2", coords=None, city="Bengaluru", created_at=_ts(11))
+            conn.commit()
+        finally:
+            conn.close()
+
+        st_a, body_a, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=20)
+        self.assertEqual(st_a, 200, body_a)
+        ids_a = self._ids(body_a["feed"])
+        self.assertIn("p_ultra_close_1", ids_a)
+        self.assertIn("p_ultra_close_2", ids_a)
+
+        conn = server.get_db()
+        try:
+            conn.execute("DELETE FROM posts WHERE id LIKE 'p_edge_%' OR id LIKE 'p_ultra_close_%'")
+            _seed(conn, "p_25k_a", coords=NEARBY_10KM, created_at=_ts(20))
+            _seed(conn, "p_25k_b", coords=(13.0716, 77.5946), created_at=_ts(21))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=2, limit_pages=5)
+        self.assertEqual(seen, ["p_25k_a", "p_25k_b", "p_blr_city_2", "p_blr_city_1"])
+        self.assertTrue(pages[0]["has_more"])
+        self.assertTrue(pages[0]["next_cursor"])
+
+        conn = server.get_db()
+        try:
+            conn.execute("DELETE FROM posts")
+            _seed(conn, "p_seam", coords=(0.0, -179.999), created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+        bands = nearby_geo.longitude_bands(0.0, 179.999, 1.0)
+        self.assertEqual(len(bands), 2)
+        st_seam, body_seam, _ = self._nearby(lat=0.0, lon=179.999, accuracy=10, token=TOKEN_VIEWER, limit=10)
+        self.assertEqual(st_seam, 200, body_seam)
+        self.assertEqual(self._ids(body_seam["feed"]), ["p_seam"])
 
 
 if __name__ == "__main__":

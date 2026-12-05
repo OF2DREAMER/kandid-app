@@ -59,6 +59,8 @@ jobs:
             echo "=== SUITE: ${spec} ===" | tee -a unittest.log
             python -m unittest -v ${spec} 2>&1 | tee -a unittest.log
           done
+          echo "=== SUITE: test_nearby_frontend_geo.js ===" | tee -a unittest.log
+          node test_nearby_frontend_geo.js 2>&1 | tee -a unittest.log
 
       - name: Require PostgreSQL regressions to execute, not skip
         if: always()
@@ -101,4 +103,8 @@ jobs:
             grep -nE "^(=== SUITE:|Ran |OK|FAILED)" unittest.log || true
             exit 1
           fi
-          echo "All 6 suites (PostgreSQL + Community exclusion) executed and passed; no tests were skipped."
+          if ! grep -Eq "^OK - [0-9]+ checks, 0 failure\(s\)$" unittest.log; then
+            echo "::error::test_nearby_frontend_geo.js did not pass with 0 failures"
+            exit 1
+          fi
+          echo "All 7 suites (PostgreSQL + Community exclusion + Nearby JS engine) executed and passed; no tests were skipped."

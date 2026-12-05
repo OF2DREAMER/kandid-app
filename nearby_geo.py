@@ -18,9 +18,13 @@ Privacy invariants (enforced by the callers and asserted by the tests):
 
 import base64
 import hashlib
+import hmac
 import json
 import math
+import os
 import re
+
+_PROCESS_CURSOR_KEY = os.urandom(32)
 
 # Bumped whenever eligibility, ordering, radius or cursor semantics change.
 # Part of the cursor payload and of the client cache identity, so a stale
@@ -260,14 +264,43 @@ def haversine_km(coords1, coords2):
     return EARTH_RADIUS_KM * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def _derive_cursor_keys(secret=None):
+    if isinstance(secret, bytes):
+        root = secret
+    elif isinstance(secret, str) and secret.strip():
+        root = secret.strip().encode("utf-8")
+    else:
+        root = _PROCESS_CURSOR_KEY
+    enc_key = hmac.new(root, b"kandid-nearby-cursor-enc-v2", hashlib.sha256).digest()
+    mac_key = hmac.new(root, b"kandid-nearby-cursor-mac-v2", hashlib.sha256).digest()
+    return enc_key, mac_key
+
+
+def _ctr_xor(enc_key, nonce, data):
+    out = bytearray(len(data))
+    pos = 0
+    counter = 0
+    while pos < len(data):
+        block = hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        take = min(len(block), len(data) - pos)
+        for i in range(take):
+            out[pos + i] = data[pos + i] ^ block[i]
+        pos += take
+        counter += 1
+    return bytes(out)
+
+
+def viewer_cell_hash(lat, lon):
+    """Short opaque digest of the snapped viewer cell for cursor binding."""
+    return hashlib.sha256(f"{float(lat):.4f},{float(lon):.4f}".encode("utf-8")).hexdigest()[:12]
+
+
 def bounding_box(lat, lon, radius_km):
     """SQL-friendly ``(min_lat, max_lat, min_lon, max_lon)`` prefilter.
 
     The box is a superset of the true circle; the exact haversine test is
     applied afterwards. Longitude is widened by ``1/cos(lat)`` and clamped at
-    +/-180, where the caller may examine a wrapped band only by narrowing the
-    radius -- Nearby radii never reach the antimeridian for real product data,
-    and clamping can only exclude candidates, never include a wrong one.
+    +/-180 for single-band callers; see ``longitude_bands`` for antimeridian wrap.
     """
     lat = float(lat)
     lon = float(lon)
@@ -280,6 +313,26 @@ def bounding_box(lat, lon, radius_km):
     min_lon = max(-180.0, lon - delta_lon)
     max_lon = min(180.0, lon + delta_lon)
     return min_lat, max_lat, min_lon, max_lon
+
+
+def longitude_bands(lat, lon, radius_km):
+    """Return one or two ``(min_lon, max_lon)`` SQL ranges, handling +/-180 wrap."""
+    lat = float(lat)
+    lon = float(lon)
+    radius_km = float(radius_km)
+    if abs(lat) >= 89.9:
+        return [(-180.0, 180.0)]
+    cos_lat = math.cos(math.radians(max(-89.9, min(89.9, lat))))
+    delta_lon = math.degrees(radius_km / (EARTH_RADIUS_KM * max(cos_lat, 1e-6)))
+    if delta_lon >= 180.0:
+        return [(-180.0, 180.0)]
+    lo = lon - delta_lon
+    hi = lon + delta_lon
+    if lo < -180.0:
+        return [(-180.0, hi), (lo + 360.0, 180.0)]
+    if hi > 180.0:
+        return [(-180.0, hi - 360.0), (lo, 180.0)]
+    return [(lo, hi)]
 
 
 def select_radius_tier(distances_km, limit):
@@ -366,28 +419,52 @@ def public_location_label(city, scope, distance_km=None):
     return " \u00b7 ".join(parts)
 
 
-def encode_nearby_cursor(payload):
-    """Encode a validated cursor dict as an opaque URL-safe string."""
+def encode_nearby_cursor(payload, secret=None):
+    """Encrypt and MAC-authenticate a Nearby cursor as an opaque URL-safe string.
+
+    Encrypting prevents clients from decoding internal distances (blocking
+    trilateration attacks), and Encrypt-then-MAC rejects any tampering or forgery.
+    """
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    enc_key, mac_key = _derive_cursor_keys(secret)
+    nonce = os.urandom(16)
+    ciphertext = _ctr_xor(enc_key, nonce, raw)
+    tag = hmac.new(mac_key, b"enc2:" + nonce + ciphertext, hashlib.sha256).digest()
+    token = base64.urlsafe_b64encode(nonce + tag + ciphertext).decode("ascii").rstrip("=")
+    return "enc2." + token
 
 
-def decode_nearby_cursor(cursor_str):
-    """Decode and validate a Nearby cursor.
+def decode_nearby_cursor(cursor_str, secret=None):
+    """Decrypt, authenticate, and validate a Nearby cursor.
 
-    Returns ``None`` for anything malformed, oversized, from another
-    eligibility version, from another radius tier set, or carrying an
-    unparseable tie-breaker. A rejected cursor makes the caller serve the first
-    page: it can only ever cause a restart, never an eligibility bypass,
-    because the full predicate is re-applied on every page.
+    Returns ``None`` for anything unsigned, tampered, malformed, oversized,
+    decrypted under another secret, or from another eligibility version. A
+    rejected cursor restarts from page 1 rather than bypassing eligibility.
     """
     if _blank(cursor_str) or not isinstance(cursor_str, str):
         return None
     if len(cursor_str) > NEARBY_CURSOR_MAX_LEN:
         return None
+    if not cursor_str.startswith("enc2."):
+        return None
+    encoded = cursor_str[5:]
     try:
-        padded = cursor_str + "=" * (-len(cursor_str) % 4)
-        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        padded = encoded + "=" * (-len(encoded) % 4)
+        blob = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except (ValueError, TypeError, UnicodeError):
+        return None
+    if len(blob) < 16 + 32 + 2:
+        return None
+    nonce = blob[:16]
+    tag = blob[16:48]
+    ciphertext = blob[48:]
+    enc_key, mac_key = _derive_cursor_keys(secret)
+    expected_tag = hmac.new(mac_key, b"enc2:" + nonce + ciphertext, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        return None
+    try:
+        plaintext = _ctr_xor(enc_key, nonce, ciphertext)
+        data = json.loads(plaintext.decode("utf-8"))
     except (ValueError, TypeError, UnicodeError):
         return None
     if not isinstance(data, dict):
@@ -416,11 +493,20 @@ def decode_nearby_cursor(cursor_str):
             return None
         cursor["t"] = tier
         cursor["d"] = distance
+        vh = data.get("vh")
+        if vh is not None:
+            if not isinstance(vh, str) or not re.match(r"^[0-9a-f]{12}$", vh):
+                return None
+            cursor["vh"] = vh
     else:
         city_hash = data.get("ch")
         if not isinstance(city_hash, str) or not re.match(r"^[0-9a-f]{12}$", city_hash):
             return None
         cursor["ch"] = city_hash
+        if "s" in data:
+            if data.get("s") not in (0, 1, False, True):
+                return None
+            cursor["s"] = 1 if data.get("s") else 0
     return cursor
 
 
@@ -448,6 +534,8 @@ def after_radius_cursor(distance_km, created_at, entity_id, cursor):
 def after_city_cursor(created_at, entity_id, cursor):
     """True when a (created_at desc, id desc) row sorts after a city cursor."""
     if not cursor or cursor.get("m") != CITY_SCOPE:
+        return True
+    if cursor.get("s"):
         return True
     cursor_ts = str(cursor.get("ts") or "")
     cursor_id = str(cursor.get("id") or "")

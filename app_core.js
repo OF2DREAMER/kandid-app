@@ -1004,6 +1004,10 @@ function showNearbyEmptyState() {
     locState.classList.add('hidden');
     locState.style.display = 'none';
   }
+  var container = document.getElementById('nearbyMomentsContainer');
+  if (container) {
+    container.style.display = 'none';
+  }
   var emptyState = document.getElementById('nearbyEmptyState');
   if (emptyState) {
     emptyState.classList.remove('hidden');
@@ -5052,6 +5056,11 @@ function _resetFeedSessionState() {
     state.activeDetailMoment = null;
     state.currentViewingCluster = null;
     state.activeClusterMomentId = null;
+    state.currentGeoCoords = null;
+    state._nearbyPagination = null;
+    if (typeof _nearbyGeoFixCache !== 'undefined' && _nearbyGeoFixCache) {
+      _nearbyGeoFixCache = { lat: null, lon: null, accuracy: 0, at: 0 };
+    }
     _invalidateFeedSessionRequests();
     if (typeof _releaseCommunityUiControls === 'function') {
       _releaseCommunityUiControls({ releaseLoad: true, releaseMore: true, force: true, clearDom: true });
@@ -14757,6 +14766,11 @@ function logoutUser() {
   if (feedStreamEl) feedStreamEl.innerHTML = '';
   var nearbyStreamEl = typeof document !== 'undefined' && document ? document.getElementById('nearbyMomentsContainer') : null;
   if (nearbyStreamEl) nearbyStreamEl.innerHTML = '';
+  state.currentGeoCoords = null;
+  state._nearbyPagination = null;
+  if (typeof _nearbyGeoFixCache !== 'undefined' && _nearbyGeoFixCache) {
+    _nearbyGeoFixCache = { lat: null, lon: null, accuracy: 0, at: 0 };
+  }
   showToast('Logged out successfully. Redirecting...');
   setTimeout(function() {
     window.location.reload();
@@ -17818,6 +17832,7 @@ async function loadNearbyScreen() {
     emptyState.style.display = 'none';
   }
   if (container && !hasRenderedNearbyCards) {
+    container.style.display = 'block';
     container.innerHTML = _feedCardSkeletonHtml(2);
     if (container.dataset) {
       container.dataset.nearbyLoading = '1';
@@ -17878,25 +17893,48 @@ async function loadNearbyScreen() {
       delete container.dataset.nearbyLoading;
       delete container.dataset.nearbyError;
     }
+    var nextCursor = String(data.next_cursor || '');
+    var hasMore = Boolean(data.has_more && nextCursor && data.feed.length > 0);
+    state._nearbyPagination = {
+      cursor: nextCursor,
+      hasMore: hasMore,
+      isLoading: false,
+      fix: { lat: fix.lat, lon: fix.lon, accuracy: typeof fix.accuracy === 'number' ? fix.accuracy : 0 },
+      reqGen: (reqCtx && typeof reqCtx.requestGen === 'number') ? reqCtx.requestGen : 0
+    };
     if (cleanNearby.length === 0) {
       if (emptyState) {
         emptyState.classList.remove('hidden');
         emptyState.style.display = 'flex';
       }
-      if (container) container.innerHTML = '';
+      if (container) {
+        container.innerHTML = '';
+        container.style.display = 'none';
+      }
     } else {
       if (emptyState) {
         emptyState.classList.add('hidden');
         emptyState.style.display = 'none';
       }
       if (container) {
+        container.style.display = 'block';
         container.innerHTML = '';
 
         // 1. Happening Nearby Header & Moments Cards
         var momentsBox = document.createElement('div');
+        momentsBox.id = 'nearbyMomentsList';
         momentsBox.className = 'space-y-4';
         renderFeedCards(cleanNearby, momentsBox, { append: false, circle: 'nearby', clusters: nearbyClusterCtx });
         container.appendChild(momentsBox);
+        if (hasMore) {
+          var moreBtn = document.createElement('button');
+          moreBtn.id = 'nearbyLoadMoreBtn';
+          moreBtn.type = 'button';
+          moreBtn.className = 'w-full mt-4 py-3 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-mono-tag uppercase tracking-wider rounded-2xl cursor-pointer transition';
+          moreBtn.textContent = 'Load More Nearby';
+          moreBtn.onclick = function() { loadMoreNearbyMoments(); };
+          container.appendChild(moreBtn);
+        }
       }
     }
   } else if (container && !hasRenderedNearbyCards) {
@@ -17904,9 +17942,64 @@ async function loadNearbyScreen() {
       delete container.dataset.nearbyLoading;
       container.dataset.nearbyError = '1';
     }
+    container.style.display = 'block';
     container.innerHTML = _feedErrorStateHtml(data, 'loadNearbyScreen()', "Couldn't load Nearby Moments.");
   }
 }
+
+async function loadMoreNearbyMoments() {
+  var pg = state._nearbyPagination;
+  if (!pg || pg.isLoading || !pg.hasMore || !pg.cursor || !pg.fix) return;
+  var container = document.getElementById('nearbyMomentsContainer');
+  var momentsBox = document.getElementById('nearbyMomentsList') || container;
+  var moreBtn = document.getElementById('nearbyLoadMoreBtn');
+  pg.isLoading = true;
+  if (moreBtn) {
+    moreBtn.disabled = true;
+    moreBtn.textContent = 'Loading more...';
+  }
+  var data = null;
+  try {
+    data = await apiRequest(
+      '/api/nearby/feed',
+      {
+        method: 'POST',
+        body: {
+          lat: pg.fix.lat,
+          lon: pg.fix.lon,
+          accuracy: pg.fix.accuracy,
+          cursor: pg.cursor
+        }
+      }
+    );
+  } catch (e) {
+    data = { success: false, error: e && e.message ? e.message : 'Network error', _network: true };
+  } finally {
+    if (state._nearbyPagination === pg) pg.isLoading = false;
+  }
+  if (state._nearbyPagination !== pg) return;
+  if (data && data.success && Array.isArray(data.feed)) {
+    var clusterCtx = data.clusters || data.clusters_by_id || data.clustersById || null;
+    var cleanMore = _filterNonCommunityFeedPosts(data.feed, clusterCtx);
+    if (cleanMore.length > 0 && momentsBox) {
+      renderFeedCards(cleanMore, momentsBox, { append: true, circle: 'nearby', clusters: clusterCtx });
+    }
+    pg.cursor = String(data.next_cursor || '');
+    pg.hasMore = Boolean(data.has_more && pg.cursor && data.feed.length > 0);
+    if (moreBtn) {
+      moreBtn.disabled = false;
+      if (pg.hasMore) {
+        moreBtn.textContent = 'Load More Nearby';
+      } else {
+        moreBtn.style.display = 'none';
+      }
+    }
+  } else if (moreBtn) {
+    moreBtn.disabled = false;
+    moreBtn.textContent = 'Retry Load More';
+  }
+}
+window.loadMoreNearbyMoments = loadMoreNearbyMoments;
 window.loadNearbyScreen = loadNearbyScreen;
 
 // =====================================================================

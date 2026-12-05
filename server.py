@@ -6567,24 +6567,28 @@ NEARBY_RATE_LIMIT_PER_PEER = 300
 
 
 def _client_ip_for_rate_limit(handler):
-    """Best-effort client address for a rate-limit bucket.
+    """Client IP for a rate-limit bucket, gated on trusted proxy provenance.
 
-    Never stored raw and never logged: the caller hashes it before it becomes a
-    key. Cloudflare's edge header wins because it cannot be set by a client
-    reaching the origin through the CDN.
+    Forwarding headers (``CF-Connecting-IP``, ``X-Forwarded-For``) are only
+    trusted when the socket peer is inside ``KANDID_TRUSTED_PROXY_CIDRS``.
+    Direct untrusted peers are keyed on their socket IP directly so header
+    rotation cannot buy a 5x rate-limit bypass.
     """
+    peer_ip = _request_peer_ip(handler)
     headers = getattr(handler, "headers", None)
     ip = ""
-    if headers is not None:
+    if headers is not None and _request_came_through_trusted_proxy(handler):
         ip = (headers.get("CF-Connecting-IP") or "").strip()
         if not ip:
             ip = (headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    if not ip:
-        try:
-            ip = handler.client_address[0]
-        except Exception:
-            ip = ""
-    return ip
+    return ip or peer_ip
+
+
+_EPHEMERAL_NEARBY_CURSOR_SECRET = os.urandom(32)
+
+
+def _nearby_cursor_secret():
+    return SESSION_SECRET if SESSION_SECRET else _EPHEMERAL_NEARBY_CURSOR_SECRET
 
 
 def _hashed_rate_limit_key(scope, value):
@@ -6616,18 +6620,35 @@ def _nearby_radius_rows(cursor, where_sql, base_params, viewer_lat, viewer_lon, 
     """Eligible posts inside ``radius_km`` of the viewer, distance-annotated.
 
     A bounding box narrows the candidate set in SQL (indexed on
-    ``(location_lat, location_lon)``) and the exact great-circle distance is
-    applied afterwards. A post with missing or out-of-range coordinates is
-    skipped: it is never given an invented location.
+    ``(location_lat, location_lon)``) across one or two longitude bands (supporting
+    antimeridian wrapping) and orders candidates by distance from the snapped
+    cell centre before applying the bounded scan cap, so close posts are never
+    evicted by newer edge-of-box posts.
     """
-    min_lat, max_lat, min_lon, max_lon = nearby_geo.bounding_box(viewer_lat, viewer_lon, radius_km)
+    min_lat, max_lat, _min_lon, _max_lon = nearby_geo.bounding_box(viewer_lat, viewer_lon, radius_km)
+    bands = nearby_geo.longitude_bands(viewer_lat, viewer_lon, radius_km)
+    if len(bands) == 1:
+        lon_sql = "posts.location_lon BETWEEN ? AND ?"
+        lon_params = [bands[0][0], bands[0][1]]
+        cos2 = max(0.01, math.cos(math.radians(max(-89.9, min(89.9, float(viewer_lat))))) ** 2)
+        order_sql = (
+            "ORDER BY ((posts.location_lat - ?) * (posts.location_lat - ?) "
+            "+ ? * (posts.location_lon - ?) * (posts.location_lon - ?)) ASC, "
+            "posts.created_at DESC, posts.id DESC LIMIT ?"
+        )
+        order_params = [viewer_lat, viewer_lat, cos2, viewer_lon, viewer_lon, nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
+    else:
+        lon_clauses = " OR ".join("posts.location_lon BETWEEN ? AND ?" for _ in bands)
+        lon_sql = f"({lon_clauses})"
+        lon_params = [val for band in bands for val in band]
+        order_sql = "ORDER BY ABS(posts.location_lat - ?) ASC, posts.created_at DESC, posts.id DESC LIMIT ?"
+        order_params = [viewer_lat, nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
     sql = (
         "SELECT * FROM posts WHERE " + where_sql
         + " AND posts.location_lat IS NOT NULL AND posts.location_lon IS NOT NULL"
-        " AND posts.location_lat BETWEEN ? AND ? AND posts.location_lon BETWEEN ? AND ?"
-        " ORDER BY posts.created_at DESC, posts.id DESC LIMIT ?"
+        " AND posts.location_lat BETWEEN ? AND ? AND " + lon_sql + " " + order_sql
     )
-    params = list(base_params) + [min_lat, max_lat, min_lon, max_lon, nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
+    params = list(base_params) + [min_lat, max_lat] + lon_params + order_params
     cursor.execute(sql, tuple(params))
     rows = []
     for raw in cursor.fetchall():
@@ -6652,19 +6673,22 @@ def _nearby_city_rows(cursor, where_sql, base_params, viewer_city):
 
     Restricted to posts without usable coordinates, so the fallback set is
     disjoint from distance results by construction and can never duplicate a
-    primary-radius row. Requires a verified viewer city and a stored post city
-    label; a campus string is not a city and is never used here.
+    primary-radius row. Pre-filters by city substring in SQL before the scan
+    cap so activity in larger cities cannot starve smaller cities, then checks
+    exact normalized city equality in Python.
     """
     target_city = nearby_geo.normalize_city_label(viewer_city).lower()
     if not target_city:
         return []
+    escaped_city = target_city.replace("!", "!!").replace("%", "!%").replace("_", "!_")
     sql = (
         "SELECT * FROM posts WHERE " + where_sql
         + " AND (posts.location_lat IS NULL OR posts.location_lon IS NULL)"
         " AND posts.location_city IS NOT NULL AND posts.location_city != ''"
+        " AND LOWER(posts.location_city) LIKE ? ESCAPE '!'"
         " ORDER BY posts.created_at DESC, posts.id DESC LIMIT ?"
     )
-    params = list(base_params) + [nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
+    params = list(base_params) + [f"%{escaped_city}%", nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
     cursor.execute(sql, tuple(params))
     rows = []
     for raw in cursor.fetchall():
@@ -6680,46 +6704,27 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
 
     Every page re-applies the complete eligibility predicate supplied by the
     caller (visibility, blocks, moderation and the authoritative
-    non-community rule), so a cursor can never bypass eligibility. The chosen
-    radius tier is frozen into the cursor, so a pagination walk cannot change
-    radius and cannot duplicate or skip rows.
+    non-community rule), uses encrypted HMAC-authenticated cursors bound to the
+    viewer's grid cell so distances cannot be decoded or replayed across cells,
+    and probes tightest radius tiers upward before wider rings.
     """
     viewer_lat = viewer_location["lat"]
     viewer_lon = viewer_location["lon"]
-    # Every distance is measured from the snapped cell centre, so it can differ
-    # from the real fix by the GPS accuracy plus the grid displacement. That
-    # bound floors the smallest usable tier and filters eligible rows, so a
-    # label or radius is never tighter than the fix can support.
     uncertainty_km = nearby_geo.viewer_uncertainty_km(viewer_location.get("accuracy"))
     min_radius_km = uncertainty_km
     last_index = len(nearby_geo.NEARBY_RADIUS_TIERS_KM) - 1
     city_hash = nearby_geo.city_scope_hash(viewer_city)
-    cursor_page = nearby_geo.decode_nearby_cursor(cursor_param)
+    viewer_cell = nearby_geo.viewer_cell_hash(viewer_lat, viewer_lon)
+    cursor_secret = _nearby_cursor_secret()
+    cursor_page = nearby_geo.decode_nearby_cursor(cursor_param, secret=cursor_secret)
     if cursor_page and cursor_page["m"] == nearby_geo.CITY_SCOPE and cursor_page.get("ch") != city_hash:
         # The viewer's city changed mid-walk: restart rather than mixing scopes.
         cursor_page = None
     if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
-        if nearby_geo.NEARBY_RADIUS_TIERS_KM[cursor_page["t"]] < min_radius_km:
+        if cursor_page.get("vh") and cursor_page["vh"] != viewer_cell:
             cursor_page = None
-
-    scanned = [
-        row for row in _nearby_radius_rows(
-            cursor, where_sql, base_params, viewer_lat, viewer_lon, nearby_geo.NEARBY_MAX_RADIUS_KM
-        )
-        # A post only qualifies when even its worst-case distance still fits the
-        # largest tier: eligibility is narrowed by the uncertainty, never widened.
-        if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= nearby_geo.NEARBY_MAX_RADIUS_KM + 1e-9
-    ]
-    radius_index, radius_km = nearby_geo.select_radius_tier(
-        [nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) for row in scanned],
-        limit_val + 1,
-    )
-    while radius_index < last_index and radius_km < min_radius_km:
-        radius_index += 1
-        radius_km = nearby_geo.NEARBY_RADIUS_TIERS_KM[radius_index]
-    if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
-        radius_index = cursor_page["t"]
-        radius_km = nearby_geo.NEARBY_RADIUS_TIERS_KM[radius_index]
+        elif nearby_geo.NEARBY_RADIUS_TIERS_KM[cursor_page["t"]] < min_radius_km:
+            cursor_page = None
 
     if cursor_page and cursor_page["m"] == nearby_geo.CITY_SCOPE:
         candidates = [
@@ -6736,7 +6741,7 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
                 "ts": str(page[-1].get("created_at") or ""),
                 "id": str(page[-1].get("id") or ""),
                 "ch": city_hash,
-            })
+            }, secret=cursor_secret)
         return {
             "posts": page,
             "has_more": has_more,
@@ -6744,6 +6749,36 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
             "nearby_scope": nearby_geo.CITY_SCOPE,
             "radius_km": None,
         }
+
+    if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
+        radius_index = cursor_page["t"]
+        radius_km = nearby_geo.NEARBY_RADIUS_TIERS_KM[radius_index]
+        scanned = [
+            row for row in _nearby_radius_rows(
+                cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km
+            )
+            if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= radius_km + 1e-9
+        ]
+    else:
+        probe_idx = 0
+        while probe_idx < last_index and nearby_geo.NEARBY_RADIUS_TIERS_KM[probe_idx] < min_radius_km:
+            probe_idx += 1
+        radius_index = probe_idx
+        radius_km = nearby_geo.NEARBY_RADIUS_TIERS_KM[radius_index]
+        scanned = []
+        while probe_idx <= last_index:
+            probe_radius = nearby_geo.NEARBY_RADIUS_TIERS_KM[probe_idx]
+            scanned = [
+                row for row in _nearby_radius_rows(
+                    cursor, where_sql, base_params, viewer_lat, viewer_lon, probe_radius
+                )
+                if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= probe_radius + 1e-9
+            ]
+            radius_index = probe_idx
+            radius_km = probe_radius
+            if len(scanned) >= limit_val + 1 or probe_idx == last_index:
+                break
+            probe_idx += 1
 
     radius_page_source = [
         row for row in scanned
@@ -6759,8 +6794,8 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
     next_cursor = ""
     has_more = more_radius
     if more_radius and page:
-        # The distance is stored unrounded: rounding down would make the row it
-        # came from compare as "after" itself and repeat on the next page.
+        # Encrypted cursor preserves full-precision ordering tie-breaker cleanly
+        # without exposing distance to clients.
         next_cursor = nearby_geo.encode_nearby_cursor({
             "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
             "m": nearby_geo.RADIUS_SCOPE,
@@ -6768,28 +6803,40 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
             "d": float(page[-1]["_distance_km"]),
             "ts": str(page[-1].get("created_at") or ""),
             "id": str(page[-1].get("id") or ""),
-        })
-    elif radius_index == len(nearby_geo.NEARBY_RADIUS_TIERS_KM) - 1 and len(page) < limit_val and viewer_city:
-        # Only once the largest radius has been exhausted, and only while the
-        # page is still short: same-city content is a labelled fallback, never
-        # a substitute for measured proximity.
+            "vh": viewer_cell,
+        }, secret=cursor_secret)
+    elif radius_index == last_index and viewer_city:
+        # Once the largest radius is exhausted, transition to disjoint same-city
+        # fallback rows (both when the page has remaining capacity and when it
+        # hits exact limit_val with remaining city-level content).
         seen = set(row.get("id") for row in page)
         city_candidates = [
             row for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
             if row.get("id") not in seen
         ]
-        fill = city_candidates[:max(0, limit_val - len(page))]
-        page.extend(fill)
-        remaining_city = city_candidates[len(fill):]
-        if remaining_city and fill:
+        if len(page) < limit_val:
+            fill = city_candidates[:max(0, limit_val - len(page))]
+            page.extend(fill)
+            remaining_city = city_candidates[len(fill):]
+            if remaining_city and fill:
+                has_more = True
+                next_cursor = nearby_geo.encode_nearby_cursor({
+                    "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                    "m": nearby_geo.CITY_SCOPE,
+                    "ts": str(fill[-1].get("created_at") or ""),
+                    "id": str(fill[-1].get("id") or ""),
+                    "ch": city_hash,
+                }, secret=cursor_secret)
+        elif city_candidates and page:
             has_more = True
             next_cursor = nearby_geo.encode_nearby_cursor({
                 "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
                 "m": nearby_geo.CITY_SCOPE,
-                "ts": str(fill[-1].get("created_at") or ""),
-                "id": str(fill[-1].get("id") or ""),
+                "ts": str(page[-1].get("created_at") or ""),
+                "id": str(page[-1].get("id") or ""),
                 "ch": city_hash,
-            })
+                "s": 1,
+            }, secret=cursor_secret)
     page_scope = nearby_geo.RADIUS_SCOPE
     if page and all(row.get("_distance_km") is None for row in page):
         # A page made only of fallback rows is a city-scoped page; a mixed page
@@ -7466,7 +7513,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
         original = getattr(self, "requestline", "")
         try:
-            if self._COORD_QUERY_RE.search(original):
+            decoded = urllib.parse.unquote(original) if "%" in original else original
+            if self._COORD_QUERY_RE.search(original) or self._COORD_QUERY_RE.search(decoded):
                 parts = original.split(" ")
                 if len(parts) == 3:
                     parts[1] = parts[1].split("?")[0] + "?[redacted]"
@@ -10468,7 +10516,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             moment_rows = cursor.fetchall()
             moments_list = []
             for r in moment_rows:
-                m_dict = dict(r)
+                m_dict = _strip_private_location(dict(r))
                 m_dict["timeAgo"] = format_time_ago(m_dict.get("created_at", ""))
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m_dict["id"],))
                 m_dict["realmojis"] = {rx["emoji"]: rx["cnt"] for rx in cursor.fetchall()}
@@ -10488,7 +10536,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     p_rows = cursor.fetchall()
                     perspectives = []
                     for pr in p_rows:
-                        p_dict = dict(pr)
+                        p_dict = _strip_private_location(dict(pr))
                         p_dict["timeAgo"] = format_time_ago(p_dict.get("created_at", ""))
                         cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p_dict["id"],))
                         p_dict["realmojis"] = {rx["emoji"]: rx["cnt"] for rx in cursor.fetchall()}

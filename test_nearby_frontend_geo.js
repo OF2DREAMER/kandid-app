@@ -259,6 +259,54 @@ async function run() {
     check("stale response does not clear the active loader", env.byId.get("nearbyMomentsContainer").dataset.nearbyLoading === undefined);
   }
 
+  // 6b. Denied/unavailable/NOT NOW -> granted recovery in the same sandbox restores #nearbyMomentsContainer visibility,
+  //     and Load More Nearby paginates using POST body cursor without putting coordinates in the URL.
+  {
+    let outcome = "denied";
+    let pageCalls = 0;
+    const env = loadNearby({
+      navigator: {
+        geolocation: {
+          getCurrentPosition: function (success, failure) {
+            if (outcome === "denied") return failure({ code: 1, message: "denied" });
+            return success({ coords: { latitude: 12.9716, longitude: 77.5946, accuracy: 18 } });
+          },
+        },
+      },
+      api: function (url, callIdx) {
+        pageCalls++;
+        if (pageCalls === 1) {
+          return Promise.resolve({
+            success: true,
+            nearby_scope: "radius",
+            radius_km: 1,
+            has_more: true,
+            next_cursor: "enc2.page1cursor",
+            feed: [{ id: "p_rec_1", location_label: "Bengaluru \u00b7 Within 1 km" }],
+          });
+        }
+        return Promise.resolve({
+          success: true,
+          nearby_scope: "radius",
+          radius_km: 1,
+          has_more: false,
+          next_cursor: "",
+          feed: [{ id: "p_rec_2", location_label: "Bengaluru \u00b7 Within 1 km" }],
+        });
+      },
+    });
+    await vm.runInContext("loadNearbyScreen()", env.sandbox);
+    const cont = env.byId.get("nearbyMomentsContainer");
+    check("denied initially hides nearby container", cont && cont.style.display === "none", cont && cont.style.display);
+    outcome = "granted";
+    await vm.runInContext("loadNearbyScreen()", env.sandbox);
+    check("granted recovery restores visible nearby container", cont.style.display === "block", cont.style.display);
+    check("recovered nearby renders page 1 cards", env.calls.rendered.length === 1 && env.calls.rendered[0].ids[0] === "p_rec_1");
+    await vm.runInContext("loadMoreNearbyMoments()", env.sandbox);
+    check("nearby loadMore dispatches cursor via POST body", env.calls.api[1] === "/api/nearby/feed" && env.calls.apiOptions[1].method === "POST" && env.calls.apiOptions[1].body.cursor === "enc2.page1cursor");
+    check("nearby loadMore appends page 2 cards", env.calls.rendered.length === 2 && env.calls.rendered[1].ids[0] === "p_rec_2");
+  }
+
   // 7. Static privacy guarantees.
   check("feed cards never render raw coordinates", SRC_APP.indexOf("m.location_coords") === -1);
   check("publish payload can carry a validated fix", /locationCoords:\s*fix\.lat \+ ',' \+ fix\.lon/.test(SRC_APP));

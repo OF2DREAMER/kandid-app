@@ -50,10 +50,11 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 import socket
 import sys
 import time
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -85,39 +86,132 @@ def _is_local_host(host: str) -> bool:
         return False
 
 
+def _is_effective_local(host: str | None, hostaddr: str | None) -> bool:
+    h = (host or "").strip()
+    ha = (hostaddr or "").strip()
+    if not h and not ha:
+        return True
+    if h and not _is_local_host(h):
+        return False
+    if ha and not _is_local_host(ha):
+        return False
+    return True
+
+
+def _is_url_dsn(dsn: str) -> bool:
+    s = dsn.strip()
+    sl = s.lower()
+    if sl.startswith("postgresql://") or sl.startswith("postgres://"):
+        return True
+    if "://" in s:
+        prefix = s.split("://", 1)[0]
+        if " " not in prefix and "=" not in prefix:
+            return True
+    return False
+
+
+def _parse_kv_conninfo(dsn: str) -> list[tuple[str, str]]:
+    tokens = []
+    i = 0
+    n = len(dsn)
+    while i < n:
+        while i < n and dsn[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        eq = dsn.find("=", i)
+        if eq <= i:
+            raise ValueError("Invalid PostgreSQL conninfo syntax")
+        key = dsn[i:eq].strip()
+        i = eq + 1
+        while i < n and dsn[i].isspace():
+            i += 1
+        if i < n and dsn[i] == "'":
+            i += 1
+            buf = []
+            while i < n:
+                ch = dsn[i]
+                if ch == "\\" and i + 1 < n:
+                    buf.append(dsn[i + 1])
+                    i += 2
+                elif ch == "'":
+                    i += 1
+                    break
+                else:
+                    buf.append(ch)
+                    i += 1
+            val = "".join(buf)
+        else:
+            start = i
+            while i < n and not dsn[i].isspace():
+                i += 1
+            val = dsn[start:i]
+        tokens.append((key, val))
+    return tokens
+
+
 def enforce_secure_postgres_dsn(dsn: str) -> str:
     """Require SSL/TLS (at least sslmode=require) for non-local PostgreSQL hosts."""
     if not dsn or not isinstance(dsn, str):
         raise ValueError("PostgreSQL DSN must be a non-empty string")
     stripped = dsn.strip()
-    if not (stripped.startswith("postgresql://") or stripped.startswith("postgres://")):
-        raise ValueError("DSN must use postgresql:// or postgres:// scheme")
+    if not stripped:
+        raise ValueError("PostgreSQL DSN must be a non-empty string")
 
-    parts = urlsplit(stripped)
-    qs = parse_qs(parts.query, keep_blank_values=True)
-    host_list = qs.get("host") or ([parts.hostname] if parts.hostname else [])
-    is_local = all(_is_local_host(h) for h in host_list) if host_list else True
-    if not is_local:
-        current_modes = [m.strip().lower() for m in qs.get("sslmode", []) if m.strip()]
-        if not current_modes or current_modes[-1] not in SAFE_REMOTE_SSLMODES:
-            qs["sslmode"] = ["require"]
-            flat_params = []
-            for key, values in qs.items():
-                for val in values:
-                    flat_params.append((key, val))
-            parts = parts._replace(query=urlencode(flat_params))
-            return urlunsplit(parts)
-    return stripped
+    if _is_url_dsn(stripped):
+        parts = urlsplit(stripped)
+        if parts.scheme.lower() not in ("postgresql", "postgres"):
+            raise ValueError("DSN must use postgresql:// or postgres:// scheme")
+        query_params = parse_qsl(parts.query, keep_blank_values=True)
+        qdict = {}
+        for k, v in query_params:
+            qdict[k] = v
+        raw_host = parts.hostname or (qdict.get("host") or "").strip() or None
+        raw_hostaddr = (qdict.get("hostaddr") or "").strip() or None
+        is_local = _is_effective_local(raw_host, raw_hostaddr)
+        if not is_local:
+            current_modes = [v.strip().lower() for k, v in query_params if k == "sslmode" and v.strip()]
+            if not current_modes or current_modes[-1] not in SAFE_REMOTE_SSLMODES:
+                other = [(k, v) for k, v in query_params if k != "sslmode"]
+                other.append(("sslmode", "require"))
+                parts = parts._replace(query=urlencode(other))
+                return urlunsplit(parts)
+        return stripped
+
+    # Key=value libpq conninfo DSN
+    if "=" in stripped:
+        kv = _parse_kv_conninfo(stripped)
+        kv_dict = dict(kv)
+        raw_host = (kv_dict.get("host") or "").strip() or None
+        raw_hostaddr = (kv_dict.get("hostaddr") or "").strip() or None
+        if not _is_effective_local(raw_host, raw_hostaddr):
+            current_modes = [v.strip().lower() for k, v in kv if k == "sslmode" and v.strip()]
+            if not current_modes or current_modes[-1] not in SAFE_REMOTE_SSLMODES:
+                filtered = [(k, v) for k, v in kv if k != "sslmode"]
+                filtered.append(("sslmode", "require"))
+                def _fmt(k, v):
+                    escaped = v.replace("\\", "\\\\").replace("'", "\\'")
+                    return f"{k}='{escaped}'" if (not v or any(c.isspace() or c in "'\\" for c in v)) else f"{k}={v}"
+                return " ".join(_fmt(k, v) for k, v in filtered)
+        return stripped
+
+    raise ValueError("DSN must use postgresql://, postgres://, or libpq key=value format")
 
 
 def redact_dsn(dsn: str) -> str:
     """Return a display-safe DSN without password/userinfo credentials."""
     try:
-        parts = urlsplit(dsn)
-        host = parts.hostname or "unix-socket"
-        port = f":{parts.port}" if parts.port else ""
-        db_name = (parts.path or "").lstrip("/") or "(default)"
-        return f"{parts.scheme}://{host}{port}/{db_name}"
+        if _is_url_dsn(dsn):
+            parts = urlsplit(dsn)
+            host = parts.hostname or "unix-socket"
+            port = f":{parts.port}" if parts.port else ""
+            db_name = (parts.path or "").lstrip("/") or "(default)"
+            return f"{parts.scheme.lower()}://{host}{port}/{db_name}"
+        kv_dict = dict(_parse_kv_conninfo(dsn))
+        host = kv_dict.get("hostaddr") or kv_dict.get("host") or "unix-socket"
+        port = f":{kv_dict['port']}" if kv_dict.get("port") else ""
+        db_name = kv_dict.get("dbname") or "(default)"
+        return f"postgresql://{host}{port}/{db_name}"
     except Exception:
         return "postgresql://<redacted>"
 
@@ -272,14 +366,23 @@ def _extract_conn_endpoint(conn, secure_dsn: str) -> dict:
         except Exception:
             pass
     if not host and not hostaddr:
-        parts = urlsplit(secure_dsn)
-        qs = parse_qs(parts.query, keep_blank_values=True)
-        q_host = [h.strip() for h in qs.get("host", []) if h.strip()]
-        q_hostaddr = [h.strip() for h in qs.get("hostaddr", []) if h.strip()]
-        q_port = [p.strip() for p in qs.get("port", []) if p.strip()]
-        host = (q_host[-1] if q_host else (parts.hostname or "")).strip()
-        hostaddr = (q_hostaddr[-1] if q_hostaddr else "").strip()
-        port = (q_port[-1] if q_port else (str(parts.port) if parts.port else "")).strip()
+        if _is_url_dsn(secure_dsn):
+            parts = urlsplit(secure_dsn)
+            qs = parse_qs(parts.query, keep_blank_values=True)
+            q_host = [h.strip() for h in qs.get("host", []) if h.strip()]
+            q_hostaddr = [h.strip() for h in qs.get("hostaddr", []) if h.strip()]
+            q_port = [p.strip() for p in qs.get("port", []) if p.strip()]
+            host = (q_host[-1] if q_host else (parts.hostname or "")).strip()
+            hostaddr = (q_hostaddr[-1] if q_hostaddr else "").strip()
+            port = (q_port[-1] if q_port else (str(parts.port) if parts.port else "")).strip()
+        else:
+            try:
+                kv = dict(_parse_kv_conninfo(secure_dsn))
+                host = str(kv.get("host") or "").strip()
+                hostaddr = str(kv.get("hostaddr") or "").strip()
+                port = str(kv.get("port") or "").strip()
+            except Exception:
+                pass
     return {"host": host, "hostaddr": hostaddr, "port": port}
 
 
