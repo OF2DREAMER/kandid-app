@@ -6317,6 +6317,64 @@ def _strip_private_location(payload):
     return payload
 
 
+# Nearby is location-dependent, so requests are bounded per identity and per
+# client. The window is shared with the existing RateLimiter sweep, which only
+# expires buckets whose newest sample is older than the window.
+NEARBY_RATE_WINDOW_SECONDS = 60
+NEARBY_RATE_LIMIT_PER_USER = 90
+NEARBY_RATE_LIMIT_PER_CLIENT = 60
+# Backstop keyed on the socket peer, which a client cannot forge. Behind the CDN
+# every request shares an edge address, so this only bites a spoofing flood; it
+# exists so a forged forwarding header cannot buy unlimited probes.
+NEARBY_RATE_LIMIT_PER_PEER = 300
+
+
+def _client_ip_for_rate_limit(handler):
+    """Best-effort client address for a rate-limit bucket.
+
+    Never stored raw and never logged: the caller hashes it before it becomes a
+    key. Cloudflare's edge header wins because it cannot be set by a client
+    reaching the origin through the CDN.
+    """
+    headers = getattr(handler, "headers", None)
+    ip = ""
+    if headers is not None:
+        ip = (headers.get("CF-Connecting-IP") or "").strip()
+        if not ip:
+            ip = (headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    if not ip:
+        try:
+            ip = handler.client_address[0]
+        except Exception:
+            ip = ""
+    return ip
+
+
+def _hashed_rate_limit_key(scope, value):
+    return scope + ":" + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+
+
+def _nearby_rate_limit_keys(user_id, handler):
+    """Rate-limit buckets for one Nearby request.
+
+    Keys carry an account id or a hashed client address only. A coordinate, a
+    city or a distance must never appear here, so the limiter itself cannot
+    become a location store. An authenticated request is bounded twice: per
+    account and per client, so rotating accounts cannot bypass the client cap.
+    """
+    keys = []
+    if user_id:
+        keys.append(("nearby:user:" + str(user_id), NEARBY_RATE_LIMIT_PER_USER))
+    keys.append((_hashed_rate_limit_key("nearby:ip", _client_ip_for_rate_limit(handler)), NEARBY_RATE_LIMIT_PER_CLIENT))
+    try:
+        peer = handler.client_address[0]
+    except Exception:
+        peer = ""
+    if peer:
+        keys.append((_hashed_rate_limit_key("nearby:peer", peer), NEARBY_RATE_LIMIT_PER_PEER))
+    return keys
+
+
 def _nearby_radius_rows(cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km):
     """Eligible posts inside ``radius_km`` of the viewer, distance-annotated.
 
@@ -8459,14 +8517,39 @@ class KandidHandler(SimpleHTTPRequestHandler):
         if path == "/api/feed":
             circle = (query.get("circle", ["all"])[0] or "all").strip().lower()
             cursor_param = query.get("cursor", [""])[0].strip()
-            # Nearby is geographic. The viewer's coordinates are validated here
-            # and used for this query only: never persisted, logged, cached or
-            # echoed back. A supplied-but-unusable coordinate is a client error
-            # rather than a silent fallback to a circle label.
+            try:
+                limit_val = int(query.get("limit", ["20"])[0])
+                limit_val = max(1, min(50, limit_val))
+            except (ValueError, TypeError):
+                limit_val = 20
+
+            user = get_current_user(self.headers)
+            user_id = user["id"] if user else ""
+
+            # Nearby is geographic and location-dependent. Requests are bounded
+            # per account and per client *before* any coordinate is parsed, so a
+            # flood of probes -- valid or malformed -- cannot be used to map a
+            # post's position. The limiter key never contains a coordinate.
             viewer_location = None
             if circle == "nearby":
+                for _rl_key, _rl_limit in _nearby_rate_limit_keys(user_id, self):
+                    if not rate_limiter.check_rate_limit(
+                        _rl_key, max_requests=_rl_limit, window_seconds=NEARBY_RATE_WINDOW_SECONDS
+                    ):
+                        return self.send_json(
+                            429,
+                            {
+                                "success": False,
+                                "error": "Too many nearby requests. Please slow down.",
+                                "code": "NEARBY_RATE_LIMITED",
+                            },
+                            headers={
+                                "Cache-Control": "private, no-store",
+                                "Retry-After": str(NEARBY_RATE_WINDOW_SECONDS),
+                            },
+                        )
                 try:
-                    viewer_location = nearby_geo.parse_viewer_location(
+                    _raw_location = nearby_geo.parse_viewer_location(
                         query.get("lat", [""])[0],
                         query.get("lon", [""])[0],
                         query.get("accuracy", [""])[0],
@@ -8477,14 +8560,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         {"success": False, "error": "Invalid location", "code": "INVALID_LOCATION", "detail": str(exc)},
                         headers={"Cache-Control": "private, no-store"},
                     )
-            try:
-                limit_val = int(query.get("limit", ["20"])[0])
-                limit_val = max(1, min(50, limit_val))
-            except (ValueError, TypeError):
-                limit_val = 20
-
-            user = get_current_user(self.headers)
-            user_id = user["id"] if user else ""
+                # Query from a snapped grid cell: the exact fix is never used,
+                # stored or echoed, and positions inside one cell are
+                # indistinguishable to the server.
+                viewer_location = nearby_geo.snap_viewer_location(_raw_location)
 
             conn = get_db()
             cursor = conn.cursor()

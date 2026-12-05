@@ -52,6 +52,14 @@ NEARBY_MAX_SCAN_PER_TIER = 2000
 
 NEARBY_CURSOR_MAX_LEN = 512
 
+# Viewer coordinates are snapped to a fixed grid before any query runs, so two
+# requests from positions inside the same cell are indistinguishable to the
+# server. 0.005 degrees of latitude is roughly 555 m: fine enough for a 1 km
+# "here right now" tier, coarse enough that repeated probing around a post
+# cannot resolve its position. Combined with the per-identity rate limit this
+# bounds how much a client can learn from many queries.
+NEARBY_VIEWER_GRID_DEG = 0.005
+
 EARTH_RADIUS_KM = 6371.0
 
 CITY_SCOPE = "city"
@@ -121,6 +129,26 @@ def parse_viewer_location(lat_raw, lon_raw, accuracy_raw=None):
     if accuracy > NEARBY_MAX_ACCURACY_M:
         raise InvalidLocation("location accuracy is too imprecise for Nearby")
     return {"lat": lat, "lon": lon, "accuracy": accuracy}
+
+
+def snap_viewer_location(location):
+    """Snap a validated viewer fix to the query grid.
+
+    Returns a new dict; the raw fix is never stored, logged or echoed. Snapping
+    only coarsens the query origin, so it can never widen eligibility: every
+    returned post is still inside a radius measured from a plausible point
+    within the viewer's own cell.
+    """
+    if not location:
+        return None
+    step = NEARBY_VIEWER_GRID_DEG
+    lat = round(float(location["lat"]) / step) * step
+    lon = round(float(location["lon"]) / step) * step
+    return {
+        "lat": max(-90.0, min(90.0, lat)),
+        "lon": max(-180.0, min(180.0, lon)),
+        "accuracy": float(location.get("accuracy") or 0.0),
+    }
 
 
 def coords_from_text(raw):

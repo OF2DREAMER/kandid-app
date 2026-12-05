@@ -320,6 +320,9 @@ class NearbyGeographicFeedTest(unittest.TestCase):
             shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
     def setUp(self):
+        # Each test starts with empty rate-limit buckets: every request in this
+        # process comes from 127.0.0.1 and would otherwise share one client cap.
+        server.rate_limiter.buckets.clear()
         conn = server.get_db()
         try:
             for table in ("reactions", "moment_cluster_members", "moment_clusters", "posts"):
@@ -736,6 +739,123 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(count, 0)
+
+    def test_31_viewer_fix_is_snapped_to_a_grid(self):
+        a = nearby_geo.snap_viewer_location({"lat": 12.9716, "lon": 77.5946, "accuracy": 10})
+        b = nearby_geo.snap_viewer_location({"lat": 12.9718, "lon": 77.5948, "accuracy": 10})
+        c = nearby_geo.snap_viewer_location({"lat": 13.1000, "lon": 77.5946, "accuracy": 10})
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertIsNone(nearby_geo.snap_viewer_location(None))
+        # Snapping coarsens the origin; it cannot move the viewer outside range.
+        edge = nearby_geo.snap_viewer_location({"lat": 90.0, "lon": 180.0, "accuracy": 0})
+        self.assertLessEqual(edge["lat"], 90.0)
+        self.assertLessEqual(edge["lon"], 180.0)
+
+    def test_32_rate_limit_keys_never_contain_location_or_raw_ip(self):
+        class _Handler:
+            headers = {"CF-Connecting-IP": "203.0.113.77", "X-Forwarded-For": "203.0.113.77"}
+            client_address = ("203.0.113.77", 1234)
+
+        keys = server._nearby_rate_limit_keys("u_near_viewer", _Handler())
+        names = [k for k, _limit in keys]
+        self.assertEqual(len(names), 3)
+        self.assertIn("nearby:user:u_near_viewer", names)
+        self.assertTrue(any(n.startswith("nearby:peer:") for n in names))
+        for name in names:
+            self.assertNotIn("203.0.113.77", name)
+            self.assertNotIn(str(VIEWER_LAT), name)
+            self.assertNotIn(str(VIEWER_LON), name)
+            self.assertNotIn(".", name.split(":")[-1])
+        # Different accounts share the client bucket but not the account bucket.
+        other = [k for k, _ in server._nearby_rate_limit_keys("u_near_author", _Handler())]
+        self.assertIn("nearby:user:u_near_author", other)
+        self.assertEqual([n for n in names if n.startswith("nearby:ip:")], [n for n in other if n.startswith("nearby:ip:")])
+
+    def test_33_repeated_requests_are_bounded_regardless_of_location(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_ok", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        limited = None
+        for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT + 5):
+            # Every request uses a different grid cell, so changing location can
+            # never reset the bound.
+            lat = 12.0 + i * 0.05
+            status, body, headers = self._request(_nearby_path(lat=lat), token=TOKEN_VIEWER)
+            if status == 429:
+                limited = (body, headers)
+                break
+            self.assertEqual(status, 200, body)
+        self.assertIsNotNone(limited, "repeated probing was never rate limited")
+        body, headers = limited
+        self.assertEqual(body.get("code"), "NEARBY_RATE_LIMITED")
+        self.assertFalse(body.get("success"))
+        self.assertEqual(headers.get("Retry-After"), str(server.NEARBY_RATE_WINDOW_SECONDS))
+        self.assertEqual(headers.get("Cache-Control"), "private, no-store")
+        raw = json.dumps(body)
+        self.assertNotIn("feed", body)
+        self.assertNotIn("nearby_scope", body)
+        self.assertNotIn(str(VIEWER_LAT), raw)
+
+    def test_34_identity_change_cannot_bypass_the_client_bound(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_ok", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Exhaust the shared client bucket, alternating identities.
+        tokens = [TOKEN_VIEWER, TOKEN_AUTHOR, TOKEN_OTHER, ""]
+        limited = False
+        for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT + 5):
+            token = tokens[i % len(tokens)] or None
+            status, body, _headers = self._request(_nearby_path(lat=12.0 + i * 0.01), token=token)
+            if status == 429:
+                limited = True
+                break
+            self.assertEqual(status, 200, body)
+        self.assertTrue(limited, "rotating identities bypassed the client bound")
+
+    def test_35_nearby_queries_inside_one_cell_are_indistinguishable(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_a", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_b", coords=NEARBY_3KM, created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        bodies = []
+        for lat, lon in ((12.9716, 77.5946), (12.9718, 77.5948), (12.9712, 77.5943)):
+            status, body, _headers = self._request(_nearby_path(lat=lat, lon=lon), token=TOKEN_VIEWER)
+            self.assertEqual(status, 200, body)
+            bodies.append(json.dumps(body, sort_keys=True))
+        self.assertEqual(bodies[0], bodies[1])
+        self.assertEqual(bodies[0], bodies[2])
+
+    def test_36_responses_never_carry_raw_distance_or_coordinates(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_close", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request(_nearby_path(), token=TOKEN_VIEWER, city="Bengaluru")
+        self.assertEqual(status, 200, body)
+        post = body["feed"][0]
+        for key in ("distance_km", "_distance_km", "distance", "lat", "lon", "location_coords", "location_lat", "location_lon"):
+            self.assertNotIn(key, post)
+        raw = json.dumps(body)
+        self.assertNotIn("12.972", raw)
+        self.assertNotIn("77.595", raw)
+        # Only a coarse bucket is exposed.
+        self.assertIn(post["distance_bucket"], ("Within 1 km", "1-5 km", "5-25 km", "Same city"))
 
     def test_30_coarse_fix_never_advertises_tighter_proximity(self):
         conn = server.get_db()

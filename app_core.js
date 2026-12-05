@@ -906,6 +906,17 @@ function selectSubTab(circleName) {
     switchScreenView('feed');
   }
 
+  // The feed exposes exactly two tabs (For You, Nearby). Community is a
+  // separate surface: its header entry stays available, the tab bar is hidden
+  // while it is open, and no third tab exists in the DOM.
+  var subTabsBar = document.getElementById('subTabsBar');
+  if (subTabsBar) subTabsBar.style.display = isCommunityCircle ? 'none' : 'flex';
+  var communityEntry = document.getElementById('communityEntryBtn');
+  if (communityEntry) {
+    if (isCommunityCircle) communityEntry.classList.add('bg-amber-500/20');
+    else communityEntry.classList.remove('bg-amber-500/20');
+  }
+
   document.querySelectorAll('.sub-tab-btn[data-circle]').forEach(function(t) {
     if (t.dataset.circle === circleName) {
       t.className = 'sub-tab-btn flex-1 py-1.5 bg-zinc-800 text-white font-bold rounded-lg shadow-sm active transition-all';
@@ -967,6 +978,13 @@ function selectSubTab(circleName) {
   }
 }
 window.selectSubTab = selectSubTab;
+
+// Community's own entry point. It opens the existing community surface; it is
+// deliberately not a third feed tab.
+function openCommunitySurface() {
+  selectSubTab('campus');
+}
+window.openCommunitySurface = openCommunitySurface;
 
 function requestLocation() {
   // Requests a real browser fix. Nothing about the viewer's location is
@@ -5975,6 +5993,10 @@ function renderFeedCards(moments, container, options) {
     (explicitCircle === 'foryou' || explicitCircle === 'nearby' ||
       (!explicitCircle && String(circle).toLowerCase() !== 'campus' && String(circle).toLowerCase() !== 'community'))
   );
+  // Nearby keeps the compact card but must say how far away a moment is. The
+  // label is server-authored (city + a coarse distance bucket, or "Same city")
+  // so no coordinate or raw distance can reach the DOM.
+  var isNearbyCard = Boolean(!options.communityContext && !isCommunityContainer && explicitCircle === 'nearby');
   var feedState = _feedEnsureState(options.communityContext ? '__community_context__' : circle);
   var knownIds = new Set();
 
@@ -6150,6 +6172,11 @@ function renderFeedCards(moments, container, options) {
         '<div class="sub-camera-pip absolute top-3 left-3 w-20 h-28 rounded-xl overflow-hidden border-2 border-white/20 shadow-2xl bg-black cursor-pointer z-10 active:scale-95 transition-transform" title="Tap to Swap Optics">' +
           '<img src="' + escapeHtml(pipImgSrc) + '" class="w-full h-full object-cover pip-sub-img" alt="Selfie Photo">' +
         '</div>' +
+        (isNearbyCard && m.location_label
+          ? '<div class="nearby-distance-chip absolute bottom-3 left-3 z-10 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/70 backdrop-blur-md border border-amber-500/30 text-[9px] font-mono-tag font-bold tracking-wider uppercase text-amber-300 select-none">' +
+              '<span aria-hidden="true">⌖</span><span>' + escapeHtml(String(m.location_label)) + '</span>' +
+            '</div>'
+          : '') +
         clusterBadgeHtml +
         '<div class="double-tap-burst">🔥</div>' +
       '</div>' +
