@@ -10,6 +10,7 @@ boundaries; never connects to production databases, never touches data/kandid.db
 and never calls Cloudinary.
 """
 
+import glob
 import json
 import os
 import shutil
@@ -4112,6 +4113,7 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
     _sock_dir = None
     _log_file = None
     _pg_ctl = None
+    _pgserver_handle = None
     _dsn = None
     _orig_state = None
     _httpd = None
@@ -4139,7 +4141,12 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         pg_ctl = shutil.which("pg_ctl")
         if initdb and pg_ctl:
             return initdb, pg_ctl
-        for prefix in ("/opt/homebrew/opt/postgresql@16/bin", "/usr/local/opt/postgresql@16/bin", "/opt/homebrew/bin"):
+        candidates = [
+            "/opt/homebrew/opt/postgresql@16/bin",
+            "/usr/local/opt/postgresql@16/bin",
+            "/opt/homebrew/bin",
+        ] + sorted(glob.glob("/usr/lib/postgresql/*/bin"))
+        for prefix in candidates:
             ci = os.path.join(prefix, "initdb")
             cp = os.path.join(prefix, "pg_ctl")
             if os.path.isfile(ci) and os.path.isfile(cp):
@@ -4159,6 +4166,12 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         if cls._orig_state is not None:
             server.DATABASE_URL, server.ENVIRONMENT, server.SESSION_SECRET, server.DB_FILE = cls._orig_state
             cls._orig_state = None
+        if cls._pgserver_handle is not None:
+            try:
+                cls._pgserver_handle.cleanup()
+            except Exception:
+                pass
+            cls._pgserver_handle = None
         if cls._pg_ctl and cls._pgdata and os.path.isdir(cls._pgdata):
             try:
                 subprocess.run(
@@ -4188,10 +4201,6 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         except Exception as exc:
             raise unittest.SkipTest(f"psycopg2 unavailable: {exc}")
 
-        initdb_bin, pg_ctl_bin = cls._resolve_pg_binaries()
-        if not initdb_bin or not pg_ctl_bin:
-            raise unittest.SkipTest("Local PostgreSQL binaries (initdb/pg_ctl) unavailable")
-
         cls._orig_state = (
             server.DATABASE_URL,
             server.ENVIRONMENT,
@@ -4200,32 +4209,43 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         )
         cls.addClassCleanup(cls._stop_and_cleanup)
 
-        cls._pg_ctl = pg_ctl_bin
         cls._tmp_base = tempfile.mkdtemp(prefix="kandid_feed_sep_pg_")
-        cls._pgdata = os.path.join(cls._tmp_base, "pgdata")
-        cls._sock_dir = os.path.join(cls._tmp_base, "sock")
-        cls._log_file = os.path.join(cls._tmp_base, "postgres.log")
-        os.makedirs(cls._sock_dir, exist_ok=True)
+        initdb_bin, pg_ctl_bin = cls._resolve_pg_binaries()
+        if initdb_bin and pg_ctl_bin:
+            cls._pg_ctl = pg_ctl_bin
+            cls._pgdata = os.path.join(cls._tmp_base, "pgdata")
+            cls._sock_dir = os.path.join(cls._tmp_base, "sock")
+            cls._log_file = os.path.join(cls._tmp_base, "postgres.log")
+            os.makedirs(cls._sock_dir, exist_ok=True)
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
 
-        subprocess.run(
-            [initdb_bin, "-D", cls._pgdata, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--no-locale"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        subprocess.run(
-            [pg_ctl_bin, "-D", cls._pgdata, "-l", cls._log_file, "-o", f"-k {cls._sock_dir} -h '' -p {port} -F", "-w", "start"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        cls._dsn = f"postgresql://postgres:@/postgres?host={cls._sock_dir}&port={port}"
+            subprocess.run(
+                [initdb_bin, "-D", cls._pgdata, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--no-locale"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            subprocess.run(
+                [pg_ctl_bin, "-D", cls._pgdata, "-l", cls._log_file, "-o", f"-k {cls._sock_dir} -h '' -p {port} -F", "-w", "start"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            cls._dsn = f"postgresql://postgres:@/postgres?host={cls._sock_dir}&port={port}"
+        else:
+            try:
+                import pgserver
+                cls._pgdata = os.path.join(cls._tmp_base, "pgserver_data")
+                cls._pgserver_handle = pgserver.get_server(cls._pgdata, cleanup_mode="delete")
+                info = cls._pgserver_handle.get_postmaster_info()
+                cls._dsn = f"postgresql://postgres:@/postgres?host={info.socket_dir}&port={info.port}"
+            except Exception as exc:
+                raise unittest.SkipTest(f"Local PostgreSQL binaries and pgserver unavailable: {exc}")
 
         cls._reset_pg_pool()
         server.DATABASE_URL = cls._dsn

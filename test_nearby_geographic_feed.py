@@ -18,14 +18,17 @@ database; no production database, no network geocoder, no Cloudinary.
 import contextlib
 import glob
 import http.client
+import importlib.util
 import io
 import json
 import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -1551,9 +1554,15 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             self.assertEqual(col_types["location_accuracy"], "double precision")
 
             idx_rows = conn.execute(
-                "SELECT indexname FROM pg_indexes WHERE tablename = 'posts' AND indexname = 'idx_posts_geo'"
+                "SELECT i.indisvalid "
+                "FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "JOIN pg_class t ON t.oid = i.indrelid "
+                "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                "WHERE n.nspname = current_schema() AND t.relname = 'posts' AND c.relname = 'idx_posts_geo'"
             ).fetchall()
             self.assertEqual(len(idx_rows), 1)
+            self.assertTrue(bool(idx_rows[0][0]), "idx_posts_geo must be valid")
 
             _seed(conn, "pg_bf_ok", coords=None, created_at=_ts(1))
             _seed(conn, "pg_bf_bad", coords=None, created_at=_ts(2))
@@ -1820,6 +1829,387 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             serialized = json.dumps(payload)
             for forbidden in ("location_coords", "location_lat", "location_lon", "location_accuracy", "12.972", "77.595"):
                 self.assertNotIn(forbidden, serialized, f"{forbidden} leaked in {label}")
+
+    @staticmethod
+    def _load_migration_module():
+        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts", "migrate_posts_geo_index.py")
+        spec = importlib.util.spec_from_file_location("migrate_posts_geo_index", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod, script_path
+
+    def test_06_postgres_bounded_backfill_concurrency_partial_and_real_compat(self):
+        # 1. Seed 550 eligible rows (> 500 cap), 3 malformed, 2 partial, and 1 already-complete row.
+        conn = server.get_db()
+        try:
+            for idx in range(550):
+                pid = f"pg_cap_{idx:04d}"
+                _seed(conn, pid, coords=None, created_at=_ts(idx % 60))
+                conn.execute(
+                    "UPDATE posts SET location_coords = ? WHERE id = ?",
+                    (f"{12.9716 + (idx % 20) * 0.0001:.6f},{77.5946 + (idx % 20) * 0.0001:.6f}", pid),
+                )
+            for m_idx in range(3):
+                pid = f"pg_zmal_{m_idx}"
+                _seed(conn, pid, coords=None, created_at=_ts(m_idx))
+                conn.execute("UPDATE posts SET location_coords = 'not-coords' WHERE id = ?", (pid,))
+            # Partial coordinates with stored location_coords should be repaired cleanly.
+            _seed(conn, "pg_zpart_lat", coords=None, created_at=_ts(1))
+            conn.execute("UPDATE posts SET location_coords = '12.972500,77.595500', location_lat = NULL, location_lon = 77.5955 WHERE id = 'pg_zpart_lat'")
+            _seed(conn, "pg_zpart_lon", coords=None, created_at=_ts(2))
+            conn.execute("UPDATE posts SET location_coords = '12.972600,77.595600', location_lat = 12.9726, location_lon = NULL WHERE id = 'pg_zpart_lon'")
+            # Partial without stored location_coords must NOT invent coordinates.
+            _seed(conn, "pg_zpart_nocoord", coords=None, created_at=_ts(3))
+            conn.execute("UPDATE posts SET location_coords = '', location_lat = 12.9727, location_lon = NULL WHERE id = 'pg_zpart_nocoord'")
+            # Already-complete row must NOT be rewritten even if legacy location_coords differs.
+            _seed(conn, "pg_zcomplete", coords=(10.1111, 20.2222), created_at=_ts(4))
+            conn.execute("UPDATE posts SET location_coords = '12.979900,77.599900' WHERE id = 'pg_zcomplete'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Pass 1 via init_db(): bounded to 500 examined rows in chunks of 100.
+        stats1 = server._backfill_posts_geo_pg(self._dsn)
+        self.assertEqual(stats1["examined"], 500)
+        self.assertEqual(stats1["updated"], 500)
+        self.assertEqual(stats1["chunks"], 5)
+
+        conn = server.get_db()
+        try:
+            cap_done = conn.execute("SELECT COUNT(*) FROM posts WHERE id LIKE 'pg_cap_%' AND location_lat IS NOT NULL AND location_lon IS NOT NULL").fetchone()[0]
+            self.assertEqual(cap_done, 500)
+        finally:
+            conn.close()
+
+        # Pass 2 finishes remaining 50 valid rows + 2 partials, skips 3 malformed & leaves no-coord partial and complete intact.
+        stats2 = server._backfill_posts_geo_pg(self._dsn)
+        self.assertEqual(stats2["examined"], 55)
+        self.assertEqual(stats2["updated"], 52)
+        conn = server.get_db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE id LIKE 'pg_cap_%' AND location_lat IS NOT NULL AND location_lon IS NOT NULL").fetchone()[0], 550)
+            p_lat = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zpart_lat'").fetchone()
+            p_lon = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zpart_lon'").fetchone()
+            p_nc = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zpart_nocoord'").fetchone()
+            p_cmp = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zcomplete'").fetchone()
+            p_mal = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zmal_0'").fetchone()
+            self.assertAlmostEqual(p_lat[0], 12.9725, places=6)
+            self.assertAlmostEqual(p_lat[1], 77.5955, places=6)
+            self.assertAlmostEqual(p_lon[0], 12.9726, places=6)
+            self.assertAlmostEqual(p_lon[1], 77.5956, places=6)
+            self.assertAlmostEqual(p_nc[0], 12.9727, places=6)
+            self.assertIsNone(p_nc[1])
+            self.assertAlmostEqual(p_cmp[0], 10.1111, places=6)
+            self.assertAlmostEqual(p_cmp[1], 20.2222, places=6)
+            self.assertIsNone(p_mal[0])
+            self.assertIsNone(p_mal[1])
+        finally:
+            conn.close()
+
+        # 2. Interrupted backfill recovery & concurrent SKIP LOCKED workers.
+        conn = server.get_db()
+        try:
+            conn.execute("DELETE FROM posts")
+            for idx in range(250):
+                pid = f"pg_conc_{idx:04d}"
+                _seed(conn, pid, coords=None, created_at=_ts(idx % 60))
+                conn.execute("UPDATE posts SET location_coords = '12.972012,77.595034' WHERE id = ?", (pid,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        def fail_chunk_2(chunk_num, rows, updates, raw_conn):
+            if chunk_num == 2:
+                raise RuntimeError("simulated interruption on chunk 2")
+
+        with self.assertRaises(RuntimeError):
+            server._backfill_posts_geo_pg(self._dsn, limit=250, chunk_size=100, per_chunk_hook=fail_chunk_2)
+
+        conn = server.get_db()
+        try:
+            # Chunk 1 stayed committed cleanly despite Chunk 2 rollback.
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE location_lat IS NOT NULL").fetchone()[0], 100)
+        finally:
+            conn.close()
+
+        worker_stats = []
+        worker_errors = []
+
+        def run_worker():
+            try:
+                worker_stats.append(server._backfill_posts_geo_pg(self._dsn, limit=250, chunk_size=25))
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        threads = [threading.Thread(target=run_worker) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertEqual(worker_errors, [])
+        conn = server.get_db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE location_lat IS NOT NULL").fetchone()[0], 250)
+        finally:
+            conn.close()
+
+        # 3. Existing PostgreSQL REAL (float4) columns preserved cleanly by init_db() & backfill.
+        raw = server._create_raw_postgres_connection(self._dsn)
+        try:
+            raw.autocommit = True
+            with raw.cursor() as cur:
+                cur.execute(
+                    "ALTER TABLE posts "
+                    "ALTER COLUMN location_lat TYPE REAL, "
+                    "ALTER COLUMN location_lon TYPE REAL, "
+                    "ALTER COLUMN location_accuracy TYPE REAL"
+                )
+        finally:
+            raw.close()
+
+        try:
+            server.init_db()
+            conn = server.get_db()
+            try:
+                rows = conn.execute(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_name = 'posts' AND column_name IN ('location_lat', 'location_lon', 'location_accuracy')"
+                ).fetchall()
+                col_types = {r["column_name"]: r["data_type"] for r in rows}
+                self.assertEqual(col_types["location_lat"], "real")
+                self.assertEqual(col_types["location_lon"], "real")
+                self.assertEqual(col_types["location_accuracy"], "real")
+                conn.execute("DELETE FROM posts WHERE id LIKE 'pg_conc_%' AND id <> 'pg_conc_0000'")
+                _seed(conn, "pg_real_ok", coords=None, created_at=_ts(200))
+                conn.execute("UPDATE posts SET location_coords = '12.972012,77.595034' WHERE id = 'pg_real_ok'")
+                conn.commit()
+            finally:
+                conn.close()
+
+            server.init_db()
+            st_real, res_real, _ = self._nearby(token=TOKEN_VIEWER, limit=10)
+            self.assertEqual(st_real, 200, res_real)
+            self.assertIn("pg_real_ok", [m["id"] for m in res_real["feed"]])
+        finally:
+            raw = server._create_raw_postgres_connection(self._dsn)
+            try:
+                raw.autocommit = True
+                with raw.cursor() as cur:
+                    cur.execute(
+                        "ALTER TABLE posts "
+                        "ALTER COLUMN location_lat TYPE DOUBLE PRECISION, "
+                        "ALTER COLUMN location_lon TYPE DOUBLE PRECISION, "
+                        "ALTER COLUMN location_accuracy TYPE DOUBLE PRECISION"
+                    )
+            finally:
+                raw.close()
+
+    def test_07_postgres_migration_script_concurrency_invalid_recovery_and_rolling_deploy(self):
+        mig, script_path = self._load_migration_module()
+        env = dict(os.environ, TEST_GEO_MIGRATION_DSN=self._dsn)
+
+        # 1. Safety guard & CLI validation (no DSN exposure, target database check, confirm flag).
+        self.assertEqual(mig.redact_dsn("postgresql://admin:supersecret@db.example.com:5432/prod"), "postgresql://db.example.com:5432/prod")
+        secured = mig.enforce_secure_postgres_dsn("postgresql://u:pw@db.example.com:5432/prod")
+        self.assertIn("sslmode=require", secured)
+
+        p_no_confirm = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_no_confirm.returncode, 2)
+
+        p_mismatch = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "wrong_db_name", "--verify-only"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_mismatch.returncode, 1)
+
+        # 2. Simulate pre-PR-#82 origin/main schema (no geo columns, no idx_posts_geo) + 1200 existing rows.
+        raw = server._create_raw_postgres_connection(self._dsn)
+        try:
+            raw.autocommit = True
+            with raw.cursor() as cur:
+                cur.execute("DROP INDEX IF EXISTS idx_posts_geo")
+                cur.execute(
+                    "ALTER TABLE posts "
+                    "DROP COLUMN IF EXISTS location_lat, "
+                    "DROP COLUMN IF EXISTS location_lon, "
+                    "DROP COLUMN IF EXISTS location_accuracy"
+                )
+                for idx in range(1200):
+                    cur.execute(
+                        "INSERT INTO posts (id, user_id, author_name, author_handle, campus, main_img, pip_img, caption, circle, location_city, location_coords, is_private, moderation_status, created_at) "
+                        "VALUES (%s, %s, 'Author', 'near_author', 'Central Campus', '/m.png', '/p.png', 'c', 'campus', 'Bengaluru', '12.972012,77.595034', 0, 'active', %s)",
+                        (f"pg_roll_{idx:04d}", UID_AUTHOR, _ts(idx % 60)),
+                    )
+        finally:
+            raw.close()
+
+        # Verify-only must fail non-zero when geo columns / idx_posts_geo are missing.
+        p_pre = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--verify-only"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_pre.returncode, 1, p_pre.stdout + p_pre.stderr)
+
+        # Run concurrent readers and writers alongside standalone CONCURRENTLY migration.
+        stop_rw = threading.Event()
+        rw_errors = []
+        rw_counts = {"reads": 0, "writes": 0}
+
+        def concurrent_reader_writer():
+            c = server._create_raw_postgres_connection(self._dsn)
+            try:
+                c.autocommit = True
+                wcur = c.cursor()
+                seq = 0
+                while not stop_rw.is_set() and seq < 400:
+                    wcur.execute("SELECT COUNT(*) FROM posts WHERE is_private = 0")
+                    _ = wcur.fetchone()[0]
+                    rw_counts["reads"] += 1
+                    wcur.execute(
+                        "INSERT INTO posts (id, user_id, author_name, author_handle, main_img, pip_img, circle, location_city, location_coords, moderation_status, created_at) "
+                        "VALUES (%s, %s, 'Author', 'near_author', '/m.png', '/p.png', 'foryou', 'Bengaluru', '12.9720,77.5950', 'active', %s)",
+                        (f"pg_live_w_{seq}", UID_AUTHOR, _ts(seq % 60)),
+                    )
+                    rw_counts["writes"] += 1
+                    seq += 1
+            except BaseException as exc:
+                rw_errors.append(exc)
+            finally:
+                c.close()
+
+        rw_thread = threading.Thread(target=concurrent_reader_writer)
+        rw_thread.start()
+        try:
+            time.sleep(0.02)
+            p_apply = subprocess.run(
+                [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_apply.returncode, 0, p_apply.stdout + p_apply.stderr)
+        finally:
+            stop_rw.set()
+            rw_thread.join(timeout=15)
+
+        self.assertEqual(rw_errors, [])
+        self.assertGreater(rw_counts["reads"], 0)
+        self.assertGreater(rw_counts["writes"], 0)
+        apply_payload = json.loads(p_apply.stdout)
+        self.assertTrue(apply_payload["ok"])
+        self.assertTrue(apply_payload["index_valid"])
+
+        # Re-running migration is idempotent (already_valid_noop).
+        p_reapply = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_reapply.returncode, 0, p_reapply.stdout + p_reapply.stderr)
+        self.assertEqual(json.loads(p_reapply.stdout)["actions"], ["already_valid_noop"])
+
+        # 3. Simulate invalid index (indisvalid=false): verify-only fails non-zero, init_db() refuses silent skip,
+        #    and migration script drops invalid index CONCURRENTLY and rebuilds valid one.
+        raw = server._create_raw_postgres_connection(self._dsn)
+        try:
+            raw.autocommit = True
+            with raw.cursor() as cur:
+                cur.execute(
+                    "UPDATE pg_index SET indisvalid = false "
+                    "WHERE indexrelid = 'idx_posts_geo'::regclass"
+                )
+        finally:
+            raw.close()
+
+        p_invalid_verify = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--verify-only"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_invalid_verify.returncode, 1)
+
+        # App startup (init_db) must NOT silently make invalid index look valid or run blocking DDL.
+        server.init_db()
+        p_still_invalid = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--verify-only"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_still_invalid.returncode, 1)
+
+        p_recover = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_recover.returncode, 0, p_recover.stdout + p_recover.stderr)
+        recover_payload = json.loads(p_recover.stdout)
+        self.assertIn("dropped_invalid_index:idx_posts_geo", recover_payload["actions"])
+        self.assertIn("created_index_concurrently:idx_posts_geo", recover_payload["actions"])
+        self.assertTrue(recover_payload["index_valid"])
+
+        # 4. Concurrent multi-worker init_db() after migration runs zero CREATE INDEX on posts and zero deadlocks.
+        init_errors = []
+
+        def concurrent_init():
+            try:
+                server.init_db()
+            except BaseException as exc:
+                init_errors.append(exc)
+
+        init_threads = [threading.Thread(target=concurrent_init) for _ in range(4)]
+        for t in init_threads:
+            t.start()
+        for t in init_threads:
+            t.join(timeout=20)
+        self.assertEqual(init_errors, [])
+
+        # Confirm rolling-start steady-state _init_db_schema skips CREATE INDEX on posts when valid.
+        executed_sql = []
+        orig_pg_execute = server.PostgresCursorWrapper.execute
+
+        def trace_execute(cur_self, sql, params=None):
+            executed_sql.append(" ".join(str(sql).split()))
+            return orig_pg_execute(cur_self, sql, params)
+
+        server.PostgresCursorWrapper.execute = trace_execute
+        try:
+            server.init_db()
+        finally:
+            server.PostgresCursorWrapper.execute = orig_pg_execute
+
+        post_idx_ddl = [
+            s for s in executed_sql
+            if "CREATE INDEX" in s and ("idx_posts_search" in s or "idx_posts_feed_cursor" in s or "idx_posts_geo" in s)
+        ]
+        self.assertEqual(post_idx_ddl, [], f"Unexpected CREATE INDEX on steady-state PG boot: {post_idx_ddl}")
+
+        # 5. Populated table missing idx_posts_geo does not run blocking CREATE INDEX in init_db();
+        #    explicit migration restores valid idx_posts_geo CONCURRENTLY.
+        raw = server._create_raw_postgres_connection(self._dsn)
+        try:
+            raw.autocommit = True
+            with raw.cursor() as cur:
+                cur.execute("DROP INDEX IF EXISTS idx_posts_geo")
+        finally:
+            raw.close()
+
+        executed_missing = []
+        server.PostgresCursorWrapper.execute = lambda cur_self, sql, params=None: (
+            executed_missing.append(" ".join(str(sql).split())),
+            orig_pg_execute(cur_self, sql, params),
+        )[1]
+        try:
+            server.init_db()
+        finally:
+            server.PostgresCursorWrapper.execute = orig_pg_execute
+        self.assertEqual(
+            [s for s in executed_missing if "CREATE INDEX" in s and "idx_posts_geo" in s],
+            [],
+        )
+        p_rebuild = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_rebuild.returncode, 0, p_rebuild.stdout + p_rebuild.stderr)
+        self.assertTrue(json.loads(p_rebuild.stdout)["index_valid"])
 
 
 if __name__ == "__main__":

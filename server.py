@@ -149,6 +149,8 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 # build and let init_db() finish, (3) verify idx_notifications_reaction_unique
 # exists and is valid (pg_index.indisvalid), (4) start the remaining instances.
 NOTIFICATION_MIGRATION_LOCK_KEY = 5423936711
+NEARBY_GEO_BACKFILL_STARTUP_LIMIT = 500
+NEARBY_GEO_BACKFILL_CHUNK_SIZE = 100
 
 def parse_cloudinary_url(url_str):
     if not url_str or not isinstance(url_str, str):
@@ -3794,6 +3796,131 @@ def _ensure_column(cursor, is_pg, existing_cols, table, col, col_def, catch=Exce
             except catch:
                 pass
 
+def _pg_index_validity(cursor, table_name, index_name):
+    """Return True if index exists and pg_index.indisvalid is true, False if invalid, None if absent."""
+    cursor.execute(
+        "SELECT i.indisvalid "
+        "FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_class t ON t.oid = i.indrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = current_schema() AND t.relname = ? AND c.relname = ? "
+        "LIMIT 1",
+        (table_name, index_name),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    return bool(row[0])
+
+
+def _backfill_posts_geo_sqlite(cursor, limit=None):
+    """Bounded legacy location_coords -> (location_lat, location_lon) backfill for SQLite."""
+    batch_limit = int(NEARBY_GEO_BACKFILL_STARTUP_LIMIT if limit is None else limit)
+    if batch_limit <= 0:
+        return {"examined": 0, "updated": 0}
+    cursor.execute(
+        "SELECT id, location_coords FROM posts "
+        "WHERE (location_lat IS NULL OR location_lon IS NULL) "
+        "  AND location_coords IS NOT NULL AND location_coords != '' "
+        "ORDER BY id ASC LIMIT ?",
+        (batch_limit,),
+    )
+    rows = cursor.fetchall()
+    updates = []
+    for row in rows:
+        parsed = nearby_geo.coords_from_text(row[1])
+        if parsed:
+            updates.append((parsed[0], parsed[1], row[0]))
+    if updates:
+        cursor.executemany(
+            "UPDATE posts SET location_lat = ?, location_lon = ? "
+            "WHERE id = ? AND (location_lat IS NULL OR location_lon IS NULL)",
+            updates,
+        )
+    return {"examined": len(rows), "updated": len(updates)}
+
+
+def _backfill_posts_geo_pg(dsn, limit=None, chunk_size=None, per_chunk_hook=None):
+    """Post-commit, bounded, chunked SKIP LOCKED geo backfill for PostgreSQL.
+
+    Runs outside init_db()'s NOTIFICATION_MIGRATION_LOCK_KEY transaction, locks at
+    most ``chunk_size`` rows per commit via keyset ``FOR UPDATE SKIP LOCKED`` so
+    concurrent app workers neither block nor duplicate work, and bounds total
+    work per invocation to ``limit`` examined rows. Works identically with both
+    existing ``REAL`` and new ``DOUBLE PRECISION`` columns.
+    """
+    remaining_budget = int(NEARBY_GEO_BACKFILL_STARTUP_LIMIT if limit is None else limit)
+    if remaining_budget <= 0:
+        return {"examined": 0, "updated": 0, "chunks": 0}
+    step_size = max(1, int(NEARBY_GEO_BACKFILL_CHUNK_SIZE if chunk_size is None else chunk_size))
+    secure_dsn = _ensure_secure_sslmode(dsn)
+    raw_conn = _create_raw_postgres_connection(secure_dsn)
+    examined = 0
+    updated = 0
+    chunks = 0
+    last_id = ""
+    try:
+        raw_conn.autocommit = False
+        while remaining_budget > 0:
+            batch_take = min(step_size, remaining_budget)
+            cur = raw_conn.cursor()
+            try:
+                cur.execute(
+                    "SELECT id, location_coords "
+                    "FROM posts "
+                    "WHERE (location_lat IS NULL OR location_lon IS NULL) "
+                    "  AND location_coords IS NOT NULL AND location_coords != '' "
+                    "  AND id > %s "
+                    "ORDER BY id ASC "
+                    "LIMIT %s "
+                    "FOR UPDATE SKIP LOCKED",
+                    (last_id, batch_take),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    raw_conn.rollback()
+                    break
+                last_id = rows[-1][0]
+                examined += len(rows)
+                remaining_budget -= len(rows)
+                updates = []
+                for row in rows:
+                    parsed = nearby_geo.coords_from_text(row[1])
+                    if parsed:
+                        updates.append((parsed[0], parsed[1], row[0]))
+                if updates:
+                    cur.executemany(
+                        "UPDATE posts SET location_lat = %s, location_lon = %s "
+                        "WHERE id = %s AND (location_lat IS NULL OR location_lon IS NULL)",
+                        updates,
+                    )
+                    updated += len(updates)
+                if per_chunk_hook is not None:
+                    per_chunk_hook(chunks + 1, rows, updates, raw_conn)
+                raw_conn.commit()
+                chunks += 1
+            except BaseException:
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            if len(rows) < batch_take:
+                break
+    finally:
+        try:
+            raw_conn.close()
+        except Exception:
+            pass
+    return {"examined": examined, "updated": updated, "chunks": chunks}
+
+
 def init_db():
     """Initialise the schema inside one guarded transaction.
 
@@ -3805,8 +3932,9 @@ def init_db():
     also releases it, and the exception is re-raised so the process never
     serves on a half-initialised schema.
 
-    On SQLite nothing PostgreSQL-specific is executed and the original
-    behaviour is preserved (executescript + a single init transaction).
+    Bounded PostgreSQL legacy geo coordinate backfill runs post-commit after the
+    advisory lock is released. On SQLite nothing PostgreSQL-specific is
+    executed and the single init transaction behaviour is preserved.
     """
     conn = get_db()
     cursor = conn.cursor()
@@ -3830,6 +3958,9 @@ def init_db():
             pass
         raise
     conn.close()
+
+    if is_pg and DATABASE_URL:
+        _backfill_posts_geo_pg(DATABASE_URL)
 
     # Start automated Drop lifecycle processor daemon
     try:
@@ -4105,8 +4236,12 @@ def _init_db_schema(conn, cursor, is_pg):
     if "motion_url" not in columns:
         cursor.execute("ALTER TABLE posts ADD COLUMN motion_url TEXT DEFAULT ''")
 
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_posts_search ON posts(is_private, created_at)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_posts_feed_cursor ON posts(created_at, id)")
+    for idx_name, idx_cols in (
+        ("idx_posts_search", "(is_private, created_at)"),
+        ("idx_posts_feed_cursor", "(created_at, id)"),
+    ):
+        if not is_pg or _pg_index_validity(cursor, "posts", idx_name) is not True:
+            cursor.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON posts{idx_cols}")
 
     cursor.execute("PRAGMA table_info(users)")
     users_columns = [row[1] for row in cursor.fetchall()]
@@ -4336,48 +4471,47 @@ def _init_db_schema(conn, cursor, is_pg):
         _ensure_column(cursor, is_pg, posts_cols, "posts", col, col_def, catch=BaseException)
 
     # Nearby geographic eligibility (additive, idempotent, backward compatible).
-    # posts.location_coords stays the canonical private text form; the REAL
-    # columns are the queryable projection used for distance work. Coordinates
-    # are user-supplied and therefore never derived from a city or campus label:
-    # a post with no usable coordinates is excluded from distance results
-    # instead of being given invented ones.
+    # posts.location_coords stays the canonical private text form; the numeric
+    # columns are the queryable projection used for distance work. New PG
+    # columns use DOUBLE PRECISION (64-bit parity with SQLite REAL); existing
+    # REAL columns are preserved without type-conversion table rewrites.
+    # On PostgreSQL, idx_posts_geo is managed via scripts/migrate_posts_geo_index.py
+    # (CREATE INDEX CONCURRENTLY); startup skips CREATE INDEX when already valid,
+    # creates it synchronously only on an empty table (e.g. fresh bootstrap/test),
+    # and never issues blocking index builds or silent-invalid-index skips on a
+    # populated table. Bounded geo backfill runs post-commit outside DDL locks.
     geo_col_def = "DOUBLE PRECISION DEFAULT NULL" if is_pg else "REAL DEFAULT NULL"
     for col in ("location_lat", "location_lon", "location_accuracy"):
         _ensure_column(cursor, is_pg, posts_cols, "posts", col, geo_col_def, catch=BaseException)
-    index_sql = (
-        "CREATE INDEX IF NOT EXISTS idx_posts_geo "
-        "ON posts (location_lat, location_lon)"
-    )
     if is_pg:
-        cursor.execute(index_sql)
+        geo_idx_valid = _pg_index_validity(cursor, "posts", "idx_posts_geo")
+        if geo_idx_valid is False:
+            print(
+                "[DB] WARNING: idx_posts_geo exists on PostgreSQL but is INVALID "
+                "(indisvalid=false); run scripts/migrate_posts_geo_index.py --apply to rebuild CONCURRENTLY."
+            )
+        elif geo_idx_valid is None:
+            cursor.execute("SELECT 1 FROM posts LIMIT 1")
+            if cursor.fetchone() is None:
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_posts_geo "
+                    "ON posts (location_lat, location_lon)"
+                )
+            else:
+                print(
+                    "[DB] WARNING: posts already contains rows and idx_posts_geo is missing; "
+                    "run scripts/migrate_posts_geo_index.py --apply CONCURRENTLY instead of blocking writes at startup."
+                )
     else:
         try:
-            cursor.execute(index_sql)
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_posts_geo "
+                "ON posts (location_lat, location_lon)"
+            )
         except BaseException:
             pass
-    # Backfill only from coordinates that were already stored with the post and
-    # still validate. Nothing is inferred, and reruns are no-ops because rows
-    # with a value are skipped.
-    def _backfill_post_geo():
-        cursor.execute(
-            "SELECT id, location_coords FROM posts "
-            "WHERE location_coords IS NOT NULL AND location_coords != '' "
-            "AND location_lat IS NULL"
-        )
-        for row in cursor.fetchall():
-            parsed = nearby_geo.coords_from_text(row[1])
-            if not parsed:
-                continue
-            cursor.execute(
-                "UPDATE posts SET location_lat = ?, location_lon = ? WHERE id = ?",
-                (parsed[0], parsed[1], row[0]),
-            )
-
-    if is_pg:
-        _backfill_post_geo()
-    else:
         try:
-            _backfill_post_geo()
+            _backfill_posts_geo_sqlite(cursor)
         except BaseException:
             pass
 

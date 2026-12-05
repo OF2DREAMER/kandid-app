@@ -30,17 +30,36 @@ jobs:
 
       - name: Verify PostgreSQL test dependencies are importable
         run: |
-          python -c 'import importlib.metadata as m, pgserver, psycopg2; assert m.version("pgserver") == "0.1.4", m.version("pgserver"); print("pgserver", m.version("pgserver"), pgserver.__file__); print("psycopg2", psycopg2.__version__)'
+          python - <<'PY'
+          import importlib.metadata as m, shutil, glob, os, pgserver, psycopg2
+          assert m.version("pgserver") == "0.1.4", m.version("pgserver")
+          print("pgserver", m.version("pgserver"), pgserver.__file__)
+          print("psycopg2", psycopg2.__version__)
+          pg_bins = [
+              p for p in ([shutil.which("initdb")] + sorted(glob.glob("/usr/lib/postgresql/*/bin/initdb")))
+              if p and os.path.isfile(p)
+          ]
+          print("system_initdb_candidates", pg_bins)
+          PY
 
       - name: Run tests
         shell: bash
         run: |
           set -euo pipefail
-          python -m unittest -v \
-            test_p0_3_reset_token_real_postgres \
-            test_environment_secret_matrix 2>&1 | tee unittest.log
+          rm -f unittest.log
+          for spec in \
+            "test_p0_3_reset_token_real_postgres" \
+            "test_environment_secret_matrix" \
+            "test_init_db_schema_lock" \
+            "test_init_db_schema_postgres" \
+            "test_nearby_geographic_feed" \
+            "test_feed_community_separation.FeedCommunitySeparationPostgresTest test_feed_community_separation.FeedCommunitySeparationBackendTest"
+          do
+            echo "=== SUITE: ${spec} ===" | tee -a unittest.log
+            python -m unittest -v ${spec} 2>&1 | tee -a unittest.log
+          done
 
-      - name: Require PostgreSQL regression to execute, not skip
+      - name: Require PostgreSQL regressions to execute, not skip
         if: always()
         shell: bash
         run: |
@@ -50,14 +69,23 @@ jobs:
             exit 1
           fi
           if grep -Eq "skipped=[1-9]|skipped '" unittest.log; then
-            echo "::error::A test was skipped. The PostgreSQL regression must execute against a real cluster."
+            echo "::error::A test was skipped. All PostgreSQL regressions must execute against a real cluster."
             grep -nE "skipped=[1-9]|skipped '" unittest.log
             exit 1
           fi
-          expected='test_p0_3_reset_token_real_postgres.ResetTokenRealPostgresTests.test_concurrent_redemption_claims_the_token_exactly_once) ... ok'
-          if ! grep -Fq -- "$expected" unittest.log; then
-            echo "::error::The PostgreSQL concurrency test did not execute and pass."
-            grep -n "ResetTokenRealPostgresTests" unittest.log || true
-            exit 1
-          fi
-          echo "PostgreSQL regression executed and passed; no tests were skipped."
+          for expected in \
+            'test_p0_3_reset_token_real_postgres.ResetTokenRealPostgresTests.test_concurrent_redemption_claims_the_token_exactly_once) ... ok' \
+            'test_init_db_schema_postgres.PostgresInitDbSchemaTests.test_08_pg_concurrent_startup_advisory_lock_serialization) ... ok' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_01_postgres_schema_precision_index_and_idempotent_backfill) ... ok' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_02_postgres_community_posts_never_enter_nearby_across_all_vectors) ... ok' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_06_postgres_bounded_backfill_concurrency_partial_and_real_compat) ... ok' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_07_postgres_migration_script_concurrency_invalid_recovery_and_rolling_deploy) ... ok' \
+            'test_feed_community_separation.FeedCommunitySeparationPostgresTest.test_01_postgres_feed_separation_and_drop_id_validation) ... ok' \
+            'test_feed_community_separation.FeedCommunitySeparationBackendTest.test_12_cursor_pagination_never_reintroduces_community_posts) ... ok'
+          do
+            if ! grep -Fq -- "$expected" unittest.log; then
+              echo "::error::Required regression did not execute and pass: $expected"
+              exit 1
+            fi
+          done
+          echo "All PostgreSQL and Community exclusion regressions executed and passed; no tests were skipped."
