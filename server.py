@@ -4341,23 +4341,24 @@ def _init_db_schema(conn, cursor, is_pg):
     # are user-supplied and therefore never derived from a city or campus label:
     # a post with no usable coordinates is excluded from distance results
     # instead of being given invented ones.
-    for col, col_def in [
-        ("location_lat", "REAL DEFAULT NULL"),
-        ("location_lon", "REAL DEFAULT NULL"),
-        ("location_accuracy", "REAL DEFAULT NULL")
-    ]:
-        _ensure_column(cursor, is_pg, posts_cols, "posts", col, col_def, catch=BaseException)
-    try:
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_posts_geo "
-            "ON posts (location_lat, location_lon)"
-        )
-    except BaseException:
-        pass
+    geo_col_def = "DOUBLE PRECISION DEFAULT NULL" if is_pg else "REAL DEFAULT NULL"
+    for col in ("location_lat", "location_lon", "location_accuracy"):
+        _ensure_column(cursor, is_pg, posts_cols, "posts", col, geo_col_def, catch=BaseException)
+    index_sql = (
+        "CREATE INDEX IF NOT EXISTS idx_posts_geo "
+        "ON posts (location_lat, location_lon)"
+    )
+    if is_pg:
+        cursor.execute(index_sql)
+    else:
+        try:
+            cursor.execute(index_sql)
+        except BaseException:
+            pass
     # Backfill only from coordinates that were already stored with the post and
     # still validate. Nothing is inferred, and reruns are no-ops because rows
     # with a value are skipped.
-    try:
+    def _backfill_post_geo():
         cursor.execute(
             "SELECT id, location_coords FROM posts "
             "WHERE location_coords IS NOT NULL AND location_coords != '' "
@@ -4371,8 +4372,14 @@ def _init_db_schema(conn, cursor, is_pg):
                 "UPDATE posts SET location_lat = ?, location_lon = ? WHERE id = ?",
                 (parsed[0], parsed[1], row[0]),
             )
-    except BaseException:
-        pass
+
+    if is_pg:
+        _backfill_post_geo()
+    else:
+        try:
+            _backfill_post_geo()
+        except BaseException:
+            pass
 
     # Auto-migrations for communities table (status, location_context)
     cursor.execute("PRAGMA table_info(communities)")
@@ -6480,7 +6487,7 @@ def _nearby_city_rows(cursor, where_sql, base_params, viewer_city):
         return []
     sql = (
         "SELECT * FROM posts WHERE " + where_sql
-        + " AND posts.location_lat IS NULL"
+        + " AND (posts.location_lat IS NULL OR posts.location_lon IS NULL)"
         " AND posts.location_city IS NOT NULL AND posts.location_city != ''"
         " ORDER BY posts.created_at DESC, posts.id DESC LIMIT ?"
     )
@@ -9891,6 +9898,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             live_pulse_moments = []
             for p in pulse_candidates:
+                _strip_private_location(p)
                 age_sec = _calc_feed_age((p.get("created_at") or "").strip())
                 if -60 <= age_sec <= 7200:
                     cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
@@ -9949,6 +9957,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 next_cursor = feed_moments[-1].get("created_at", "")
 
             for m in feed_moments:
+                _strip_private_location(m)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
                 m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                 m["timeAgo"] = format_time_ago(m.get("created_at", ""))
@@ -10031,6 +10040,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             pulse_posts = [dict(r) for r in cursor.fetchall()]
             for p in pulse_posts:
+                _strip_private_location(p)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
                 p["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                 p["timeAgo"] = format_time_ago(p.get("created_at", ""))
@@ -10689,6 +10699,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             pulse_posts = [dict(r) for r in cursor.fetchall()]
             for p in pulse_posts:
+                _strip_private_location(p)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
                 p["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                 p["timeAgo"] = format_time_ago(p.get("created_at", ""))
@@ -11198,7 +11209,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             today_row = cursor.fetchone()
             today_moment_obj = None
             if today_row:
-                today_moment_obj = dict(today_row)
+                today_moment_obj = _strip_private_location(dict(today_row))
                 today_moment_obj["timeAgo"] = format_time_ago(today_row["created_at"])
                 today_moment_obj["time_str"] = today_row["created_at"][11:16] if len(today_row["created_at"]) >= 16 else "Today"
 
@@ -11364,6 +11375,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             places = set()
             communities = set()
             for m in memories_rows:
+                _strip_private_location(m)
                 m["timeAgo"] = format_time_ago(m.get("created_at", ""))
                 m["mediaUrl"] = m.get("main_img") or m.get("media_url")
                 loc = m.get("campus") or m.get("location_city")
@@ -11576,6 +11588,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 """, (target_user["id"],))
                 moments = [dict(r) for r in cursor.fetchall()]
                 for m in moments:
+                    _strip_private_location(m)
                     cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
                     m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                     m["timeAgo"] = format_time_ago(m.get("created_at", ""))
@@ -12232,6 +12245,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 next_cursor = moments[-1]["created_at"]
 
             for m in moments:
+                _strip_private_location(m)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
                 m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                 m["timeAgo"] = format_time_ago(m.get("created_at", ""))
@@ -12540,6 +12554,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if user_id and blocked_ids:
                     moments_results = [m for m in moments_results if m.get("user_id") not in blocked_ids]
                 for m in moments_results:
+                    _strip_private_location(m)
                     cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
                     m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                     m["timeAgo"] = format_time_ago(m.get("created_at", ""))
@@ -13073,7 +13088,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     is_blocked = bool(cursor.fetchone())
 
                 if not is_mod and not is_priv and not is_blocked:
-                    p_dict.pop("location_coords", None)
+                    _strip_private_location(p_dict)
                     p_dict.pop("raw_audio", None)
                     safe_primary = p_dict
 

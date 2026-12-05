@@ -16,11 +16,14 @@ database; no production database, no network geocoder, no Cloudinary.
 """
 
 import contextlib
+import glob
 import http.client
 import io
 import json
 import os
 import shutil
+import socket
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -1265,6 +1268,558 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertIsNone(bad[1])
         self.assertEqual(total, 2)
         self.assertEqual(columns.count("location_lat"), 1)
+
+
+class NearbyGeographicFeedPostgresTest(unittest.TestCase):
+    """Real isolated PostgreSQL verification for Nearby geography & exclusion."""
+
+    _tmp_base = None
+    _pgdata = None
+    _sock_dir = None
+    _log_file = None
+    _pg_ctl = None
+    _pgserver_handle = None
+    _dsn = None
+    _orig_state = None
+    _orig_trusted_proxy = None
+    _httpd = None
+    _thread = None
+
+    @classmethod
+    def _reset_pg_pool(cls):
+        pool = getattr(server, "_PG_POOL", None)
+        if pool is not None:
+            try:
+                pool.close_all()
+            except Exception:
+                pass
+        server._PG_POOL = None
+        server._PG_POOL_DSN = None
+        if hasattr(server, "_release_checked_out_pooled_connections"):
+            try:
+                server._release_checked_out_pooled_connections()
+            except Exception:
+                pass
+
+    @classmethod
+    def _resolve_pg_binaries(cls):
+        initdb = shutil.which("initdb")
+        pg_ctl = shutil.which("pg_ctl")
+        if initdb and pg_ctl:
+            return initdb, pg_ctl
+        candidates = [
+            "/opt/homebrew/opt/postgresql@16/bin",
+            "/usr/local/opt/postgresql@16/bin",
+            "/opt/homebrew/bin",
+        ] + sorted(glob.glob("/usr/lib/postgresql/*/bin"))
+        for prefix in candidates:
+            ci = os.path.join(prefix, "initdb")
+            cp = os.path.join(prefix, "pg_ctl")
+            if os.path.isfile(ci) and os.path.isfile(cp):
+                return ci, cp
+        return None, None
+
+    @classmethod
+    def _stop_and_cleanup(cls):
+        if cls._httpd is not None:
+            try:
+                cls._httpd.shutdown()
+                cls._httpd.server_close()
+            except Exception:
+                pass
+            cls._httpd = None
+        cls._reset_pg_pool()
+        if cls._orig_trusted_proxy is None:
+            os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        else:
+            os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = cls._orig_trusted_proxy
+        if cls._orig_state is not None:
+            server.DATABASE_URL, server.ENVIRONMENT, server.SESSION_SECRET, server.DB_FILE = cls._orig_state
+            cls._orig_state = None
+        if cls._pgserver_handle is not None:
+            try:
+                cls._pgserver_handle.cleanup()
+            except Exception:
+                pass
+            cls._pgserver_handle = None
+        if cls._pg_ctl and cls._pgdata and os.path.isdir(cls._pgdata):
+            try:
+                subprocess.run(
+                    [cls._pg_ctl, "-D", cls._pgdata, "-m", "immediate", "stop"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except Exception:
+                pass
+        if cls._tmp_base:
+            base = os.path.abspath(cls._tmp_base)
+            tmp_root = os.path.realpath(tempfile.gettempdir())
+            if (
+                os.path.isdir(base)
+                and (base.startswith(tmp_root + os.sep) or base.startswith("/tmp/"))
+                and os.path.basename(base).startswith("kandid_nearby_pg_")
+            ):
+                shutil.rmtree(base, ignore_errors=True)
+            cls._tmp_base = None
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import psycopg2  # noqa: F401
+        except Exception as exc:
+            raise unittest.SkipTest(f"psycopg2 unavailable: {exc}")
+
+        cls._orig_state = (
+            server.DATABASE_URL,
+            server.ENVIRONMENT,
+            server.SESSION_SECRET,
+            server.DB_FILE,
+        )
+        cls._orig_trusted_proxy = os.environ.get("KANDID_TRUSTED_PROXY_CIDRS")
+        cls.addClassCleanup(cls._stop_and_cleanup)
+
+        cls._tmp_base = tempfile.mkdtemp(prefix="kandid_nearby_pg_")
+        initdb_bin, pg_ctl_bin = cls._resolve_pg_binaries()
+        if initdb_bin and pg_ctl_bin:
+            cls._pg_ctl = pg_ctl_bin
+            cls._pgdata = os.path.join(cls._tmp_base, "pgdata")
+            cls._sock_dir = os.path.join(cls._tmp_base, "sock")
+            cls._log_file = os.path.join(cls._tmp_base, "postgres.log")
+            os.makedirs(cls._sock_dir, exist_ok=True)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            subprocess.run(
+                [initdb_bin, "-D", cls._pgdata, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--no-locale"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            subprocess.run(
+                [pg_ctl_bin, "-D", cls._pgdata, "-l", cls._log_file, "-o", f"-k {cls._sock_dir} -h '' -p {port} -F", "-w", "start"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            cls._dsn = f"postgresql://postgres:@/postgres?host={cls._sock_dir}&port={port}"
+        else:
+            try:
+                import pgserver
+                cls._pgdata = os.path.join(cls._tmp_base, "pgserver_data")
+                cls._pgserver_handle = pgserver.get_server(cls._pgdata, cleanup_mode="delete")
+                info = cls._pgserver_handle.get_postmaster_info()
+                cls._dsn = f"postgresql://postgres:@/postgres?host={info.socket_dir}&port={info.port}"
+            except Exception as exc:
+                raise unittest.SkipTest(f"Local PostgreSQL binaries and pgserver unavailable: {exc}")
+
+        cls._reset_pg_pool()
+        server.DATABASE_URL = cls._dsn
+        server.ENVIRONMENT = "production"
+        server.SESSION_SECRET = server.SESSION_SECRET or "nearby-geo-pg-test-secret-0123456789abcdef"
+        os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = "127.0.0.1/32"
+        server.init_db()
+
+        conn = server.get_db()
+        try:
+            future = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+            for uid, email, handle, name, campus, tok in (
+                (UID_VIEWER, "pg_viewer@near.test", "near_viewer", "Viewer", "North City University", TOKEN_VIEWER),
+                (UID_AUTHOR, "pg_author@near.test", "near_author", "Author", "North City University", TOKEN_AUTHOR),
+                (UID_OTHER, "pg_other@near.test", "near_other", "Other", "Other Place", TOKEN_OTHER),
+                (UID_BLOCKED, "pg_blocked@near.test", "near_blocked", "Blocked", "Other Place", TOKEN_BLOCKED),
+                (UID_BLOCKER, "pg_blocker@near.test", "near_blocker", "Blocker", "Other Place", TOKEN_BLOCKER),
+            ):
+                conn.execute(
+                    "INSERT INTO users (id, email, handle, name, password_hash, salt, campus, "
+                    "role, email_verified, is_onboarded, account_status) "
+                    "VALUES (?, ?, ?, ?, 'h', 's', ?, 'student', 1, 1, 'active')",
+                    (uid, email, handle, name, campus),
+                )
+                conn.execute(
+                    "INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
+                    ("sess_pg_" + uid, uid, tok, future),
+                )
+            conn.execute(
+                "INSERT INTO communities (id, name, type, city, description, creator_id, creator_handle, visibility, members_count, moderation_status) "
+                "VALUES (?, 'Nearby Public Hub', 'Interest', 'Bengaluru', 'Public', ?, 'near_author', 'public', 2, 'active')",
+                (COMM_PUBLIC, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO communities (id, name, type, city, description, creator_id, creator_handle, visibility, members_count, moderation_status) "
+                "VALUES (?, 'Nearby Private Vault', 'Interest', 'Bengaluru', 'Private', ?, 'near_author', 'private', 1, 'active')",
+                (COMM_PRIVATE, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'owner', 'active')",
+                (COMM_PUBLIC, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO blocks (id, user_id, blocked_user_id) VALUES ('blk_pg_n1', ?, ?)",
+                (UID_VIEWER, UID_BLOCKED),
+            )
+            conn.execute(
+                "INSERT INTO blocks (id, user_id, blocked_user_id) VALUES ('blk_pg_n2', ?, ?)",
+                (UID_BLOCKER, UID_VIEWER),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        cls._httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.KandidHandler)
+        cls.port = cls._httpd.server_address[1]
+        cls._thread = threading.Thread(target=cls._httpd.serve_forever, daemon=True)
+        cls._thread.start()
+
+    def setUp(self):
+        self._reset_pg_pool()
+        server.DATABASE_URL = self._dsn
+        server.ENVIRONMENT = "production"
+        os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = "127.0.0.1/32"
+        server.rate_limiter.buckets.clear()
+        conn = server.get_db()
+        try:
+            for table in ("reactions", "moment_cluster_members", "moment_clusters", "posts"):
+                conn.execute("DELETE FROM " + table)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _request(self, path, token=None, city=None, method="GET", body=None):
+        headers = {}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if city:
+            headers["CF-IPCity"] = city
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8")), dict(resp.headers)
+        except urllib.error.HTTPError as err:
+            try:
+                raw = err.read().decode("utf-8")
+                code = err.code
+                hdrs = dict(err.headers)
+            finally:
+                err.close()
+            try:
+                return code, json.loads(raw), hdrs
+            except Exception:
+                return code, {"raw": raw}, hdrs
+
+    def _nearby(self, token=None, city=None, lat=VIEWER_LAT, lon=VIEWER_LON, accuracy=20, cursor="", limit=None):
+        return self._request(
+            NEARBY_ENDPOINT,
+            token=token,
+            city=city,
+            method="POST",
+            body=_nearby_body(lat, lon, accuracy, cursor, limit),
+        )
+
+    def _walk_nearby(self, token=TOKEN_VIEWER, city=None, limit=None):
+        seen, pages, cursor = [], [], ""
+        for _ in range(30):
+            status, body, _ = self._nearby(token=token, city=city, cursor=cursor, limit=limit)
+            self.assertEqual(status, 200, body)
+            pages.append(body)
+            seen.extend(item["id"] for item in body.get("feed", []))
+            cursor = body.get("next_cursor") or ""
+            if not cursor or not body.get("has_more"):
+                break
+        return seen, pages
+
+    def test_01_postgres_schema_precision_index_and_idempotent_backfill(self):
+        conn = server.get_db()
+        try:
+            self.assertIsInstance(conn, server.PostgresConnectionWrapper)
+            rows = conn.execute(
+                "SELECT column_name, data_type FROM information_schema.columns "
+                "WHERE table_name = 'posts' AND column_name IN ('location_lat', 'location_lon', 'location_accuracy')"
+            ).fetchall()
+            col_types = {r["column_name"]: r["data_type"] for r in rows}
+            self.assertEqual(col_types["location_lat"], "double precision")
+            self.assertEqual(col_types["location_lon"], "double precision")
+            self.assertEqual(col_types["location_accuracy"], "double precision")
+
+            idx_rows = conn.execute(
+                "SELECT indexname FROM pg_indexes WHERE tablename = 'posts' AND indexname = 'idx_posts_geo'"
+            ).fetchall()
+            self.assertEqual(len(idx_rows), 1)
+
+            _seed(conn, "pg_bf_ok", coords=None, created_at=_ts(1))
+            _seed(conn, "pg_bf_bad", coords=None, created_at=_ts(2))
+            conn.execute("UPDATE posts SET location_coords = '12.972012,77.595034' WHERE id = 'pg_bf_ok'")
+            conn.execute("UPDATE posts SET location_coords = '999,999' WHERE id = 'pg_bf_bad'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        server.init_db()
+
+        conn = server.get_db()
+        try:
+            good = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_bf_ok'").fetchone()
+            bad = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_bf_bad'").fetchone()
+            total = conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+        finally:
+            conn.close()
+
+        self.assertAlmostEqual(good[0], 12.972012, places=6)
+        self.assertAlmostEqual(good[1], 77.595034, places=6)
+        self.assertIsNone(bad[0])
+        self.assertIsNone(bad[1])
+        self.assertEqual(total, 2)
+
+    def test_02_postgres_community_posts_never_enter_nearby_across_all_vectors(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "pg_ok_foryou", coords=HERE, circle="foryou", created_at=_ts(1))
+            _seed(conn, "pg_ok_campus", coords=HERE, circle="campus", created_at=_ts(2))
+            _seed(conn, "pg_ok_nearby", coords=HERE, circle="nearby", created_at=_ts(3))
+            _seed(conn, "pg_ok_10km", coords=NEARBY_10KM, circle="campus", created_at=_ts(4))
+            _seed(conn, "pg_pers_root", coords=HERE, circle="campus", cluster_id="cls_pg_open", created_at=_ts(5))
+
+            # Every Community leakage vector co-located at HERE (~60m) + same-city uncoord fallback
+            _seed(conn, "pg_leak_primary", coords=HERE, circle="nearby", primary_community_id=COMM_PUBLIC, created_at=_ts(10))
+            _seed(conn, "pg_leak_primary_ws", coords=HERE, circle="nearby", primary_community_id=f"  {COMM_PUBLIC}  ", created_at=_ts(11))
+            _seed(conn, "pg_leak_ctx", coords=HERE, circle="nearby", context_community_id=COMM_PUBLIC, created_at=_ts(12))
+            _seed(conn, "pg_leak_ctx_ws", coords=HERE, circle="campus", context_community_id=f"  {COMM_PRIVATE}  ", created_at=_ts(13))
+            _seed(conn, "pg_leak_drop", coords=HERE, circle="nearby", drop_id="drop_pg_1", created_at=_ts(14))
+            _seed(conn, "pg_leak_drop_ws", coords=HERE, circle="nearby", drop_id="  drop_pg_2  ", created_at=_ts(15))
+            _seed(conn, "pg_leak_circle_lc", coords=HERE, circle="community", created_at=_ts(16))
+            _seed(conn, "pg_leak_circle_ws", coords=HERE, circle="  CoMmUnItY  ", created_at=_ts(17))
+            _seed(conn, "pg_leak_cls_comm", coords=HERE, circle="nearby", cluster_id="cls_pg_comm", created_at=_ts(18))
+            _seed(conn, "pg_leak_cls_drop", coords=HERE, circle="nearby", cluster_id="cls_pg_drop", created_at=_ts(19))
+            _seed(conn, "pg_leak_cls_type", coords=HERE, circle="nearby", cluster_id="cls_pg_type", created_at=_ts(20))
+            _seed(conn, "pg_leak_persp", coords=HERE, circle="nearby", cluster_id="cls_pg_open", created_at=_ts(21))
+            _seed(conn, "pg_leak_city_comm", coords=None, city="Bengaluru", circle="campus", primary_community_id=COMM_PUBLIC, created_at=_ts(22))
+
+            conn.execute(
+                "INSERT INTO moment_clusters (id, cluster_type, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status) "
+                "VALUES ('cls_pg_open', 'context', 'pg_pers_root', ?, '', '', 'public', 'active')",
+                (UID_AUTHOR,),
+            )
+            conn.execute(
+                "INSERT INTO moment_clusters (id, cluster_type, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status) "
+                "VALUES ('cls_pg_comm', 'community', 'pg_leak_primary', ?, ?, '', 'public', 'active')",
+                (UID_AUTHOR, COMM_PUBLIC),
+            )
+            conn.execute(
+                "INSERT INTO moment_clusters (id, cluster_type, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status) "
+                "VALUES ('cls_pg_drop', 'context', 'pg_leak_drop', ?, '', 'drop_pg_cls', 'public', 'active')",
+                (UID_AUTHOR,),
+            )
+            conn.execute(
+                "INSERT INTO moment_clusters (id, cluster_type, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status) "
+                "VALUES ('cls_pg_type', ' Community ', 'pg_leak_cls_type', ?, '', '', 'public', 'active')",
+                (UID_AUTHOR,),
+            )
+            conn.execute(
+                "INSERT INTO moment_cluster_members (id, cluster_id, user_id, moment_id, participation_type) "
+                "VALUES ('mcm_pg_persp', 'cls_pg_open', ?, 'pg_leak_persp', 'perspective')",
+                (UID_AUTHOR,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # When 4 posts sit inside 1 km and limit=2, Nearby locks into the 1 km tier
+        # and returns only the 4 close non-community posts across all pages.
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=2)
+        self.assertTrue(pages)
+        self.assertEqual(set(seen), {"pg_pers_root", "pg_ok_nearby", "pg_ok_campus", "pg_ok_foryou"})
+        self.assertEqual(len(seen), len(set(seen)))
+
+        # With a larger page size, tier expands up to 25 km and falls back to same city
+        # without ever admitting any of the 13 co-located or city community posts.
+        st_wide, res_wide, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=20)
+        self.assertEqual(st_wide, 200, res_wide)
+        self.assertEqual(
+            set(m["id"] for m in res_wide["feed"]),
+            {"pg_pers_root", "pg_ok_nearby", "pg_ok_campus", "pg_ok_foryou", "pg_ok_10km"},
+        )
+
+    def test_03_postgres_boundaries_missing_and_invalid_coords_and_fallback(self):
+        # Missing location
+        st_req, body_req, _ = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        self.assertEqual(st_req, 200)
+        self.assertTrue(body_req["location_required"])
+        self.assertEqual(body_req["feed"], [])
+
+        # Query-string coordinates forbidden
+        st_qs, body_qs, _ = self._request("/api/feed?circle=nearby&lat=12.97&lon=77.59", token=TOKEN_VIEWER)
+        self.assertEqual(st_qs, 400)
+        self.assertEqual(body_qs.get("code"), "LOCATION_IN_BODY_REQUIRED")
+
+        # Invalid body coordinates rejected
+        for bad_lat, bad_lon, bad_acc in ((91.0, 0.0, 10), (0.0, 181.0, 10), ("nan", 77.5, 10), (12.9, 77.5, 9999)):
+            st_bad, body_bad, _ = self._nearby(token=TOKEN_VIEWER, lat=bad_lat, lon=bad_lon, accuracy=bad_acc)
+            self.assertEqual(st_bad, 400, body_bad)
+            self.assertEqual(body_bad.get("code"), "INVALID_LOCATION")
+
+        conn = server.get_db()
+        try:
+            _seed(conn, "pg_near", coords=HERE, created_at=_ts(1))
+            _seed(conn, "pg_far_100", coords=FAR_100KM, circle="nearby", created_at=_ts(2))
+            _seed(conn, "pg_no_coords", coords=None, city="Bengaluru", created_at=_ts(3))
+            _seed(conn, "pg_city_other", coords=None, city="Mumbai", created_at=_ts(4))
+            _seed(conn, "pg_half_null", coords=None, city="Bengaluru", created_at=_ts(5))
+            conn.execute("UPDATE posts SET location_lon = 77.595 WHERE id = 'pg_half_null'")
+            _seed(conn, "pg_invalid_stored", coords=None, city="Bengaluru", created_at=_ts(6))
+            conn.execute("UPDATE posts SET location_lat = 95.0, location_lon = 77.595 WHERE id = 'pg_invalid_stored'")
+            _seed(conn, "pg_blocked_author", coords=HERE, user_id=UID_BLOCKED, handle="near_blocked", created_at=_ts(7))
+            _seed(conn, "pg_blocker_author", coords=HERE, user_id=UID_BLOCKER, handle="near_blocker", created_at=_ts(8))
+            _seed(conn, "pg_hidden", coords=HERE, moderation_status="hidden", created_at=_ts(9))
+            _seed(conn, "pg_private", coords=HERE, is_private=1, created_at=_ts(10))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Trusted proxy city fills short page with uncoord & half-null Bengaluru posts only
+        st, res, hdrs = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=10)
+        self.assertEqual(st, 200, res)
+        self.assertEqual(hdrs.get("Cache-Control"), "private, no-store")
+        ids = [m["id"] for m in res["feed"]]
+        self.assertEqual(ids, ["pg_near", "pg_half_null", "pg_no_coords"])
+        by_id = {m["id"]: m for m in res["feed"]}
+        self.assertEqual(by_id["pg_near"]["location_scope"], "radius")
+        self.assertEqual(by_id["pg_no_coords"]["location_scope"], "city")
+        self.assertEqual(by_id["pg_no_coords"]["distance_bucket"], "Same city")
+
+        # Without trusted proxy allowlist, city fallback is disabled completely
+        os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        st_untrusted, res_untrusted, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=10)
+        self.assertEqual(st_untrusted, 200)
+        self.assertEqual([m["id"] for m in res_untrusted["feed"]], ["pg_near"])
+
+    def test_04_postgres_cursor_pagination_handler_isolation_and_midwalk_updates(self):
+        conn = server.get_db()
+        try:
+            for idx in range(7):
+                _seed(conn, f"pg_page_{idx}", coords=HERE, created_at=_ts(10 + idx * 2))
+                _seed(conn, f"pg_comm_noise_{idx}", coords=HERE, circle="nearby", primary_community_id=COMM_PUBLIC, created_at=_ts(11 + idx * 2))
+            _seed(conn, "pg_page_far", coords=DELHI, circle="nearby", created_at=_ts(99))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, limit=2)
+        expected = [f"pg_page_{idx}" for idx in range(6, -1, -1)]
+        self.assertEqual(seen, expected)
+        self.assertEqual(len(pages), 4)
+
+        # Forged legacy / bad cursors cannot widen eligibility or bypass filters
+        for forged in (
+            _ts(99),
+            "tampered!!",
+            nearby_geo.encode_nearby_cursor({"v": "v0", "m": "radius", "t": 2, "d": 0.0, "ts": _ts(99), "id": "x"}),
+        ):
+            st_f, res_f, _ = self._nearby(token=TOKEN_VIEWER, cursor=forged, limit=2)
+            self.assertEqual(st_f, 200)
+            self.assertEqual([m["id"] for m in res_f["feed"]], ["pg_page_6", "pg_page_5"])
+
+        # Mid-walk deletion removes deleted row from subsequent page
+        st_1, page_1, _ = self._nearby(token=TOKEN_VIEWER, limit=2)
+        self.assertEqual(st_1, 200)
+        self.assertEqual([m["id"] for m in page_1["feed"]], ["pg_page_6", "pg_page_5"])
+        conn = server.get_db()
+        try:
+            conn.execute("DELETE FROM posts WHERE id = 'pg_page_4'")
+            conn.commit()
+        finally:
+            conn.close()
+        st_2, page_2, _ = self._nearby(token=TOKEN_VIEWER, cursor=page_1["next_cursor"], limit=2)
+        self.assertEqual(st_2, 200)
+        self.assertEqual([m["id"] for m in page_2["feed"]], ["pg_page_3", "pg_page_2"])
+
+        # Sequential GET after POST must not inherit prior _nearby_location_body
+        st_get, res_get, _ = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        self.assertEqual(st_get, 200)
+        self.assertTrue(res_get["location_required"])
+        self.assertEqual(res_get["feed"], [])
+
+    def test_05_postgres_private_coordinates_never_serialized_across_endpoints(self):
+        with patch("server.save_base64_image", return_value="/uploads/pg_priv_geo.png"):
+            st_cap, body_cap, _ = self._request(
+                "/api/moments/capture",
+                token=TOKEN_AUTHOR,
+                method="POST",
+                body={
+                    "mainImg": "data:image/png;base64,A",
+                    "pipImg": "data:image/png;base64,B",
+                    "circle": "foryou",
+                    "caption": "Privacy check post",
+                    "locationCity": "Bengaluru",
+                    "locationCoords": f"{HERE[0]},{HERE[1]}",
+                    "locationAccuracy": 15,
+                },
+            )
+            self.assertEqual(st_cap, 201, body_cap)
+            personal_id = body_cap["post"]["id"]
+
+            st_comm, body_comm, _ = self._request(
+                "/api/moments/capture",
+                token=TOKEN_AUTHOR,
+                method="POST",
+                body={
+                    "mainImg": "data:image/png;base64,A",
+                    "pipImg": "data:image/png;base64,B",
+                    "circle": "community",
+                    "primary_community_id": COMM_PUBLIC,
+                    "caption": "Community privacy post",
+                    "locationCity": "Bengaluru",
+                    "locationCoords": f"{HERE[0]},{HERE[1]}",
+                    "locationAccuracy": 15,
+                },
+            )
+            self.assertEqual(st_comm, 201, body_comm)
+            comm_post_id = body_comm["post"]["id"]
+
+        conn = server.get_db()
+        try:
+            conn.execute(
+                "INSERT INTO moment_clusters (id, cluster_type, originating_context, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status) "
+                "VALUES ('cls_pg_priv', 'context', 'Quad', ?, ?, '', '', 'public', 'active')",
+                (personal_id, UID_AUTHOR),
+            )
+            conn.execute("UPDATE posts SET cluster_id = 'cls_pg_priv' WHERE id = ?", (personal_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        endpoints = [
+            ("capture_personal", (st_cap, body_cap)),
+            ("capture_community", (st_comm, body_comm)),
+            ("nearby", self._nearby(token=TOKEN_VIEWER)[:2]),
+            ("foryou", self._request("/api/feed?circle=all", token=TOKEN_VIEWER)[:2]),
+            ("moment_detail", self._request(f"/api/moment/{personal_id}", token=TOKEN_VIEWER)[:2]),
+            ("cluster_detail", self._request("/api/cluster/cls_pg_priv", token=TOKEN_VIEWER)[:2]),
+            ("me", self._request("/api/me", token=TOKEN_AUTHOR)[:2]),
+            ("me_memories", self._request("/api/me/memories", token=TOKEN_AUTHOR)[:2]),
+            ("user_profile", self._request("/api/user/profile?handle=near_author", token=TOKEN_VIEWER)[:2]),
+            ("public_feed", self._request("/api/community/public-feed?view=moments", token=TOKEN_VIEWER)[:2]),
+            ("public_pulse", self._request("/api/community/public-feed?view=pulse", token=TOKEN_VIEWER)[:2]),
+            ("community_pulse", self._request(f"/api/community/pulse?community={COMM_PUBLIC}", token=TOKEN_VIEWER)[:2]),
+            ("search", self._request("/api/search?q=Privacy", token=TOKEN_VIEWER)[:2]),
+        ]
+        for label, (status, payload) in endpoints:
+            self.assertIn(status, (200, 201), f"{label} returned {status}: {payload}")
+        by_label = {label: payload for label, (_st, payload) in endpoints}
+        self.assertIn(personal_id, [m["id"] for m in by_label["nearby"]["feed"]])
+        self.assertNotIn(comm_post_id, [m["id"] for m in by_label["nearby"]["feed"]])
+        for label, (_status, payload) in endpoints:
+            serialized = json.dumps(payload)
+            for forbidden in ("location_coords", "location_lat", "location_lon", "location_accuracy", "12.972", "77.595"):
+                self.assertNotIn(forbidden, serialized, f"{forbidden} leaked in {label}")
 
 
 if __name__ == "__main__":

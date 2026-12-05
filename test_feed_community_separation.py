@@ -886,7 +886,7 @@ const LOAD_FEED = sliceBetween('async function loadFeedMoments(circle, isRefresh
 const RENDER = sliceBetween('function renderFeedCards(moments, container, options) {', 'function attachCardInteractions(card, momentData) {');
 const SETUP_SCROLL = sliceBetween('function setupFeedInfiniteScroll(container, circle) {', 'async function loadMoreFeedMoments(circle) {');
 const LOAD_MORE = sliceBetween('async function loadMoreFeedMoments(circle) {', 'function attachCardInteractions(card, momentData) {');
-const SELECT_SUB_TAB = sliceBetween('function selectSubTab(circleName) {', 'async function loadNearbyScreen() {');
+const SELECT_SUB_TAB = sliceBetween('function selectSubTab(circleName) {', 'function requestLocation() {');
 const LOAD_NEARBY = sliceBetween('// NEARBY SCREEN ENGINE', 'window.loadNearbyScreen = loadNearbyScreen;');
 // Nearby now has a single authoritative implementation: the former shadowed
 // first definition was removed. Both names are kept so the existing race
@@ -4266,6 +4266,7 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
 
     def setUp(self):
         self._reset_pg_pool()
+        server.rate_limiter.buckets.clear()
         server.DATABASE_URL = self._dsn
         server.ENVIRONMENT = "production"
         conn = server.get_db()
@@ -4276,6 +4277,10 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
+
+    def _nearby(self, token=None, body=None, cursor="", limit=None):
+        payload = _nearby_body(cursor, limit) if body is None else body
+        return self._request(NEARBY_ENDPOINT, method="POST", token=token, body=payload)
 
     def _request(self, path, method="GET", token=None, body=None):
         data_bytes = None
@@ -4309,20 +4314,21 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         conn = server.get_db()
         try:
             rows = [
-                ("pg_p_personal", UID_AUTHOR, "North City Community", "foryou", "", "", "", "", "2026-06-01T12:00:01Z"),
-                ("pg_p_nearby", UID_AUTHOR, "Supaul", "nearby", "", "", "", "", "2026-06-01T12:00:02Z"),
-                ("pg_p_pers_cls", UID_AUTHOR, "Bengaluru", "foryou", "", "", "", "cls_pg_pers_ok", "2026-06-01T12:00:03Z"),
-                ("pg_c_primary", UID_AUTHOR, "Bengaluru", "community", COMM_PUBLIC, "", "", "", "2026-06-01T12:00:04Z"),
-                ("pg_c_drop", UID_AUTHOR, "Bengaluru", "nearby", "", "", "drop_pg_1", "", "2026-06-01T12:00:05Z"),
-                ("pg_c_circle", UID_AUTHOR, "Bengaluru", " Community ", "", "", "", "", "2026-06-01T12:00:06Z"),
-                ("pg_c_cls", UID_AUTHOR, "Bengaluru", "nearby", "", "", "", "cls_pg_comm", "2026-06-01T12:00:07Z"),
-                ("pg_c_persp", UID_AUTHOR, "Bengaluru", "foryou", "", "", "", "cls_pg_pers_ok", "2026-06-01T12:00:08Z"),
+                ("pg_p_personal", UID_AUTHOR, "North City Community", "foryou", "", "", "", "", 28.6139, 77.2090, "2026-06-01T12:00:01Z"),
+                ("pg_p_nearby", UID_AUTHOR, "Supaul", "nearby", "", "", "", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:02Z"),
+                ("pg_p_pers_cls", UID_AUTHOR, "Bengaluru", "foryou", "", "", "", "cls_pg_pers_ok", None, None, "2026-06-01T12:00:03Z"),
+                ("pg_c_primary", UID_AUTHOR, "Bengaluru", "community", COMM_PUBLIC, "", "", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:04Z"),
+                ("pg_c_context", UID_AUTHOR, "Bengaluru", "nearby", "", COMM_PUBLIC, "", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:04.5Z"),
+                ("pg_c_drop", UID_AUTHOR, "Bengaluru", "nearby", "", "", "drop_pg_1", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:05Z"),
+                ("pg_c_circle", UID_AUTHOR, "Bengaluru", " Community ", "", "", "", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:06Z"),
+                ("pg_c_cls", UID_AUTHOR, "Bengaluru", "nearby", "", "", "", "cls_pg_comm", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:07Z"),
+                ("pg_c_persp", UID_AUTHOR, "Bengaluru", "foryou", "", "", "", "cls_pg_pers_ok", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:08Z"),
             ]
-            for pid, uid, campus, circle, pc, cc, did, clsid, ts in rows:
+            for pid, uid, campus, circle, pc, cc, did, clsid, lat, lon, ts in rows:
                 conn.execute(
-                    "INSERT INTO posts (id, user_id, author_name, author_handle, campus, main_img, pip_img, caption, circle, location_city, is_private, primary_community_id, context_community_id, drop_id, cluster_id, moderation_status, created_at) "
-                    "VALUES (?, ?, 'Author', 'sep_author', ?, '/uploads/m.png', '/uploads/p.png', ?, ?, ?, 0, ?, ?, ?, ?, 'active', ?)",
-                    (pid, uid, campus, pid, circle, campus, pc, cc, did, clsid, ts),
+                    "INSERT INTO posts (id, user_id, author_name, author_handle, campus, main_img, pip_img, caption, circle, location_city, location_lat, location_lon, is_private, primary_community_id, context_community_id, drop_id, cluster_id, moderation_status, created_at) "
+                    "VALUES (?, ?, 'Author', 'sep_author', ?, '/uploads/m.png', '/uploads/p.png', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'active', ?)",
+                    (pid, uid, campus, pid, circle, campus, lat, lon, pc, cc, did, clsid, ts),
                 )
             conn.execute(
                 "INSERT INTO moment_clusters (id, cluster_type, originating_context, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status, created_at, updated_at) "
@@ -4350,6 +4356,7 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         st_near, res_near = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(st_near, 200, res_near)
         self.assertEqual({m["id"] for m in res_near["feed"]}, {"pg_p_nearby"})
+        self.assertEqual(res_near["nearby_scope"], "radius")
 
         st_pub, res_pub = self._request("/api/community/public-feed?view=moments", token=TOKEN_VIEWER)
         self.assertEqual(st_pub, 200, res_pub)
