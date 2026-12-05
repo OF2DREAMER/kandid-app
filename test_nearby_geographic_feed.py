@@ -15,6 +15,8 @@ readable. Runs against the real HTTP handler with an isolated temporary SQLite
 database; no production database, no network geocoder, no Cloudinary.
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -75,6 +77,7 @@ DELHI = (28.6139, 77.2090)         # ~1740 km
 
 
 def tearDownModule():
+    os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
     for key, value in _ORIGINAL_ENV.items():
         if value is None:
             os.environ.pop(key, None)
@@ -84,15 +87,29 @@ def tearDownModule():
     server.DATABASE_URL = _ORIG_URL
 
 
+class _FakeHandler:
+    """Minimal stand-in for the handler's socket peer and headers."""
+
+    def __init__(self, peer="203.0.113.9", headers=None):
+        self.client_address = (peer, 1234)
+        self.headers = headers or {}
+
+
 def _ts(offset_seconds=0):
     base = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
     return (base + timedelta(seconds=offset_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _nearby_path(extra="", lat=VIEWER_LAT, lon=VIEWER_LON, accuracy=20):
-    return (
-        "/api/feed?circle=nearby&lat=%s&lon=%s&accuracy=%s" % (lat, lon, accuracy)
-    ) + extra
+NEARBY_ENDPOINT = "/api/nearby/feed"
+
+
+def _nearby_body(lat=VIEWER_LAT, lon=VIEWER_LON, accuracy=20, cursor="", limit=None):
+    body = {"lat": lat, "lon": lon, "accuracy": accuracy}
+    if cursor:
+        body["cursor"] = cursor
+    if limit is not None:
+        body["limit"] = limit
+    return body
 
 
 def _seed(
@@ -261,6 +278,9 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         server.DATABASE_URL = ""
         server.DB_FILE = os.path.join(cls._tmpdir, "nearby_geo.db")
         server.init_db()
+        # Same-city fallback requires a provably trusted proxy path. This suite
+        # talks to the server over loopback, so loopback is that proxy here.
+        os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = "127.0.0.1/32"
 
         conn = server.get_db()
         try:
@@ -332,8 +352,8 @@ class NearbyGeographicFeedTest(unittest.TestCase):
             conn.close()
 
     # -- helpers ---------------------------------------------------------
-    def _request(self, path, token=None, city=None, method="GET", body=None):
-        headers = {}
+    def _request(self, path, token=None, city=None, method="GET", body=None, headers_extra=None):
+        headers = dict(headers_extra or {})
         if token:
             headers["Authorization"] = "Bearer " + token
         if city:
@@ -359,6 +379,25 @@ class NearbyGeographicFeedTest(unittest.TestCase):
                 return code, json.loads(raw), hdrs
             except Exception:
                 return code, {"raw": raw}, hdrs
+
+    def _nearby(self, token=None, city=None, lat=VIEWER_LAT, lon=VIEWER_LON, accuracy=20,
+                cursor="", limit=None, body_extra=None):
+        body = _nearby_body(lat, lon, accuracy, cursor, limit)
+        if body_extra:
+            body.update(body_extra)
+        return self._request(NEARBY_ENDPOINT, token=token, city=city, method="POST", body=body)
+
+    def _walk_nearby(self, token=TOKEN_VIEWER, city=None, limit=None, limit_pages=30):
+        seen, pages, cursor = [], [], ""
+        for _ in range(limit_pages):
+            status, body, _headers = self._nearby(token=token, city=city, cursor=cursor, limit=limit)
+            self.assertEqual(status, 200, body)
+            pages.append(body)
+            seen.extend(self._ids(body.get("feed", [])))
+            cursor = body.get("next_cursor") or ""
+            if not cursor or not body.get("has_more"):
+                break
+        return seen, pages
 
     def _ids(self, feed):
         return [p["id"] for p in feed]
@@ -389,7 +428,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, headers = self._request(_nearby_path(), token=TOKEN_VIEWER)
+        status, body, headers = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_close", "p_3km"])
         by_id = {p["id"]: p for p in body["feed"]}
@@ -416,7 +455,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER, city="Bengaluru")
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=20)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_close"])
 
@@ -429,7 +468,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER)
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=20)
         self.assertEqual(status, 200, body)
         self.assertEqual(body["feed"], [])
         self.assertEqual(body["nearby_scope"], "radius")
@@ -447,7 +486,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, _ = self._request(_nearby_path("&limit=50"), token=TOKEN_VIEWER)
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=50)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_ok"])
 
@@ -463,7 +502,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        seen, pages = self._walk(_nearby_path("&limit=2"), token=TOKEN_VIEWER)
+        seen, pages = self._walk_nearby(limit=2, token=TOKEN_VIEWER)
         self.assertEqual(len(seen), 6)
         self.assertEqual(len(seen), len(set(seen)))
         self.assertTrue(all(i.startswith("p_page_") and "_comm_" not in i and "_ctx_" not in i and "_drop_" not in i for i in seen))
@@ -481,7 +520,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, _ = self._request(_nearby_path("&limit=2"), token=TOKEN_VIEWER)
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=2)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_ok_10km"])
         self.assertGreaterEqual(body["radius_km"], 5.0)
@@ -499,7 +538,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER, city="Bengaluru")
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=20)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_city_ok"])
         self.assertEqual(body["feed"][0]["location_scope"], "city")
@@ -514,12 +553,12 @@ class NearbyGeographicFeedTest(unittest.TestCase):
             conn.close()
 
         # With no verified viewer city the post cannot appear at all.
-        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER)
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=20)
         self.assertEqual(status, 200, body)
         self.assertEqual(body["feed"], [])
 
         # With a verified city it appears only as labelled same-city content.
-        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER, city="Bengaluru")
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=20)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_no_coords"])
         post = body["feed"][0]
@@ -537,27 +576,31 @@ class NearbyGeographicFeedTest(unittest.TestCase):
             conn.close()
 
         # A client-supplied city query parameter must not enable the fallback.
-        status, body, _ = self._request(
-            _nearby_path("&limit=20") + "&city=Bengaluru", token=TOKEN_VIEWER
-        )
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=20, body_extra={"city": "Bengaluru"})
         self.assertEqual(status, 200, body)
         self.assertEqual(body["feed"], [])
 
         # A different verified city also yields nothing (no cross-city leak).
-        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER, city="Delhi")
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Delhi", limit=20)
         self.assertEqual(status, 200, body)
         self.assertEqual(body["feed"], [])
 
     def test_19_invalid_and_out_of_range_coordinates_are_rejected(self):
-        for query in (
-            "?circle=nearby&lat=91&lon=0",
-            "?circle=nearby&lat=0&lon=181",
-            "?circle=nearby&lat=abc&lon=77",
-            "?circle=nearby&lat=12&lon=77&accuracy=99999",
+        for body in (
+            {"lat": 91, "lon": 0},
+            {"lat": 0, "lon": 181},
+            {"lat": "abc", "lon": 77},
+            {"lat": 12, "lon": 77, "accuracy": 99999},
         ):
-            status, body, _ = self._request("/api/feed" + query, token=TOKEN_VIEWER)
-            self.assertEqual(status, 400, (query, body))
-            self.assertEqual(body.get("code"), "INVALID_LOCATION")
+            status, res, _ = self._request(NEARBY_ENDPOINT, token=TOKEN_VIEWER, method="POST", body=body)
+            self.assertEqual(status, 400, (body, res))
+            self.assertEqual(res.get("code"), "INVALID_LOCATION")
+
+        # The same values in a URL are refused for transport reasons, before
+        # any coordinate is parsed or echoed.
+        status, res, _ = self._request("/api/feed?circle=nearby&lat=91&lon=0", token=TOKEN_VIEWER)
+        self.assertEqual(status, 400, res)
+        self.assertEqual(res.get("code"), "LOCATION_IN_BODY_REQUIRED")
 
     def test_20_no_location_returns_explicit_location_required(self):
         status, body, headers = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
@@ -578,7 +621,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
 
         # No CF-IPCity header simulates an unavailable/blocked geocoder: the
         # radius results still work and the unlabelled post is simply omitted.
-        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER)
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=20)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_close"])
 
@@ -587,18 +630,19 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         conn = server.get_db()
         try:
             expected = []
-            # Seven posts inside the 1 km tier, each ~0.11 km further out, so a
-            # limit=2 walk needs four pages and every page boundary falls inside
-            # the frozen radius.
+            # Seven posts inside the 1 km tier, each ~0.055 km further out. The
+            # whole run stays inside 0.93 km including the grid/accuracy bound,
+            # so a limit=2 walk needs four pages and every page boundary falls
+            # inside the frozen radius.
             for idx in range(7):
                 pid = "p_walk_%02d" % idx
-                _seed(conn, pid, coords=(VIEWER_LAT + idx * 0.001, VIEWER_LON), created_at=_ts(idx))
+                _seed(conn, pid, coords=(VIEWER_LAT + idx * 0.0005, VIEWER_LON), created_at=_ts(idx))
                 expected.append(pid)
             conn.commit()
         finally:
             conn.close()
 
-        seen, pages = self._walk(_nearby_path("&limit=2"), token=TOKEN_VIEWER)
+        seen, pages = self._walk_nearby(limit=2, token=TOKEN_VIEWER)
         self.assertEqual(seen, expected)
         self.assertEqual(len(seen), len(set(seen)))
         self.assertGreater(len(pages), 1)
@@ -620,9 +664,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
             "A" * 400,
         ]
         for cursor in forged:
-            status, body, _ = self._request(
-                _nearby_path("&limit=20&cursor=" + urllib.parse.quote(cursor)), token=TOKEN_VIEWER
-            )
+            status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=20, cursor=cursor)
             self.assertEqual(status, 200, body)
             self.assertEqual(self._ids(body["feed"]), ["p_ok"])
             self.assertNotIn("p_comm", self._ids(body["feed"]))
@@ -642,13 +684,13 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, _ = self._request(_nearby_path("&limit=50"), token=TOKEN_VIEWER)
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=50)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_own_private", "p_public"])
 
         # Anonymous viewers get no viewer-specific private content. Blocking is
         # viewer-specific, so an anonymous request is not subject to it.
-        status, body, _ = self._request(_nearby_path("&limit=50"))
+        status, body, _ = self._nearby(limit=50)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_blocker", "p_by_blocked", "p_public"])
 
@@ -677,8 +719,8 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        s1, b1, _ = self._request(_nearby_path(), token=TOKEN_VIEWER)
-        s2, b2, _ = self._request(_nearby_path(lat=DELHI[0], lon=DELHI[1]), token=TOKEN_VIEWER)
+        s1, b1, _ = self._nearby(token=TOKEN_VIEWER)
+        s2, b2, _ = self._nearby(lat=DELHI[0], lon=DELHI[1], token=TOKEN_VIEWER)
         self.assertEqual(s1, 200)
         self.assertEqual(s2, 200)
         self.assertEqual(self._ids(b1["feed"]), ["p_bengaluru"])
@@ -716,7 +758,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertAlmostEqual(row[2], 12.0)
         self.assertEqual(row[3], "12.972000,77.595000")
 
-        status, feed, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER)
+        status, feed, _ = self._nearby(token=TOKEN_VIEWER, limit=20)
         self.assertEqual(status, 200)
         self.assertIn(post_id, self._ids(feed["feed"]))
 
@@ -785,7 +827,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
             # Every request uses a different grid cell, so changing location can
             # never reset the bound.
             lat = 12.0 + i * 0.05
-            status, body, headers = self._request(_nearby_path(lat=lat), token=TOKEN_VIEWER)
+            status, body, headers = self._nearby(lat=lat, token=TOKEN_VIEWER)
             if status == 429:
                 limited = (body, headers)
                 break
@@ -814,7 +856,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         limited = False
         for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT + 5):
             token = tokens[i % len(tokens)] or None
-            status, body, _headers = self._request(_nearby_path(lat=12.0 + i * 0.01), token=token)
+            status, body, _headers = self._nearby(lat=12.0 + i * 0.01, token=token)
             if status == 429:
                 limited = True
                 break
@@ -832,7 +874,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
 
         bodies = []
         for lat, lon in ((12.9716, 77.5946), (12.9718, 77.5948), (12.9712, 77.5943)):
-            status, body, _headers = self._request(_nearby_path(lat=lat, lon=lon), token=TOKEN_VIEWER)
+            status, body, _headers = self._nearby(lat=lat, lon=lon, token=TOKEN_VIEWER)
             self.assertEqual(status, 200, body)
             bodies.append(json.dumps(body, sort_keys=True))
         self.assertEqual(bodies[0], bodies[1])
@@ -846,7 +888,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, _ = self._request(_nearby_path(), token=TOKEN_VIEWER, city="Bengaluru")
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru")
         self.assertEqual(status, 200, body)
         post = body["feed"][0]
         for key in ("distance_km", "_distance_km", "distance", "lat", "lon", "location_coords", "location_lat", "location_lon"):
@@ -857,6 +899,192 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         # Only a coarse bucket is exposed.
         self.assertIn(post["distance_bucket"], ("Within 1 km", "1-5 km", "5-25 km", "Same city"))
 
+    # -- transport: location never travels in a URL ----------------------
+    def test_37_get_with_coordinates_is_refused(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status, body, headers = self._request(
+                "/api/feed?circle=nearby&lat=%s&lon=%s&accuracy=20" % (VIEWER_LAT, VIEWER_LON),
+                token=TOKEN_VIEWER,
+            )
+        log_text = out.getvalue() + err.getvalue()
+        # Even a refused coordinate URL is redacted before it reaches a log.
+        self.assertIn("[redacted]", log_text)
+        self.assertNotIn(str(VIEWER_LAT), log_text)
+        self.assertNotIn(str(VIEWER_LON), log_text)
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body.get("code"), "LOCATION_IN_BODY_REQUIRED")
+        self.assertEqual(headers.get("Cache-Control"), "private, no-store")
+        raw = json.dumps(body)
+        self.assertNotIn(str(VIEWER_LAT), raw)
+        self.assertNotIn(str(VIEWER_LON), raw)
+        # The endpoint this suite drives carries no coordinates at all.
+        self.assertNotIn("lat=", NEARBY_ENDPOINT)
+        self.assertNotIn("lon=", NEARBY_ENDPOINT)
+
+    def test_38_post_body_is_not_logged(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_logged", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status, body, _headers = self._nearby(token=TOKEN_VIEWER, limit=5)
+        self.assertEqual(status, 200, body)
+        logs = out.getvalue() + err.getvalue()
+        # The access log names the route, and never the coordinates.
+        self.assertIn("/api/nearby/feed", logs)
+        self.assertNotIn(str(VIEWER_LAT), logs)
+        self.assertNotIn(str(VIEWER_LON), logs)
+        self.assertNotIn("lat=", logs)
+        self.assertNotIn("accuracy", logs)
+
+    def test_39_get_without_location_still_says_location_required(self):
+        status, body, headers = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body.get("location_required"))
+        self.assertEqual(body["nearby_scope"], nearby_geo.LOCATION_REQUIRED_SCOPE)
+        self.assertEqual(body["feed"], [])
+        self.assertEqual(headers.get("Cache-Control"), "private, no-store")
+
+    # -- CF-IPCity is only trusted through a configured proxy ------------
+    def _city_only_seed(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_city_only", coords=None, city="Bengaluru", created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _without_trusted_proxy(self):
+        previous = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        return previous
+
+    def test_40_spoofed_city_header_from_direct_client_is_ignored(self):
+        self._city_only_seed()
+        previous = self._without_trusted_proxy()
+        try:
+            status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru")
+        finally:
+            if previous is not None:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = previous
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["feed"], [])
+        self.assertNotEqual(body.get("nearby_scope"), nearby_geo.CITY_SCOPE)
+
+    def test_41_spoofed_forwarding_headers_do_not_grant_trust(self):
+        self._city_only_seed()
+        previous = self._without_trusted_proxy()
+        try:
+            status, body, _ = self._request(
+                NEARBY_ENDPOINT,
+                token=TOKEN_VIEWER,
+                method="POST",
+                body=_nearby_body(),
+                headers_extra={"CF-IPCity": "Bengaluru", "CF-Connecting-IP": "1.2.3.4", "X-Forwarded-For": "5.6.7.8"},
+            )
+        finally:
+            if previous is not None:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = previous
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["feed"], [])
+
+    def test_42_trusted_proxy_path_enables_the_labelled_fallback(self):
+        self._city_only_seed()
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_city_only"])
+        self.assertEqual(body["feed"][0]["distance_bucket"], "Same city")
+        self.assertIn("Same city", body["feed"][0]["location_label"])
+
+    def test_43_malformed_proxy_allowlist_grants_no_trust(self):
+        previous = os.environ.get("KANDID_TRUSTED_PROXY_CIDRS")
+        os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = "not-a-cidr, 300.1.2.3/8"
+        try:
+            self.assertFalse(server._request_came_through_trusted_proxy(_FakeHandler()))
+        finally:
+            if previous is None:
+                os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+            else:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = previous
+
+    # -- grid displacement and conservative distance claims --------------
+    def test_44_uncertainty_bound_covers_every_cell_corner(self):
+        step = nearby_geo.NEARBY_VIEWER_GRID_DEG
+        self.assertGreaterEqual(nearby_geo.NEARBY_VIEWER_GRID_MAX_DISPLACEMENT_KM, 0.3927)
+        self.assertAlmostEqual(nearby_geo.viewer_uncertainty_km(0), nearby_geo.NEARBY_VIEWER_GRID_MAX_DISPLACEMENT_KM)
+        self.assertAlmostEqual(nearby_geo.viewer_uncertainty_km(20), 0.42)
+        for base_lat in (0.0, 12.9716, 45.0, 60.0, 78.0):
+            centre_lat = round(base_lat / step) * step
+            centre_lon = round(77.5946 / step) * step
+            for dlat in (-step / 2.0, step / 2.0):
+                for dlon in (-step / 2.0, step / 2.0):
+                    actual = (centre_lat + dlat, centre_lon + dlon)
+                    snapped = nearby_geo.snap_viewer_location(
+                        {"lat": actual[0], "lon": actual[1], "accuracy": 0}
+                    )
+                    drift = nearby_geo.haversine_km((snapped["lat"], snapped["lon"]), actual)
+                    self.assertLessEqual(drift, nearby_geo.NEARBY_VIEWER_GRID_MAX_DISPLACEMENT_KM + 1e-9)
+
+    def test_45_tier_boundary_never_claims_unsupported_proximity(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_300m", coords=(12.9716 + 0.3 / 111.32, 77.5946), created_at=_ts(1))
+            _seed(conn, "p_950m", coords=(12.9716 + 0.95 / 111.32, 77.5946), created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._nearby(token=TOKEN_VIEWER, limit=10)
+        self.assertEqual(status, 200, body)
+        buckets = dict((p["id"], p["distance_bucket"]) for p in body["feed"])
+        self.assertEqual(buckets["p_300m"], "Within 1 km")
+        # 950 m plus the grid bound exceeds 1 km, so a 1 km claim is not made.
+        self.assertEqual(buckets["p_950m"], "1-5 km")
+
+    def test_46_coarse_fix_uses_a_coarser_label_not_a_tighter_one(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_close", coords=(12.9716 + 0.3 / 111.32, 77.5946), created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._nearby(accuracy=4000, token=TOKEN_VIEWER, limit=10)
+        self.assertEqual(status, 200, body)
+        self.assertGreaterEqual(body["radius_km"], 5.0)
+        post = body["feed"][0]
+        # 0.3 km plus a 4.4 km bound is 4.7 km: a 1 km claim is unsupportable.
+        self.assertEqual(post["distance_bucket"], "1-5 km")
+        self.assertNotIn("Within 1 km", post["location_label"])
+
+    def test_47_uncertainty_narrows_eligibility_instead_of_widening_it(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_247km", coords=(12.9716 + 24.7 / 111.32, 77.5946), created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 24.7 km + 1.4 km uncertainty is beyond the 25 km tier: excluded.
+        status, body, _ = self._nearby(accuracy=1000, token=TOKEN_VIEWER, limit=10)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["feed"], [])
+
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_22km", coords=(12.9716 + 22.0 / 111.32, 77.5946), created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+        status, body, _ = self._nearby(accuracy=1000, token=TOKEN_VIEWER, limit=10)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_22km"])
+        self.assertEqual(body["feed"][0]["distance_bucket"], "5-25 km")
+
     def test_30_coarse_fix_never_advertises_tighter_proximity(self):
         conn = server.get_db()
         try:
@@ -866,7 +1094,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body, _ = self._request(_nearby_path("&limit=1", accuracy=4000), token=TOKEN_VIEWER)
+        status, body, _ = self._nearby(accuracy=4000, token=TOKEN_VIEWER, limit=1)
         self.assertEqual(status, 200, body)
         # A 4 km-accurate fix cannot support a 1 km claim.
         self.assertGreaterEqual(body["radius_km"], 5.0)
@@ -875,7 +1103,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertNotIn("Within 1 km", post["location_label"])
 
         # The same post with an accurate fix is truthfully labelled.
-        status, body, _ = self._request(_nearby_path("&limit=1", accuracy=15), token=TOKEN_VIEWER)
+        status, body, _ = self._nearby(accuracy=15, token=TOKEN_VIEWER, limit=1)
         self.assertEqual(status, 200, body)
         self.assertEqual(body["radius_km"], 1.0)
         self.assertEqual(body["feed"][0]["distance_bucket"], "Within 1 km")

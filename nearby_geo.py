@@ -60,6 +60,13 @@ NEARBY_CURSOR_MAX_LEN = 512
 # bounds how much a client can learn from many queries.
 NEARBY_VIEWER_GRID_DEG = 0.005
 
+# Worst-case distance between the real fix and the snapped cell centre. Half a
+# cell is 0.0025 degrees; as latitude that is 278 m, and longitude is never
+# wider than that, so a corner displacement is at most sqrt(278^2 + 278^2) =
+# 393 m. Rounded up to 0.4 km so the bound is conservative everywhere (the
+# longitude term only shrinks away from the equator).
+NEARBY_VIEWER_GRID_MAX_DISPLACEMENT_KM = 0.4
+
 EARTH_RADIUS_KM = 6371.0
 
 CITY_SCOPE = "city"
@@ -149,6 +156,27 @@ def snap_viewer_location(location):
         "lon": max(-180.0, min(180.0, lon)),
         "accuracy": float(location.get("accuracy") or 0.0),
     }
+
+
+def viewer_uncertainty_km(accuracy_m):
+    """Conservative bound on how far the query origin may be from the true fix.
+
+    GPS accuracy is a radius, and snapping to the grid adds up to
+    ``NEARBY_VIEWER_GRID_MAX_DISPLACEMENT_KM``. Adding both gives a distance
+    that is guaranteed not to understate the real distance to a post, so a
+    label computed from it can never claim tighter proximity than the fix
+    supports, and an eligibility radius computed from it is never widened.
+    """
+    try:
+        accuracy = float(accuracy_m or 0.0)
+    except (TypeError, ValueError):
+        accuracy = 0.0
+    return max(0.0, accuracy) / 1000.0 + NEARBY_VIEWER_GRID_MAX_DISPLACEMENT_KM
+
+
+def conservative_distance_km(distance_km, uncertainty_km):
+    """Distance from the snapped origin plus every known source of slop."""
+    return max(0.0, float(distance_km)) + max(0.0, float(uncertainty_km))
 
 
 def coords_from_text(raw):

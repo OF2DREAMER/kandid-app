@@ -17843,10 +17843,18 @@ async function loadNearbyScreen() {
 
   var data = null;
   try {
+    // The fix travels in the JSON body, never the URL: query strings end up in
+    // access logs, proxies and diagnostics, and a coordinate there is a leak.
     data = await apiRequest(
-      '/api/feed?circle=nearby&lat=' + encodeURIComponent(fix.lat) +
-      '&lon=' + encodeURIComponent(fix.lon) +
-      '&accuracy=' + encodeURIComponent(typeof fix.accuracy === 'number' ? fix.accuracy : 0)
+      '/api/nearby/feed',
+      {
+        method: 'POST',
+        body: {
+          lat: fix.lat,
+          lon: fix.lon,
+          accuracy: typeof fix.accuracy === 'number' ? fix.accuracy : 0
+        }
+      }
     );
   } catch (e) {
     data = { success: false, error: e && e.message ? e.message : 'Network error', _network: true };

@@ -6317,6 +6317,63 @@ def _strip_private_location(payload):
     return payload
 
 
+# The same-city fallback treats the viewer's city as evidence, so it is only
+# used when the request provably arrived through a proxy we control. The
+# allowlist is configuration (comma-separated CIDRs); empty means "no trusted
+# proxy", which disables the fallback rather than trusting an unverified header.
+NEARBY_TRUSTED_PROXY_ENV = "KANDID_TRUSTED_PROXY_CIDRS"
+
+
+def _trusted_proxy_networks():
+    raw = (os.environ.get(NEARBY_TRUSTED_PROXY_ENV) or "").strip()
+    if not raw:
+        return ()
+    networks = []
+    for part in raw.split(","):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(candidate, strict=False))
+        except ValueError:
+            # A malformed entry never grants trust.
+            continue
+    return tuple(networks)
+
+
+def _request_peer_ip(handler):
+    try:
+        return str(handler.client_address[0])
+    except Exception:
+        return ""
+
+
+def _request_came_through_trusted_proxy(handler):
+    """True only when the socket peer is inside the configured proxy allowlist.
+
+    Headers such as CF-IPCity are set by the edge and can also be set by any
+    client that reaches the origin directly, so a header alone is never proof.
+    """
+    networks = _trusted_proxy_networks()
+    if not networks:
+        return False
+    peer = _request_peer_ip(handler)
+    if not peer:
+        return False
+    try:
+        address = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return any(address in network for network in networks)
+
+
+def _verified_viewer_city(headers, handler):
+    """Viewer city for the same-city fallback, or "" when unverifiable."""
+    if not _request_came_through_trusted_proxy(handler):
+        return ""
+    return nearby_geo.normalize_city_label(headers.get("CF-IPCity") or "")
+
+
 # Nearby is location-dependent, so requests are bounded per identity and per
 # client. The window is shared with the existing RateLimiter sweep, which only
 # expires buckets whose newest sample is older than the window.
@@ -6449,9 +6506,12 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
     """
     viewer_lat = viewer_location["lat"]
     viewer_lon = viewer_location["lon"]
-    # A fix that is only accurate to N metres cannot honestly support a radius
-    # smaller than N: the smallest usable tier is floored at the fix accuracy.
-    min_radius_km = max(0.0, float(viewer_location.get("accuracy") or 0.0) / 1000.0)
+    # Every distance is measured from the snapped cell centre, so it can differ
+    # from the real fix by the GPS accuracy plus the grid displacement. That
+    # bound floors the smallest usable tier and filters eligible rows, so a
+    # label or radius is never tighter than the fix can support.
+    uncertainty_km = nearby_geo.viewer_uncertainty_km(viewer_location.get("accuracy"))
+    min_radius_km = uncertainty_km
     last_index = len(nearby_geo.NEARBY_RADIUS_TIERS_KM) - 1
     city_hash = nearby_geo.city_scope_hash(viewer_city)
     cursor_page = nearby_geo.decode_nearby_cursor(cursor_param)
@@ -6462,11 +6522,17 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
         if nearby_geo.NEARBY_RADIUS_TIERS_KM[cursor_page["t"]] < min_radius_km:
             cursor_page = None
 
-    scanned = _nearby_radius_rows(
-        cursor, where_sql, base_params, viewer_lat, viewer_lon, nearby_geo.NEARBY_MAX_RADIUS_KM
-    )
+    scanned = [
+        row for row in _nearby_radius_rows(
+            cursor, where_sql, base_params, viewer_lat, viewer_lon, nearby_geo.NEARBY_MAX_RADIUS_KM
+        )
+        # A post only qualifies when even its worst-case distance still fits the
+        # largest tier: eligibility is narrowed by the uncertainty, never widened.
+        if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= nearby_geo.NEARBY_MAX_RADIUS_KM + 1e-9
+    ]
     radius_index, radius_km = nearby_geo.select_radius_tier(
-        [row["_distance_km"] for row in scanned], limit_val + 1
+        [nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) for row in scanned],
+        limit_val + 1,
     )
     while radius_index < last_index and radius_km < min_radius_km:
         radius_index += 1
@@ -6499,7 +6565,10 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
             "radius_km": None,
         }
 
-    radius_page_source = [row for row in scanned if row["_distance_km"] <= radius_km + 1e-9]
+    radius_page_source = [
+        row for row in scanned
+        if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= radius_km + 1e-9
+    ]
     if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
         radius_page_source = [
             row for row in radius_page_source
@@ -7208,6 +7277,26 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=STATIC_DIR, **kwargs)
+
+    # A coordinate must never reach a log line, not even for a request that is
+    # refused for putting one in the URL. Access logging goes through
+    # ``requestline``, so it is redacted for the duration of one log call.
+    _COORD_QUERY_RE = re.compile(r"[?&](?:lat|lon|accuracy)=", re.IGNORECASE)
+
+    def log_request(self, code="-", size="-"):
+        original = getattr(self, "requestline", "")
+        try:
+            if self._COORD_QUERY_RE.search(original):
+                parts = original.split(" ")
+                if len(parts) == 3:
+                    parts[1] = parts[1].split("?")[0] + "?[redacted]"
+                    self.requestline = " ".join(parts)
+        except Exception:
+            self.requestline = original
+        try:
+            super().log_request(code, size)
+        finally:
+            self.requestline = original
 
     def send_response(self, code, message=None):
         # Remember the status code so end_headers() can pick the right cache policy.
@@ -8523,6 +8612,21 @@ class KandidHandler(SimpleHTTPRequestHandler):
             except (ValueError, TypeError):
                 limit_val = 20
 
+            # Nearby location input travels in a JSON body, never in a URL:
+            # query strings reach access logs, proxies, monitoring and
+            # diagnostics. A GET that carries coordinates is refused rather
+            # than quietly accepted, so no client can leak a fix into a log.
+            nearby_location_body = getattr(self, "_nearby_location_body", None)
+            if circle == "nearby" and nearby_location_body is not None:
+                cursor_param = str(nearby_location_body.get("cursor") or "").strip()
+                if len(cursor_param) > nearby_geo.NEARBY_CURSOR_MAX_LEN:
+                    cursor_param = ""
+                try:
+                    limit_val = int(nearby_location_body.get("limit", limit_val))
+                except (TypeError, ValueError):
+                    pass
+                limit_val = max(1, min(50, limit_val))
+
             user = get_current_user(self.headers)
             user_id = user["id"] if user else ""
 
@@ -8548,22 +8652,38 @@ class KandidHandler(SimpleHTTPRequestHandler):
                                 "Retry-After": str(NEARBY_RATE_WINDOW_SECONDS),
                             },
                         )
-                try:
-                    _raw_location = nearby_geo.parse_viewer_location(
-                        query.get("lat", [""])[0],
-                        query.get("lon", [""])[0],
-                        query.get("accuracy", [""])[0],
-                    )
-                except nearby_geo.InvalidLocation as exc:
+                if nearby_location_body is None and any(
+                    (query.get(name) or [""])[0].strip() for name in ("lat", "lon", "accuracy")
+                ):
                     return self.send_json(
                         400,
-                        {"success": False, "error": "Invalid location", "code": "INVALID_LOCATION", "detail": str(exc)},
+                        {
+                            "success": False,
+                            "error": "Nearby location must be sent in the JSON request body",
+                            "code": "LOCATION_IN_BODY_REQUIRED",
+                        },
                         headers={"Cache-Control": "private, no-store"},
                     )
+                if nearby_location_body is None:
+                    _raw_location = None
+                else:
+                    try:
+                        _raw_location = nearby_geo.parse_viewer_location(
+                            nearby_location_body.get("lat"),
+                            nearby_location_body.get("lon"),
+                            nearby_location_body.get("accuracy"),
+                        )
+                    except nearby_geo.InvalidLocation as exc:
+                        return self.send_json(
+                            400,
+                            {"success": False, "error": "Invalid location", "code": "INVALID_LOCATION", "detail": str(exc)},
+                            headers={"Cache-Control": "private, no-store"},
+                        )
                 # Query from a snapped grid cell: the exact fix is never used,
                 # stored or echoed, and positions inside one cell are
                 # indistinguishable to the server.
-                viewer_location = nearby_geo.snap_viewer_location(_raw_location)
+                if _raw_location is not None:
+                    viewer_location = nearby_geo.snap_viewer_location(_raw_location)
 
             conn = get_db()
             cursor = conn.cursor()
@@ -8621,8 +8741,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         "eligibility_version": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
                     }, headers={"Cache-Control": "private, no-store"})
 
-                # City comes from the edge, never from a client-supplied name.
-                viewer_city = (self.headers.get("CF-IPCity") or "").strip()
+                # City comes from the edge, never from a client-supplied name,
+                # and only when the request provably came through the proxy
+                # allowlist. Otherwise the fallback is disabled rather than
+                # trusting a header an arbitrary caller can set.
+                viewer_city = _verified_viewer_city(self.headers, self)
                 nearby_result = _query_nearby_feed(
                     cursor,
                     " AND ".join(where_clauses),
@@ -8717,7 +8840,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     # fix never advertises a tighter bucket than it can support.
                     labelled_km = distance_km
                     if labelled_km is not None:
-                        labelled_km = labelled_km + float(viewer_location.get("accuracy") or 0.0) / 1000.0
+                        # GPS accuracy plus the worst-case grid displacement.
+                        labelled_km = labelled_km + nearby_geo.viewer_uncertainty_km(
+                            viewer_location.get("accuracy")
+                        )
                     p["location_scope"] = scope
                     p["distance_bucket"] = nearby_geo.distance_bucket(labelled_km)
                     p["location_label"] = nearby_geo.public_location_label(
@@ -13587,6 +13713,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
         body = self.read_json_body()
         if body is None:
             return
+
+        # Nearby location input travels in the JSON body. Coordinates must never
+        # appear in a URL, where access logs, proxies and diagnostics record
+        # them, so this is the only transport that carries a viewer fix. The
+        # request is answered by the same /api/feed pipeline, with the location
+        # read from the body instead of the query string.
+        if path == "/api/nearby/feed":
+            self._nearby_location_body = body if isinstance(body, dict) else {}
+            self.path = "/api/feed?circle=nearby"
+            return self.do_GET()
 
         # Phase Admin Security Hardening: Dedicated Admin Authentication APIs
         if path == "/api/admin/auth/login":

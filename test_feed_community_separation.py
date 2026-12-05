@@ -69,11 +69,18 @@ NEARBY_LON = 77.5946
 NEARBY_ACCURACY = 20
 
 
-def _nearby_path(extra=""):
-    return (
-        "/api/feed?circle=nearby&lat=%s&lon=%s&accuracy=%s"
-        % (NEARBY_LAT, NEARBY_LON, NEARBY_ACCURACY)
-    ) + extra
+NEARBY_ENDPOINT = "/api/nearby/feed"
+
+
+def _nearby_body(cursor="", limit=None):
+    # The viewer fix travels in the JSON body: a URL query string would put a
+    # precise coordinate into access logs and proxy diagnostics.
+    body = {"lat": NEARBY_LAT, "lon": NEARBY_LON, "accuracy": NEARBY_ACCURACY}
+    if cursor:
+        body["cursor"] = cursor
+    if limit is not None:
+        body["limit"] = limit
+    return body
 
 
 def tearDownModule():
@@ -244,6 +251,10 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             conn.close()
 
     def _request(self, path, method="GET", token=None, body=None):
+        if path == "nearby":
+            # The suite's placeholder for the Nearby feed: location lives in the
+            # JSON body, never in the URL.
+            path, method, body = NEARBY_ENDPOINT, "POST", _nearby_body()
         data_bytes = None
         headers = {}
         if token:
@@ -274,6 +285,23 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
     def _capture(self, token, payload):
         with patch("server.save_base64_image", return_value="/uploads/sep_test.png"):
             return self._request("/api/moments/capture", method="POST", token=token, body=payload)
+
+    def _nearby(self, token=None, cursor="", limit=None):
+        return self._request(NEARBY_ENDPOINT, method="POST", token=token, body=_nearby_body(cursor, limit))
+
+    def _walk_nearby(self, token=TOKEN_VIEWER, limit=None):
+        seen, pages, cursor = [], [], ""
+        while len(pages) < 50:
+            status, res = self._nearby(token=token, cursor=cursor, limit=limit)
+            self.assertEqual(status, 200, res)
+            pages.append(res)
+            seen.extend(item["id"] for item in res.get("feed", []))
+            cursor = res.get("next_cursor", "")
+            if not res.get("has_more"):
+                self.assertEqual(cursor, "")
+                break
+            self.assertTrue(cursor)
+        return seen, pages
 
     def _walk_feed(self, base_path, token=TOKEN_VIEWER):
         seen = []
@@ -397,8 +425,8 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             "p_c_upper",
             "p_c_mixed_ws",
         }
-        for path in ("/api/feed?circle=all", _nearby_path()):
-            s, r = self._request(path, token=TOKEN_VIEWER)
+        for path in ("/api/feed?circle=all", "nearby"):
+            s, r = (self._request(path, token=TOKEN_VIEWER) if path != "nearby" else self._nearby(token=TOKEN_VIEWER))
             self.assertEqual(s, 200)
             ids = set(m["id"] for m in r["feed"])
             self.assertTrue(excluded.isdisjoint(ids), f"Leak in {path}: {excluded & ids}")
@@ -507,7 +535,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         self.assertEqual(r_pc["post"]["circle"], "community")
         persp_api_id = r_pc["post"]["id"]
 
-        for path in ("/api/feed?circle=all", _nearby_path()):
+        for path in ("/api/feed?circle=all", "nearby"):
             s, r = self._request(path, token=TOKEN_VIEWER)
             self.assertEqual(s, 200)
             ids = [m["id"] for m in r["feed"]]
@@ -543,7 +571,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         finally:
             conn.close()
 
-        s_near, r_near = self._request(_nearby_path(), token=TOKEN_VIEWER)
+        s_near, r_near = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(s_near, 200)
         near_ids = [m["id"] for m in r_near["feed"]]
         # Nearby is proximity-based: every eligible personal post at the
@@ -583,7 +611,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         finally:
             conn.close()
 
-        for path in ("/api/feed?circle=all", _nearby_path()):
+        for path in ("/api/feed?circle=all", "nearby"):
             s, r = self._request(path, token=TOKEN_OUTSIDER)
             self.assertEqual(s, 200)
             ids = [m["id"] for m in r["feed"]]
@@ -669,7 +697,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         for page in pages_all[:-1]:
             self.assertEqual(len(page["feed"]), 2)
 
-        seen_near, pages_near = self._walk_feed(_nearby_path("&limit=2"))
+        seen_near, pages_near = self._walk_nearby(limit=2)
         self.assertEqual(seen_near, expected_near)
         self.assertEqual(len(seen_near), len(set(seen_near)))
         for page in pages_near[:-1]:
@@ -685,10 +713,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
 
         # Nearby cursors are opaque and versioned: a forged legacy-style value
         # cannot bypass eligibility, it only restarts the first page.
-        s_forged, r_forged = self._request(
-            _nearby_path("&limit=3&cursor=" + urllib.parse.quote(_ts(55))),
-            token=TOKEN_VIEWER,
-        )
+        s_forged, r_forged = self._nearby(token=TOKEN_VIEWER, limit=3, cursor=_ts(55))
         self.assertEqual(s_forged, 200)
         forged_ids = [m["id"] for m in r_forged["feed"]]
         self.assertEqual(forged_ids, ["p_pag_ok_08", "p_pag_ok_07", "p_pag_ok_06"])
@@ -712,7 +737,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             conn.close()
 
         # Viewer sees own private + public unblocked non-moderated personal posts
-        for path in ("/api/feed?circle=all", _nearby_path()):
+        for path in ("/api/feed?circle=all", "nearby"):
             s, r = self._request(path, token=TOKEN_VIEWER)
             self.assertEqual(s, 200)
             self.assertEqual([m["id"] for m in r["feed"]], ["p_self_priv", "p_vis_ok"])
@@ -744,7 +769,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             body={"postId": "p_vis_ok"},
         )
         self.assertEqual(s_del, 200, r_del)
-        s_after, r_after = self._request(_nearby_path(), token=TOKEN_VIEWER)
+        s_after, r_after = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(s_after, 200)
         self.assertNotIn("p_vis_ok", [m["id"] for m in r_after["feed"]])
 
@@ -833,7 +858,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         self.assertNotIn(r_str["post"]["id"], ids_all)
         self.assertNotIn(r_cam["post"]["id"], ids_all)
 
-        st_near, d_near = self._request(_nearby_path(), token=TOKEN_VIEWER)
+        st_near, d_near = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(st_near, 200)
         ids_near = {m["id"] for m in d_near["feed"]}
         self.assertIn(ws_nearby_post["id"], ids_near)
@@ -4322,7 +4347,7 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         self.assertEqual(st_all, 200, res_all)
         self.assertEqual({m["id"] for m in res_all["feed"]}, {"pg_p_personal", "pg_p_nearby", "pg_p_pers_cls"})
 
-        st_near, res_near = self._request(_nearby_path(), token=TOKEN_VIEWER)
+        st_near, res_near = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(st_near, 200, res_near)
         self.assertEqual({m["id"] for m in res_near["feed"]}, {"pg_p_nearby"})
 

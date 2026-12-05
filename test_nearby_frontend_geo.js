@@ -79,7 +79,7 @@ function makeElement(id) {
 function makeSandbox(opts) {
   opts = opts || {};
   const byId = new Map();
-  const calls = { api: [], rendered: [] };
+  const calls = { api: [], apiOptions: [], rendered: [] };
   const document = {
     getElementById: function (id) {
       if (!byId.has(id)) byId.set(id, makeElement(id));
@@ -107,8 +107,9 @@ function makeSandbox(opts) {
     document: document,
     localStorage: { getItem: function () { return null; }, setItem: function () {}, removeItem: function () {} },
     state: { activeScreen: "feed", activeCircle: "nearby", feedState: {}, momentCache: {} },
-    apiRequest: function (url) {
+    apiRequest: function (url, options) {
       calls.api.push(url);
+      calls.apiOptions.push(options || {});
       return opts.api ? opts.api(url, calls.api.length - 1) : Promise.resolve({ success: true, feed: [] });
     },
     renderFeedCards: function (posts, container, options) {
@@ -194,10 +195,14 @@ async function run() {
     });
     await vm.runInContext("loadNearbyScreen()", env.sandbox);
     const url = env.calls.api[0] || "";
-    check("request carries latitude", /[?&]lat=12\.9716(&|$)/.test(url), url);
-    check("request carries longitude", /[?&]lon=77\.5946(&|$)/.test(url), url);
-    check("request carries accuracy", /[?&]accuracy=18(&|$)/.test(url), url);
-    check("request targets the nearby circle", url.indexOf("/api/feed?circle=nearby") === 0, url);
+    const callOpts = env.calls.apiOptions[0] || {};
+    const sent = callOpts.body || {};
+    check("request targets the nearby endpoint", url === "/api/nearby/feed", url);
+    check("request URL carries no coordinates", !/[?&](lat|lon|accuracy)=/.test(url), url);
+    check("fix is sent as a POST body", callOpts.method === "POST", String(callOpts.method));
+    check("body carries latitude", sent.lat === 12.9716, String(sent.lat));
+    check("body carries longitude", sent.lon === 77.5946, String(sent.lon));
+    check("body carries accuracy", sent.accuracy === 18, String(sent.accuracy));
     check("results rendered once", env.calls.rendered.length === 1, String(env.calls.rendered.length));
     check("results keep the nearby card context", env.calls.rendered[0] && env.calls.rendered[0].circle === "nearby");
     check("location state hidden after success", env.byId.get("nearbyLocationState").style.display === "none");
@@ -259,6 +264,7 @@ async function run() {
   check("publish payload can carry a validated fix", /locationCoords:\s*fix\.lat \+ ',' \+ fix\.lon/.test(SRC_APP));
   check("third-party reverse geocoding is not required", SRC_APP.indexOf("bigdatacloud") === -1);
   check("nearby uses location_label when present", /if \(m\.location_label\)/.test(SRC_APP));
+  check("no nearby request builds a coordinate URL", SRC_APP.indexOf("circle=nearby&lat=") === -1);
   check("nearby cards render a distance chip", SRC_APP.indexOf("nearby-distance-chip") !== -1);
   check("the distance chip renders only the server label", /nearby-distance-chip[\s\S]{0,400}escapeHtml\(String\(m\.location_label\)\)/.test(SRC_APP));
   check("the distance chip is restricted to the nearby circle", /var isNearbyCard = Boolean\([^)]*explicitCircle === 'nearby'/.test(SRC_APP));
