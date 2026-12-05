@@ -10,6 +10,7 @@ boundaries; never connects to production databases, never touches data/kandid.db
 and never calls Cloudinary.
 """
 
+import glob
 import json
 import os
 import shutil
@@ -61,6 +62,27 @@ UID_BLOCKER = "u_sep_blocker"
 COMM_PUBLIC = "comm_sep_public"
 COMM_PRIVATE = "comm_sep_private"
 
+# Nearby is geographic: a valid request needs a viewer location, and a seeded
+# post needs coordinates to be a distance candidate. Co-locating the seeds in
+# this suite keeps its original purpose (community exclusion) intact.
+NEARBY_LAT = 12.9716
+NEARBY_LON = 77.5946
+NEARBY_ACCURACY = 20
+
+
+NEARBY_ENDPOINT = "/api/nearby/feed"
+
+
+def _nearby_body(cursor="", limit=None):
+    # The viewer fix travels in the JSON body: a URL query string would put a
+    # precise coordinate into access logs and proxy diagnostics.
+    body = {"lat": NEARBY_LAT, "lon": NEARBY_LON, "accuracy": NEARBY_ACCURACY}
+    if cursor:
+        body["cursor"] = cursor
+    if limit is not None:
+        body["limit"] = limit
+    return body
+
 
 def tearDownModule():
     for key, value in _ORIGINAL_ENV.items():
@@ -98,6 +120,8 @@ def _seed_post(
     is_private=0,
     moderation_status="active",
     created_at=None,
+    lat=NEARBY_LAT,
+    lon=NEARBY_LON,
 ):
     if created_at is None:
         created_at = _ts(0)
@@ -106,11 +130,11 @@ def _seed_post(
         INSERT OR REPLACE INTO posts (
             id, user_id, author_name, author_handle, avatar_letter, avatar_url,
             campus, main_img, pip_img, caption, circle, region, location_city,
-            location_coords, is_private, moderation_status,
+            location_coords, location_lat, location_lon, is_private, moderation_status,
             primary_community_id, context_community_id, drop_id, cluster_id, created_at
         ) VALUES (
             ?, ?, ?, ?, 'S', '', ?, 'https://example.test/main.jpg',
-            'https://example.test/pip.jpg', ?, ?, 'all', ?, '', ?, ?, ?, ?, ?, ?, ?
+            'https://example.test/pip.jpg', ?, ?, 'all', ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
         """,
         (
@@ -122,6 +146,8 @@ def _seed_post(
             caption,
             circle,
             location_city,
+            lat,
+            lon,
             is_private,
             moderation_status,
             primary_community_id,
@@ -226,6 +252,10 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             conn.close()
 
     def _request(self, path, method="GET", token=None, body=None):
+        if path == "nearby":
+            # The suite's placeholder for the Nearby feed: location lives in the
+            # JSON body, never in the URL.
+            path, method, body = NEARBY_ENDPOINT, "POST", _nearby_body()
         data_bytes = None
         headers = {}
         if token:
@@ -256,6 +286,23 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
     def _capture(self, token, payload):
         with patch("server.save_base64_image", return_value="/uploads/sep_test.png"):
             return self._request("/api/moments/capture", method="POST", token=token, body=payload)
+
+    def _nearby(self, token=None, cursor="", limit=None):
+        return self._request(NEARBY_ENDPOINT, method="POST", token=token, body=_nearby_body(cursor, limit))
+
+    def _walk_nearby(self, token=TOKEN_VIEWER, limit=None):
+        seen, pages, cursor = [], [], ""
+        while len(pages) < 50:
+            status, res = self._nearby(token=token, cursor=cursor, limit=limit)
+            self.assertEqual(status, 200, res)
+            pages.append(res)
+            seen.extend(item["id"] for item in res.get("feed", []))
+            cursor = res.get("next_cursor", "")
+            if not res.get("has_more"):
+                self.assertEqual(cursor, "")
+                break
+            self.assertTrue(cursor)
+        return seen, pages
 
     def _walk_feed(self, base_path, token=TOKEN_VIEWER):
         seen = []
@@ -379,8 +426,8 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             "p_c_upper",
             "p_c_mixed_ws",
         }
-        for path in ("/api/feed?circle=all", "/api/feed?circle=nearby"):
-            s, r = self._request(path, token=TOKEN_VIEWER)
+        for path in ("/api/feed?circle=all", "nearby"):
+            s, r = (self._request(path, token=TOKEN_VIEWER) if path != "nearby" else self._nearby(token=TOKEN_VIEWER))
             self.assertEqual(s, 200)
             ids = set(m["id"] for m in r["feed"])
             self.assertTrue(excluded.isdisjoint(ids), f"Leak in {path}: {excluded & ids}")
@@ -489,7 +536,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         self.assertEqual(r_pc["post"]["circle"], "community")
         persp_api_id = r_pc["post"]["id"]
 
-        for path in ("/api/feed?circle=all", "/api/feed?circle=nearby"):
+        for path in ("/api/feed?circle=all", "nearby"):
             s, r = self._request(path, token=TOKEN_VIEWER)
             self.assertEqual(s, 200)
             ids = [m["id"] for m in r["feed"]]
@@ -525,10 +572,13 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         finally:
             conn.close()
 
-        s_near, r_near = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        s_near, r_near = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(s_near, 200)
         near_ids = [m["id"] for m in r_near["feed"]]
-        self.assertEqual(near_ids, ["p_near_ok_2", "p_near_ok_1"])
+        # Nearby is proximity-based: every eligible personal post at the
+        # viewer's location is included regardless of its circle label, while
+        # every community-associated post stays out.
+        self.assertEqual(near_ids, ["p_foryou_only", "p_near_ok_2", "p_near_ok_1"])
 
         s_all, r_all = self._request("/api/feed?circle=all", token=TOKEN_VIEWER)
         self.assertEqual(s_all, 200)
@@ -562,7 +612,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         finally:
             conn.close()
 
-        for path in ("/api/feed?circle=all", "/api/feed?circle=nearby"):
+        for path in ("/api/feed?circle=all", "nearby"):
             s, r = self._request(path, token=TOKEN_OUTSIDER)
             self.assertEqual(s, 200)
             ids = [m["id"] for m in r["feed"]]
@@ -648,19 +698,27 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         for page in pages_all[:-1]:
             self.assertEqual(len(page["feed"]), 2)
 
-        seen_near, pages_near = self._walk_feed("/api/feed?circle=nearby&limit=2")
+        seen_near, pages_near = self._walk_nearby(limit=2)
         self.assertEqual(seen_near, expected_near)
         self.assertEqual(len(seen_near), len(set(seen_near)))
         for page in pages_near[:-1]:
             self.assertEqual(len(page["feed"]), 2)
 
-        # Legacy ISO timestamp cursor walk also remains isolated
+        # For You keeps its legacy ISO timestamp cursor semantics unchanged.
         s_leg, r_leg = self._request(
-            "/api/feed?circle=nearby&limit=3&cursor=" + urllib.parse.quote(_ts(55)),
+            "/api/feed?circle=all&limit=3&cursor=" + urllib.parse.quote(_ts(55)),
             token=TOKEN_VIEWER,
         )
         self.assertEqual(s_leg, 200)
         self.assertEqual([m["id"] for m in r_leg["feed"]], ["p_pag_ok_05", "p_pag_ok_04", "p_pag_ok_03"])
+
+        # Nearby cursors are opaque and versioned: a forged legacy-style value
+        # cannot bypass eligibility, it only restarts the first page.
+        s_forged, r_forged = self._nearby(token=TOKEN_VIEWER, limit=3, cursor=_ts(55))
+        self.assertEqual(s_forged, 200)
+        forged_ids = [m["id"] for m in r_forged["feed"]]
+        self.assertEqual(forged_ids, ["p_pag_ok_08", "p_pag_ok_07", "p_pag_ok_06"])
+        self.assertTrue(all(i.startswith("p_pag_ok_") for i in forged_ids))
 
     def test_14_existing_privacy_moderation_block_auth_and_deletion_unchanged(self):
         self._clear_dynamic_rows()
@@ -680,7 +738,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             conn.close()
 
         # Viewer sees own private + public unblocked non-moderated personal posts
-        for path in ("/api/feed?circle=all", "/api/feed?circle=nearby"):
+        for path in ("/api/feed?circle=all", "nearby"):
             s, r = self._request(path, token=TOKEN_VIEWER)
             self.assertEqual(s, 200)
             self.assertEqual([m["id"] for m in r["feed"]], ["p_self_priv", "p_vis_ok"])
@@ -712,7 +770,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             body={"postId": "p_vis_ok"},
         )
         self.assertEqual(s_del, 200, r_del)
-        s_after, r_after = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        s_after, r_after = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(s_after, 200)
         self.assertNotIn("p_vis_ok", [m["id"] for m in r_after["feed"]])
 
@@ -760,7 +818,16 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
 
         s_ws_nearby, r_ws_nearby = self._capture(
             TOKEN_VIEWER,
-            dict(base_media, circle="nearby", caption="Whitespace nearby drop", dropId="   "),
+            dict(
+                base_media,
+                circle="nearby",
+                caption="Whitespace nearby drop",
+                dropId="   ",
+                # Nearby is geographic: the capture carries the same fix the
+                # viewer queries with, so it is a distance candidate.
+                locationCoords="%s,%s" % (NEARBY_LAT, NEARBY_LON),
+                locationAccuracy=NEARBY_ACCURACY,
+            ),
         )
         self.assertEqual(s_ws_nearby, 201, r_ws_nearby)
         ws_nearby_post = r_ws_nearby["post"]
@@ -792,7 +859,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         self.assertNotIn(r_str["post"]["id"], ids_all)
         self.assertNotIn(r_cam["post"]["id"], ids_all)
 
-        st_near, d_near = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        st_near, d_near = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(st_near, 200)
         ids_near = {m["id"] for m in d_near["feed"]}
         self.assertIn(ws_nearby_post["id"], ids_near)
@@ -816,13 +883,19 @@ function sliceBetween(startMarker, endMarker) {
 }
 
 const HELPERS = sliceBetween('function _feedApiCircle(circle) {', 'async function loadFeedMoments(circle, isRefresh) {');
+const FORMAT_FEED_CARD_TIME = sliceBetween('function formatFeedCardTime(createdStr) {', 'window.formatFeedCardTime = formatFeedCardTime;');
+const PUBLISH_GEO_HELPERS = sliceBetween('function _publishGeoFields() {', '// COUNT-FREE COLLECTIVE REACTIONS');
+const COLLECTIVE_REACTION_PILL = sliceBetween('function collectiveReactionPillHtml(reactionUsers, reactionEmojis, myReaction) {', 'window.collectiveReactionPillHtml = collectiveReactionPillHtml;');
 const LOAD_FEED = sliceBetween('async function loadFeedMoments(circle, isRefresh) {', 'function formatPostTime(createdStr) {');
 const RENDER = sliceBetween('function renderFeedCards(moments, container, options) {', 'function attachCardInteractions(card, momentData) {');
 const SETUP_SCROLL = sliceBetween('function setupFeedInfiniteScroll(container, circle) {', 'async function loadMoreFeedMoments(circle) {');
 const LOAD_MORE = sliceBetween('async function loadMoreFeedMoments(circle) {', 'function attachCardInteractions(card, momentData) {');
-const SELECT_SUB_TAB = sliceBetween('function selectSubTab(circleName) {', 'async function loadNearbyScreen() {');
-const LOAD_NEARBY_FIRST = sliceBetween('async function loadNearbyScreen() {', 'function requestLocation() {');
+const SELECT_SUB_TAB = sliceBetween('function selectSubTab(circleName) {', 'function requestLocation() {');
 const LOAD_NEARBY = sliceBetween('// NEARBY SCREEN ENGINE', 'window.loadNearbyScreen = loadNearbyScreen;');
+// Nearby now has a single authoritative implementation: the former shadowed
+// first definition was removed. Both names are kept so the existing race
+// scenarios keep compiling, and both exercise the shipped function.
+const LOAD_NEARBY_FIRST = LOAD_NEARBY;
 const LIVE_PULSE = sliceBetween('async function openLivePulse(communityName) {', 'window.openLivePulse = openLivePulse;');
 const RENDER_COMM = sliceBetween('function renderCommunityCards(moments, container, mode) {', 'window.renderCommunityCards = renderCommunityCards;');
 const OPEN_CLUSTER_MODAL = sliceBetween('async function openMomentClusterModal(clusterId, momentId) {', 'window.openMomentClusterModal = openMomentClusterModal;');
@@ -1035,6 +1108,15 @@ function makeSandbox(initialCircle, opts) {
 
   const env = {
     window: { KandidObservability: null, location: { reload() {} } },
+    // Nearby is geographic: it asks for a browser fix before querying, so the
+    // sandbox provides a deterministic one and the request stays observable.
+    navigator: {
+      geolocation: {
+        getCurrentPosition: (success) => success({
+          coords: { latitude: 12.9716, longitude: 77.5946, accuracy: 10 }
+        })
+      }
+    },
     document: doc,
     state: state,
     localStorage: storage,
@@ -1097,6 +1179,7 @@ function makeSandbox(initialCircle, opts) {
   const commonPrefix = [
     'var window = env.window;',
     'var document = env.document;',
+    'var navigator = env.navigator;',
     'var localStorage = env.localStorage;',
     'var sessionStorage = env.sessionStorage;',
     'var apiRequest = env.apiRequest;',
@@ -1106,6 +1189,9 @@ function makeSandbox(initialCircle, opts) {
     'var escapeHtml = env.escapeHtml;',
     'var jsAttr = env.jsAttr;',
     'var formatTimeAgoClean = env.formatTimeAgoClean;',
+    FORMAT_FEED_CARD_TIME,
+    PUBLISH_GEO_HELPERS,
+    COLLECTIVE_REACTION_PILL,
     'var updateAllMomentTimestamps = env.updateAllMomentTimestamps;',
     'var attachCardInteractions = env.attachCardInteractions;',
     'var switchScreen = env.switchScreen;',
@@ -1207,6 +1293,7 @@ function makeSandbox(initialCircle, opts) {
     : [
         'var window = env.window;',
         'var document = env.document;',
+        'var navigator = env.navigator;',
         'var localStorage = env.localStorage;',
         'var sessionStorage = env.sessionStorage;',
         'var apiRequest = env.apiRequest;',
@@ -1218,6 +1305,8 @@ function makeSandbox(initialCircle, opts) {
         'var escapeHtml = env.escapeHtml;',
         'var jsAttr = env.jsAttr;',
         'var formatTimeAgoClean = env.formatTimeAgoClean;',
+        FORMAT_FEED_CARD_TIME,
+        COLLECTIVE_REACTION_PILL,
         'var updateAllMomentTimestamps = env.updateAllMomentTimestamps;',
         'var attachCardInteractions = env.attachCardInteractions;',
         'var switchScreenView = env.switchScreenView;',
@@ -1308,11 +1397,30 @@ function makeSandbox(initialCircle, opts) {
     const cNearby = sNearby.doc.getElementById('nearbyMomentsContainer');
     sNearby.renderFeedCards(personalSamplePosts, cNearby, { append: false, circle: 'nearby' });
 
+    const cNearbyLabelled = sNearby.doc.createElement('div');
+    sNearby.renderFeedCards([{
+      id: 'p_nearby_labelled',
+      author_handle: 'dan',
+      campus: 'North City Community',
+      location_city: 'Bengaluru',
+      location_label: 'Bengaluru · Within 1 km',
+      caption: 'Geographic fix',
+      main_img: 'a.jpg',
+      pip_img: 'b.jpg'
+    }], cNearbyLabelled, { append: false, circle: 'nearby' });
+
+    const sLegacy = makeSandbox('campus');
+    const cLegacy = sLegacy.doc.createElement('div');
+    sLegacy.renderFeedCards(personalSamplePosts, cLegacy);
+
     out.scenarioA = {
       ids: c.children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
       htmls: c.children.map(n => n.innerHTML),
       nearbyIds: cNearby.children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
-      nearbyHtmls: cNearby.children.map(n => n.innerHTML)
+      nearbyHtmls: cNearby.children.map(n => n.innerHTML),
+      nearbyLabelledHtml: cNearbyLabelled.children.map(n => n.innerHTML),
+      legacyIds: cLegacy.children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
+      legacyHtmls: cLegacy.children.map(n => n.innerHTML)
     };
   }
 
@@ -1800,9 +1908,12 @@ function makeSandbox(initialCircle, opts) {
     const h1bCache = JSON.parse(h1b.s.storage.getItem('kandid_feed_cache_foryou') || 'null');
     const h1bMomentCacheKeys = Object.keys(h1b.s.state.momentCache || {});
 
+    const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve));
+
     // H2: NEARBY active loadNearbyScreen — Alice in flight -> logoutUser() -> switch to Bob -> Alice resolves late
     const h2 = makeDeferredEnv('nearby', 'u_alice', 'tok_alice');
     const pAliceNb = h2.s.loadNearbyScreen();
+    await flushMicrotasks();
     h2.s.logoutUser();
     h2.s.state.currentUser = { id: 'u_bob' };
     h2.s.state.token = 'tok_bob';
@@ -1820,6 +1931,7 @@ function makeSandbox(initialCircle, opts) {
     const h3 = makeDeferredEnv('nearby', 'u_alice', 'tok_alice', { useFirstNearby: true });
     h3.s.storage.setItem('kandid_location_status', 'granted');
     const pAliceNbFirst = h3.s.loadNearbyScreen();
+    await flushMicrotasks();
     h3.s.logoutUser();
     h3.s.state.currentUser = { id: 'u_bob' };
     h3.s.state.token = 'tok_bob';
@@ -1832,7 +1944,6 @@ function makeSandbox(initialCircle, opts) {
     const h3MomentCacheKeys = Object.keys(h3.s.state.momentCache || {});
 
     // H4: Anonymous -> in-page Auth transitions (submitUserLogin, handleGoogleCredentialResponse, submitFinalOnboarding, submitResetPassword, checkOnboarding, switchUserAccount)
-    const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve));
 
     async function runAuthTransitionCheck(triggerFn) {
       const ha = makeDeferredEnv('foryou', null, null);
@@ -2004,6 +2115,7 @@ function makeSandbox(initialCircle, opts) {
 
     const hscr = makeDeferredEnv('nearby', 'u_alice', 'tok_alice');
     const pNbBeforeLeave = hscr.s.loadNearbyScreen();
+    await flushMicrotasks();
     hscr.s.switchScreenView('you');
     hscr.pending[0].resolve({
       success: true,
@@ -3200,13 +3312,19 @@ function makeSandbox(initialCircle, opts) {
     }
     await Promise.all([pRnL1, pRnOnb]);
     mRetryNearby.s.selectSubTab('nearby');
-    await flushMicrotasks();
+    for (let i = 0; i < 10; i++) {
+      await flushMicrotasks();
+      for (const p of mRetryNearby.pending) {
+        if (!p._resolved) {
+          p._resolved = true;
+          p.resolve({ success: true, feed: [] });
+        }
+      }
+    }
     const pendingBeforeRetryNearby = mRetryNearby.pending.length;
     const pRnRetry = mRetryNearby.s.checkOnboarding();
     await flushMicrotasks();
     resolveUrl(mRetryNearby.pending, '/api/auth/me', { success: true, user: { id: 'u_alice', name: 'Alice Retry Nearby' } });
-    await flushMicrotasks();
-    const callsAfterRetryNearby = mRetryNearby.pending.slice(pendingBeforeRetryNearby).map(p => p.url);
     for (let i = 0; i < 40; i++) {
       await flushMicrotasks();
       let didWork = false;
@@ -3214,8 +3332,8 @@ function makeSandbox(initialCircle, opts) {
         if (p._resolved) continue;
         p._resolved = true;
         didWork = true;
-        if (p.url.indexOf('/api/feed?circle=nearby') === 0) {
-          p.resolve({ success: true, feed: [{ id: 'nearby_retry_1', location_city: 'Delhi', main_img: 'n.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
+        if (p.url === '/api/nearby/feed' || p.url.indexOf('/api/feed?circle=nearby') === 0) {
+          p.resolve({ success: true, feed: [{ id: 'nearby_retry_1', location_city: 'Delhi', location_label: 'Delhi · Within 1 km', main_img: 'n.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
         } else if (p.url === '/api/me') {
           p.resolve({ success: true, user: { id: 'u_alice', name: 'Alice Retry Nearby' } });
         } else {
@@ -3226,8 +3344,9 @@ function makeSandbox(initialCircle, opts) {
     }
     await pRnRetry;
     await flushMicrotasks();
+    const callsAfterRetryNearby = mRetryNearby.pending.slice(pendingBeforeRetryNearby).map(p => p.url);
     const retryNearbyOutcome = {
-      nearbyDispatched: callsAfterRetryNearby.some(u => u.indexOf('/api/feed?circle=nearby') === 0),
+      nearbyDispatched: callsAfterRetryNearby.some(u => u === '/api/nearby/feed' || u.indexOf('/api/feed?circle=nearby') === 0),
       noForYouReload: !callsAfterRetryNearby.some(u => u.indexOf('/api/feed?circle=all') === 0),
       notifChatYouDispatched:
         mRetryNearby.s.followOnCalls.includes('notifications') &&
@@ -3683,13 +3802,28 @@ function makeSandbox(initialCircle, opts) {
 class FeedCommunitySeparationFrontendTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        proc = subprocess.run(
-            ["node", "-e", FRONTEND_NODE_SCRIPT],
-            cwd=PROJECT_DIR,
-            capture_output=True,
-            text=True,
-            timeout=60,
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".js",
+            prefix="kandid_feed_sep_harness_",
+            encoding="utf-8",
+            delete=False,
         )
+        try:
+            tmp.write(FRONTEND_NODE_SCRIPT)
+            tmp.close()
+            proc = subprocess.run(
+                ["node", tmp.name],
+                cwd=PROJECT_DIR,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
         if proc.returncode != 0:
             raise AssertionError("Frontend Node VM harness failed:\n" + proc.stderr + "\n" + proc.stdout)
         cls.res = json.loads(proc.stdout)
@@ -3710,9 +3844,22 @@ class FeedCommunitySeparationFrontendTest(unittest.TestCase):
             self.assertNotIn("openCampusPage", html)
             self.assertNotIn("Open Community Page", html)
             self.assertNotIn("NORTH CITY COMMUNITY", html)
-        self.assertIn("AROUND YOU", a["nearbyHtmls"][0])
-        self.assertIn("INDIRANAGAR, BENGALURU", a["nearbyHtmls"][1])
-        self.assertIn("NORTH CITY UNIVERSITY", a["nearbyHtmls"][2])
+            self.assertNotIn("NORTH CITY UNIVERSITY", html)
+            self.assertNotIn("INDIRANAGAR, BENGALURU", html)
+        self.assertEqual(len(a["nearbyLabelledHtml"]), 1)
+        self.assertIn("Bengaluru · Within 1 km", a["nearbyLabelledHtml"][0])
+        self.assertNotIn("openCampusPage", a["nearbyLabelledHtml"][0])
+        self.assertNotIn("Open Community Page", a["nearbyLabelledHtml"][0])
+        self.assertNotIn("NORTH CITY COMMUNITY", a["nearbyLabelledHtml"][0])
+
+        self.assertEqual(a["legacyIds"], ["p_placeholder", "p_city_plus_campus", "p_coincide_comm_name"])
+        for html in a["legacyHtmls"]:
+            self.assertNotIn("openCampusPage", html)
+            self.assertNotIn("Open Community Page", html)
+            self.assertNotIn("NORTH CITY COMMUNITY", html)
+        self.assertIn("AROUND YOU", a["legacyHtmls"][0])
+        self.assertIn("INDIRANAGAR, BENGALURU", a["legacyHtmls"][1])
+        self.assertIn("NORTH CITY UNIVERSITY", a["legacyHtmls"][2])
 
     def test_11_frontend_community_and_live_pulse_keep_navigation(self):
         d = self.res["scenarioD"]
@@ -4034,6 +4181,7 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
     _sock_dir = None
     _log_file = None
     _pg_ctl = None
+    _pgserver_handle = None
     _dsn = None
     _orig_state = None
     _httpd = None
@@ -4061,7 +4209,12 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         pg_ctl = shutil.which("pg_ctl")
         if initdb and pg_ctl:
             return initdb, pg_ctl
-        for prefix in ("/opt/homebrew/opt/postgresql@16/bin", "/usr/local/opt/postgresql@16/bin", "/opt/homebrew/bin"):
+        candidates = [
+            "/opt/homebrew/opt/postgresql@16/bin",
+            "/usr/local/opt/postgresql@16/bin",
+            "/opt/homebrew/bin",
+        ] + sorted(glob.glob("/usr/lib/postgresql/*/bin"))
+        for prefix in candidates:
             ci = os.path.join(prefix, "initdb")
             cp = os.path.join(prefix, "pg_ctl")
             if os.path.isfile(ci) and os.path.isfile(cp):
@@ -4081,6 +4234,12 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         if cls._orig_state is not None:
             server.DATABASE_URL, server.ENVIRONMENT, server.SESSION_SECRET, server.DB_FILE = cls._orig_state
             cls._orig_state = None
+        if cls._pgserver_handle is not None:
+            try:
+                cls._pgserver_handle.cleanup()
+            except Exception:
+                pass
+            cls._pgserver_handle = None
         if cls._pg_ctl and cls._pgdata and os.path.isdir(cls._pgdata):
             try:
                 subprocess.run(
@@ -4110,10 +4269,6 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         except Exception as exc:
             raise unittest.SkipTest(f"psycopg2 unavailable: {exc}")
 
-        initdb_bin, pg_ctl_bin = cls._resolve_pg_binaries()
-        if not initdb_bin or not pg_ctl_bin:
-            raise unittest.SkipTest("Local PostgreSQL binaries (initdb/pg_ctl) unavailable")
-
         cls._orig_state = (
             server.DATABASE_URL,
             server.ENVIRONMENT,
@@ -4122,32 +4277,43 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         )
         cls.addClassCleanup(cls._stop_and_cleanup)
 
-        cls._pg_ctl = pg_ctl_bin
         cls._tmp_base = tempfile.mkdtemp(prefix="kandid_feed_sep_pg_")
-        cls._pgdata = os.path.join(cls._tmp_base, "pgdata")
-        cls._sock_dir = os.path.join(cls._tmp_base, "sock")
-        cls._log_file = os.path.join(cls._tmp_base, "postgres.log")
-        os.makedirs(cls._sock_dir, exist_ok=True)
+        initdb_bin, pg_ctl_bin = cls._resolve_pg_binaries()
+        if initdb_bin and pg_ctl_bin:
+            cls._pg_ctl = pg_ctl_bin
+            cls._pgdata = os.path.join(cls._tmp_base, "pgdata")
+            cls._sock_dir = os.path.join(cls._tmp_base, "sock")
+            cls._log_file = os.path.join(cls._tmp_base, "postgres.log")
+            os.makedirs(cls._sock_dir, exist_ok=True)
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
 
-        subprocess.run(
-            [initdb_bin, "-D", cls._pgdata, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--no-locale"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        subprocess.run(
-            [pg_ctl_bin, "-D", cls._pgdata, "-l", cls._log_file, "-o", f"-k {cls._sock_dir} -h '' -p {port} -F", "-w", "start"],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        cls._dsn = f"postgresql://postgres:@/postgres?host={cls._sock_dir}&port={port}"
+            subprocess.run(
+                [initdb_bin, "-D", cls._pgdata, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--no-locale"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            subprocess.run(
+                [pg_ctl_bin, "-D", cls._pgdata, "-l", cls._log_file, "-o", f"-k {cls._sock_dir} -h '' -p {port} -F", "-w", "start"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            cls._dsn = f"postgresql://postgres:@/postgres?host={cls._sock_dir}&port={port}"
+        else:
+            try:
+                import pgserver
+                cls._pgdata = os.path.join(cls._tmp_base, "pgserver_data")
+                cls._pgserver_handle = pgserver.get_server(cls._pgdata, cleanup_mode="delete")
+                info = cls._pgserver_handle.get_postmaster_info()
+                cls._dsn = f"postgresql://postgres:@/postgres?host={info.socket_dir}&port={info.port}"
+            except Exception as exc:
+                raise unittest.SkipTest(f"Local PostgreSQL binaries and pgserver unavailable: {exc}")
 
         cls._reset_pg_pool()
         server.DATABASE_URL = cls._dsn
@@ -4188,6 +4354,7 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
 
     def setUp(self):
         self._reset_pg_pool()
+        server.rate_limiter.buckets.clear()
         server.DATABASE_URL = self._dsn
         server.ENVIRONMENT = "production"
         conn = server.get_db()
@@ -4198,6 +4365,10 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
+
+    def _nearby(self, token=None, body=None, cursor="", limit=None):
+        payload = _nearby_body(cursor, limit) if body is None else body
+        return self._request(NEARBY_ENDPOINT, method="POST", token=token, body=payload)
 
     def _request(self, path, method="GET", token=None, body=None):
         data_bytes = None
@@ -4231,20 +4402,21 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         conn = server.get_db()
         try:
             rows = [
-                ("pg_p_personal", UID_AUTHOR, "North City Community", "foryou", "", "", "", "", "2026-06-01T12:00:01Z"),
-                ("pg_p_nearby", UID_AUTHOR, "Supaul", "nearby", "", "", "", "", "2026-06-01T12:00:02Z"),
-                ("pg_p_pers_cls", UID_AUTHOR, "Bengaluru", "foryou", "", "", "", "cls_pg_pers_ok", "2026-06-01T12:00:03Z"),
-                ("pg_c_primary", UID_AUTHOR, "Bengaluru", "community", COMM_PUBLIC, "", "", "", "2026-06-01T12:00:04Z"),
-                ("pg_c_drop", UID_AUTHOR, "Bengaluru", "nearby", "", "", "drop_pg_1", "", "2026-06-01T12:00:05Z"),
-                ("pg_c_circle", UID_AUTHOR, "Bengaluru", " Community ", "", "", "", "", "2026-06-01T12:00:06Z"),
-                ("pg_c_cls", UID_AUTHOR, "Bengaluru", "nearby", "", "", "", "cls_pg_comm", "2026-06-01T12:00:07Z"),
-                ("pg_c_persp", UID_AUTHOR, "Bengaluru", "foryou", "", "", "", "cls_pg_pers_ok", "2026-06-01T12:00:08Z"),
+                ("pg_p_personal", UID_AUTHOR, "North City Community", "foryou", "", "", "", "", 28.6139, 77.2090, "2026-06-01T12:00:01Z"),
+                ("pg_p_nearby", UID_AUTHOR, "Supaul", "nearby", "", "", "", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:02Z"),
+                ("pg_p_pers_cls", UID_AUTHOR, "Bengaluru", "foryou", "", "", "", "cls_pg_pers_ok", None, None, "2026-06-01T12:00:03Z"),
+                ("pg_c_primary", UID_AUTHOR, "Bengaluru", "community", COMM_PUBLIC, "", "", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:04Z"),
+                ("pg_c_context", UID_AUTHOR, "Bengaluru", "nearby", "", COMM_PUBLIC, "", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:04.5Z"),
+                ("pg_c_drop", UID_AUTHOR, "Bengaluru", "nearby", "", "", "drop_pg_1", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:05Z"),
+                ("pg_c_circle", UID_AUTHOR, "Bengaluru", " Community ", "", "", "", "", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:06Z"),
+                ("pg_c_cls", UID_AUTHOR, "Bengaluru", "nearby", "", "", "", "cls_pg_comm", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:07Z"),
+                ("pg_c_persp", UID_AUTHOR, "Bengaluru", "foryou", "", "", "", "cls_pg_pers_ok", NEARBY_LAT, NEARBY_LON, "2026-06-01T12:00:08Z"),
             ]
-            for pid, uid, campus, circle, pc, cc, did, clsid, ts in rows:
+            for pid, uid, campus, circle, pc, cc, did, clsid, lat, lon, ts in rows:
                 conn.execute(
-                    "INSERT INTO posts (id, user_id, author_name, author_handle, campus, main_img, pip_img, caption, circle, location_city, is_private, primary_community_id, context_community_id, drop_id, cluster_id, moderation_status, created_at) "
-                    "VALUES (?, ?, 'Author', 'sep_author', ?, '/uploads/m.png', '/uploads/p.png', ?, ?, ?, 0, ?, ?, ?, ?, 'active', ?)",
-                    (pid, uid, campus, pid, circle, campus, pc, cc, did, clsid, ts),
+                    "INSERT INTO posts (id, user_id, author_name, author_handle, campus, main_img, pip_img, caption, circle, location_city, location_lat, location_lon, is_private, primary_community_id, context_community_id, drop_id, cluster_id, moderation_status, created_at) "
+                    "VALUES (?, ?, 'Author', 'sep_author', ?, '/uploads/m.png', '/uploads/p.png', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'active', ?)",
+                    (pid, uid, campus, pid, circle, campus, lat, lon, pc, cc, did, clsid, ts),
                 )
             conn.execute(
                 "INSERT INTO moment_clusters (id, cluster_type, originating_context, originator_moment_id, originator_user_id, community_id, drop_id, visibility, status, created_at, updated_at) "
@@ -4269,9 +4441,10 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         self.assertEqual(st_all, 200, res_all)
         self.assertEqual({m["id"] for m in res_all["feed"]}, {"pg_p_personal", "pg_p_nearby", "pg_p_pers_cls"})
 
-        st_near, res_near = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        st_near, res_near = self._nearby(token=TOKEN_VIEWER)
         self.assertEqual(st_near, 200, res_near)
         self.assertEqual({m["id"] for m in res_near["feed"]}, {"pg_p_nearby"})
+        self.assertEqual(res_near["nearby_scope"], "radius")
 
         st_pub, res_pub = self._request("/api/community/public-feed?view=moments", token=TOKEN_VIEWER)
         self.assertEqual(st_pub, 200, res_pub)
