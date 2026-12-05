@@ -883,6 +883,9 @@ function sliceBetween(startMarker, endMarker) {
 }
 
 const HELPERS = sliceBetween('function _feedApiCircle(circle) {', 'async function loadFeedMoments(circle, isRefresh) {');
+const FORMAT_FEED_CARD_TIME = sliceBetween('function formatFeedCardTime(createdStr) {', 'window.formatFeedCardTime = formatFeedCardTime;');
+const PUBLISH_GEO_HELPERS = sliceBetween('function _publishGeoFields() {', '// COUNT-FREE COLLECTIVE REACTIONS');
+const COLLECTIVE_REACTION_PILL = sliceBetween('function collectiveReactionPillHtml(reactionUsers, reactionEmojis, myReaction) {', 'window.collectiveReactionPillHtml = collectiveReactionPillHtml;');
 const LOAD_FEED = sliceBetween('async function loadFeedMoments(circle, isRefresh) {', 'function formatPostTime(createdStr) {');
 const RENDER = sliceBetween('function renderFeedCards(moments, container, options) {', 'function attachCardInteractions(card, momentData) {');
 const SETUP_SCROLL = sliceBetween('function setupFeedInfiniteScroll(container, circle) {', 'async function loadMoreFeedMoments(circle) {');
@@ -1176,6 +1179,7 @@ function makeSandbox(initialCircle, opts) {
   const commonPrefix = [
     'var window = env.window;',
     'var document = env.document;',
+    'var navigator = env.navigator;',
     'var localStorage = env.localStorage;',
     'var sessionStorage = env.sessionStorage;',
     'var apiRequest = env.apiRequest;',
@@ -1185,6 +1189,9 @@ function makeSandbox(initialCircle, opts) {
     'var escapeHtml = env.escapeHtml;',
     'var jsAttr = env.jsAttr;',
     'var formatTimeAgoClean = env.formatTimeAgoClean;',
+    FORMAT_FEED_CARD_TIME,
+    PUBLISH_GEO_HELPERS,
+    COLLECTIVE_REACTION_PILL,
     'var updateAllMomentTimestamps = env.updateAllMomentTimestamps;',
     'var attachCardInteractions = env.attachCardInteractions;',
     'var switchScreen = env.switchScreen;',
@@ -1286,6 +1293,7 @@ function makeSandbox(initialCircle, opts) {
     : [
         'var window = env.window;',
         'var document = env.document;',
+        'var navigator = env.navigator;',
         'var localStorage = env.localStorage;',
         'var sessionStorage = env.sessionStorage;',
         'var apiRequest = env.apiRequest;',
@@ -1297,6 +1305,8 @@ function makeSandbox(initialCircle, opts) {
         'var escapeHtml = env.escapeHtml;',
         'var jsAttr = env.jsAttr;',
         'var formatTimeAgoClean = env.formatTimeAgoClean;',
+        FORMAT_FEED_CARD_TIME,
+        COLLECTIVE_REACTION_PILL,
         'var updateAllMomentTimestamps = env.updateAllMomentTimestamps;',
         'var attachCardInteractions = env.attachCardInteractions;',
         'var switchScreenView = env.switchScreenView;',
@@ -1387,11 +1397,30 @@ function makeSandbox(initialCircle, opts) {
     const cNearby = sNearby.doc.getElementById('nearbyMomentsContainer');
     sNearby.renderFeedCards(personalSamplePosts, cNearby, { append: false, circle: 'nearby' });
 
+    const cNearbyLabelled = sNearby.doc.createElement('div');
+    sNearby.renderFeedCards([{
+      id: 'p_nearby_labelled',
+      author_handle: 'dan',
+      campus: 'North City Community',
+      location_city: 'Bengaluru',
+      location_label: 'Bengaluru · Within 1 km',
+      caption: 'Geographic fix',
+      main_img: 'a.jpg',
+      pip_img: 'b.jpg'
+    }], cNearbyLabelled, { append: false, circle: 'nearby' });
+
+    const sLegacy = makeSandbox('campus');
+    const cLegacy = sLegacy.doc.createElement('div');
+    sLegacy.renderFeedCards(personalSamplePosts, cLegacy);
+
     out.scenarioA = {
       ids: c.children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
       htmls: c.children.map(n => n.innerHTML),
       nearbyIds: cNearby.children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
-      nearbyHtmls: cNearby.children.map(n => n.innerHTML)
+      nearbyHtmls: cNearby.children.map(n => n.innerHTML),
+      nearbyLabelledHtml: cNearbyLabelled.children.map(n => n.innerHTML),
+      legacyIds: cLegacy.children.map(n => n.dataset && n.dataset.postId).filter(Boolean),
+      legacyHtmls: cLegacy.children.map(n => n.innerHTML)
     };
   }
 
@@ -1879,9 +1908,12 @@ function makeSandbox(initialCircle, opts) {
     const h1bCache = JSON.parse(h1b.s.storage.getItem('kandid_feed_cache_foryou') || 'null');
     const h1bMomentCacheKeys = Object.keys(h1b.s.state.momentCache || {});
 
+    const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve));
+
     // H2: NEARBY active loadNearbyScreen — Alice in flight -> logoutUser() -> switch to Bob -> Alice resolves late
     const h2 = makeDeferredEnv('nearby', 'u_alice', 'tok_alice');
     const pAliceNb = h2.s.loadNearbyScreen();
+    await flushMicrotasks();
     h2.s.logoutUser();
     h2.s.state.currentUser = { id: 'u_bob' };
     h2.s.state.token = 'tok_bob';
@@ -1899,6 +1931,7 @@ function makeSandbox(initialCircle, opts) {
     const h3 = makeDeferredEnv('nearby', 'u_alice', 'tok_alice', { useFirstNearby: true });
     h3.s.storage.setItem('kandid_location_status', 'granted');
     const pAliceNbFirst = h3.s.loadNearbyScreen();
+    await flushMicrotasks();
     h3.s.logoutUser();
     h3.s.state.currentUser = { id: 'u_bob' };
     h3.s.state.token = 'tok_bob';
@@ -1911,7 +1944,6 @@ function makeSandbox(initialCircle, opts) {
     const h3MomentCacheKeys = Object.keys(h3.s.state.momentCache || {});
 
     // H4: Anonymous -> in-page Auth transitions (submitUserLogin, handleGoogleCredentialResponse, submitFinalOnboarding, submitResetPassword, checkOnboarding, switchUserAccount)
-    const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve));
 
     async function runAuthTransitionCheck(triggerFn) {
       const ha = makeDeferredEnv('foryou', null, null);
@@ -2083,6 +2115,7 @@ function makeSandbox(initialCircle, opts) {
 
     const hscr = makeDeferredEnv('nearby', 'u_alice', 'tok_alice');
     const pNbBeforeLeave = hscr.s.loadNearbyScreen();
+    await flushMicrotasks();
     hscr.s.switchScreenView('you');
     hscr.pending[0].resolve({
       success: true,
@@ -3279,13 +3312,19 @@ function makeSandbox(initialCircle, opts) {
     }
     await Promise.all([pRnL1, pRnOnb]);
     mRetryNearby.s.selectSubTab('nearby');
-    await flushMicrotasks();
+    for (let i = 0; i < 10; i++) {
+      await flushMicrotasks();
+      for (const p of mRetryNearby.pending) {
+        if (!p._resolved) {
+          p._resolved = true;
+          p.resolve({ success: true, feed: [] });
+        }
+      }
+    }
     const pendingBeforeRetryNearby = mRetryNearby.pending.length;
     const pRnRetry = mRetryNearby.s.checkOnboarding();
     await flushMicrotasks();
     resolveUrl(mRetryNearby.pending, '/api/auth/me', { success: true, user: { id: 'u_alice', name: 'Alice Retry Nearby' } });
-    await flushMicrotasks();
-    const callsAfterRetryNearby = mRetryNearby.pending.slice(pendingBeforeRetryNearby).map(p => p.url);
     for (let i = 0; i < 40; i++) {
       await flushMicrotasks();
       let didWork = false;
@@ -3293,8 +3332,8 @@ function makeSandbox(initialCircle, opts) {
         if (p._resolved) continue;
         p._resolved = true;
         didWork = true;
-        if (p.url.indexOf('/api/feed?circle=nearby') === 0) {
-          p.resolve({ success: true, feed: [{ id: 'nearby_retry_1', location_city: 'Delhi', main_img: 'n.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
+        if (p.url === '/api/nearby/feed' || p.url.indexOf('/api/feed?circle=nearby') === 0) {
+          p.resolve({ success: true, feed: [{ id: 'nearby_retry_1', location_city: 'Delhi', location_label: 'Delhi · Within 1 km', main_img: 'n.jpg', pip_img: 'p.jpg' }], next_cursor: '', has_more: false });
         } else if (p.url === '/api/me') {
           p.resolve({ success: true, user: { id: 'u_alice', name: 'Alice Retry Nearby' } });
         } else {
@@ -3305,8 +3344,9 @@ function makeSandbox(initialCircle, opts) {
     }
     await pRnRetry;
     await flushMicrotasks();
+    const callsAfterRetryNearby = mRetryNearby.pending.slice(pendingBeforeRetryNearby).map(p => p.url);
     const retryNearbyOutcome = {
-      nearbyDispatched: callsAfterRetryNearby.some(u => u.indexOf('/api/feed?circle=nearby') === 0),
+      nearbyDispatched: callsAfterRetryNearby.some(u => u === '/api/nearby/feed' || u.indexOf('/api/feed?circle=nearby') === 0),
       noForYouReload: !callsAfterRetryNearby.some(u => u.indexOf('/api/feed?circle=all') === 0),
       notifChatYouDispatched:
         mRetryNearby.s.followOnCalls.includes('notifications') &&
@@ -3762,13 +3802,28 @@ function makeSandbox(initialCircle, opts) {
 class FeedCommunitySeparationFrontendTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        proc = subprocess.run(
-            ["node", "-e", FRONTEND_NODE_SCRIPT],
-            cwd=PROJECT_DIR,
-            capture_output=True,
-            text=True,
-            timeout=60,
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".js",
+            prefix="kandid_feed_sep_harness_",
+            encoding="utf-8",
+            delete=False,
         )
+        try:
+            tmp.write(FRONTEND_NODE_SCRIPT)
+            tmp.close()
+            proc = subprocess.run(
+                ["node", tmp.name],
+                cwd=PROJECT_DIR,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
         if proc.returncode != 0:
             raise AssertionError("Frontend Node VM harness failed:\n" + proc.stderr + "\n" + proc.stdout)
         cls.res = json.loads(proc.stdout)
@@ -3789,9 +3844,22 @@ class FeedCommunitySeparationFrontendTest(unittest.TestCase):
             self.assertNotIn("openCampusPage", html)
             self.assertNotIn("Open Community Page", html)
             self.assertNotIn("NORTH CITY COMMUNITY", html)
-        self.assertIn("AROUND YOU", a["nearbyHtmls"][0])
-        self.assertIn("INDIRANAGAR, BENGALURU", a["nearbyHtmls"][1])
-        self.assertIn("NORTH CITY UNIVERSITY", a["nearbyHtmls"][2])
+            self.assertNotIn("NORTH CITY UNIVERSITY", html)
+            self.assertNotIn("INDIRANAGAR, BENGALURU", html)
+        self.assertEqual(len(a["nearbyLabelledHtml"]), 1)
+        self.assertIn("Bengaluru · Within 1 km", a["nearbyLabelledHtml"][0])
+        self.assertNotIn("openCampusPage", a["nearbyLabelledHtml"][0])
+        self.assertNotIn("Open Community Page", a["nearbyLabelledHtml"][0])
+        self.assertNotIn("NORTH CITY COMMUNITY", a["nearbyLabelledHtml"][0])
+
+        self.assertEqual(a["legacyIds"], ["p_placeholder", "p_city_plus_campus", "p_coincide_comm_name"])
+        for html in a["legacyHtmls"]:
+            self.assertNotIn("openCampusPage", html)
+            self.assertNotIn("Open Community Page", html)
+            self.assertNotIn("NORTH CITY COMMUNITY", html)
+        self.assertIn("AROUND YOU", a["legacyHtmls"][0])
+        self.assertIn("INDIRANAGAR, BENGALURU", a["legacyHtmls"][1])
+        self.assertIn("NORTH CITY UNIVERSITY", a["legacyHtmls"][2])
 
     def test_11_frontend_community_and_live_pulse_keep_navigation(self):
         d = self.res["scenarioD"]

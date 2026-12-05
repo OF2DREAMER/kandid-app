@@ -3815,30 +3815,50 @@ def _pg_index_validity(cursor, table_name, index_name):
 
 
 def _backfill_posts_geo_sqlite(cursor, limit=None):
-    """Bounded legacy location_coords -> (location_lat, location_lon) backfill for SQLite."""
+    """Bounded legacy location_coords -> (location_lat, location_lon) backfill for SQLite.
+
+    Examines at most ``limit`` rows (default 500) where projected numeric
+    coordinates are still missing and ``location_geo_status != 'unparseable'``.
+    Rows with malformed/unparseable ``location_coords`` keep their original
+    ``location_coords`` untouched and ``location_lat``/``location_lon`` NULL,
+    while recording ``location_geo_status = 'unparseable'`` so early malformed
+    rows cannot starve later valid rows across startups. If ``location_coords``
+    is later repaired out-of-band, resetting ``location_geo_status = ''`` makes
+    the row eligible again.
+    """
     batch_limit = int(NEARBY_GEO_BACKFILL_STARTUP_LIMIT if limit is None else limit)
     if batch_limit <= 0:
-        return {"examined": 0, "updated": 0}
+        return {"examined": 0, "updated": 0, "unparseable": 0}
     cursor.execute(
         "SELECT id, location_coords FROM posts "
         "WHERE (location_lat IS NULL OR location_lon IS NULL) "
         "  AND location_coords IS NOT NULL AND location_coords != '' "
+        "  AND (location_geo_status IS NULL OR location_geo_status != 'unparseable') "
         "ORDER BY id ASC LIMIT ?",
         (batch_limit,),
     )
     rows = cursor.fetchall()
     updates = []
+    invalid_ids = []
     for row in rows:
         parsed = nearby_geo.coords_from_text(row[1])
         if parsed:
             updates.append((parsed[0], parsed[1], row[0]))
+        else:
+            invalid_ids.append((row[0],))
     if updates:
         cursor.executemany(
-            "UPDATE posts SET location_lat = ?, location_lon = ? "
+            "UPDATE posts SET location_lat = ?, location_lon = ?, location_geo_status = 'backfilled' "
             "WHERE id = ? AND (location_lat IS NULL OR location_lon IS NULL)",
             updates,
         )
-    return {"examined": len(rows), "updated": len(updates)}
+    if invalid_ids:
+        cursor.executemany(
+            "UPDATE posts SET location_geo_status = 'unparseable' "
+            "WHERE id = ? AND (location_lat IS NULL OR location_lon IS NULL)",
+            invalid_ids,
+        )
+    return {"examined": len(rows), "updated": len(updates), "unparseable": len(invalid_ids)}
 
 
 def _backfill_posts_geo_pg(dsn, limit=None, chunk_size=None, per_chunk_hook=None):
@@ -3849,15 +3869,22 @@ def _backfill_posts_geo_pg(dsn, limit=None, chunk_size=None, per_chunk_hook=None
     concurrent app workers neither block nor duplicate work, and bounds total
     work per invocation to ``limit`` examined rows. Works identically with both
     existing ``REAL`` and new ``DOUBLE PRECISION`` columns.
+
+    Malformed ``location_coords`` rows retain their original ``location_coords``
+    value and NULL numeric coordinates while receiving
+    ``location_geo_status = 'unparseable'`` inside their chunk commit, preventing
+    repeated re-selection and starvation of later valid rows while preserving
+    atomic rollback/retry if a chunk fails before commit.
     """
     remaining_budget = int(NEARBY_GEO_BACKFILL_STARTUP_LIMIT if limit is None else limit)
     if remaining_budget <= 0:
-        return {"examined": 0, "updated": 0, "chunks": 0}
+        return {"examined": 0, "updated": 0, "unparseable": 0, "chunks": 0}
     step_size = max(1, int(NEARBY_GEO_BACKFILL_CHUNK_SIZE if chunk_size is None else chunk_size))
     secure_dsn = _ensure_secure_sslmode(dsn)
     raw_conn = _create_raw_postgres_connection(secure_dsn)
     examined = 0
     updated = 0
+    unparseable = 0
     chunks = 0
     last_id = ""
     try:
@@ -3871,6 +3898,7 @@ def _backfill_posts_geo_pg(dsn, limit=None, chunk_size=None, per_chunk_hook=None
                     "FROM posts "
                     "WHERE (location_lat IS NULL OR location_lon IS NULL) "
                     "  AND location_coords IS NOT NULL AND location_coords != '' "
+                    "  AND COALESCE(location_geo_status, '') != 'unparseable' "
                     "  AND id > %s "
                     "ORDER BY id ASC "
                     "LIMIT %s "
@@ -3885,17 +3913,27 @@ def _backfill_posts_geo_pg(dsn, limit=None, chunk_size=None, per_chunk_hook=None
                 examined += len(rows)
                 remaining_budget -= len(rows)
                 updates = []
+                invalid_ids = []
                 for row in rows:
                     parsed = nearby_geo.coords_from_text(row[1])
                     if parsed:
                         updates.append((parsed[0], parsed[1], row[0]))
+                    else:
+                        invalid_ids.append((row[0],))
                 if updates:
                     cur.executemany(
-                        "UPDATE posts SET location_lat = %s, location_lon = %s "
+                        "UPDATE posts SET location_lat = %s, location_lon = %s, location_geo_status = 'backfilled' "
                         "WHERE id = %s AND (location_lat IS NULL OR location_lon IS NULL)",
                         updates,
                     )
                     updated += len(updates)
+                if invalid_ids:
+                    cur.executemany(
+                        "UPDATE posts SET location_geo_status = 'unparseable' "
+                        "WHERE id = %s AND (location_lat IS NULL OR location_lon IS NULL)",
+                        invalid_ids,
+                    )
+                    unparseable += len(invalid_ids)
                 if per_chunk_hook is not None:
                     per_chunk_hook(chunks + 1, rows, updates, raw_conn)
                 raw_conn.commit()
@@ -3918,7 +3956,7 @@ def _backfill_posts_geo_pg(dsn, limit=None, chunk_size=None, per_chunk_hook=None
             raw_conn.close()
         except Exception:
             pass
-    return {"examined": examined, "updated": updated, "chunks": chunks}
+    return {"examined": examined, "updated": updated, "unparseable": unparseable, "chunks": chunks}
 
 
 def init_db():
@@ -4483,6 +4521,7 @@ def _init_db_schema(conn, cursor, is_pg):
     geo_col_def = "DOUBLE PRECISION DEFAULT NULL" if is_pg else "REAL DEFAULT NULL"
     for col in ("location_lat", "location_lon", "location_accuracy"):
         _ensure_column(cursor, is_pg, posts_cols, "posts", col, geo_col_def, catch=BaseException)
+    _ensure_column(cursor, is_pg, posts_cols, "posts", "location_geo_status", "TEXT DEFAULT ''", catch=BaseException)
     if is_pg:
         geo_idx_valid = _pg_index_validity(cursor, "posts", "idx_posts_geo")
         if geo_idx_valid is False:

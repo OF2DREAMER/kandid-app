@@ -1260,7 +1260,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         conn = server.get_db()
         try:
             good = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'p_backfill_ok'").fetchone()
-            bad = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'p_backfill_bad'").fetchone()
+            bad = conn.execute("SELECT location_lat, location_lon, location_coords, location_geo_status FROM posts WHERE id = 'p_backfill_bad'").fetchone()
             total = conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
             columns = [row[1] for row in conn.execute("PRAGMA table_info(posts)").fetchall()]
         finally:
@@ -1269,8 +1269,48 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertAlmostEqual(good[1], 77.5950)
         self.assertIsNone(bad[0])
         self.assertIsNone(bad[1])
+        self.assertEqual(bad[2], "not-a-coordinate")
+        self.assertEqual(bad[3], "unparseable")
         self.assertEqual(total, 2)
         self.assertEqual(columns.count("location_lat"), 1)
+        self.assertEqual(columns.count("location_geo_status"), 1)
+
+    def test_29b_sqlite_bounded_backfill_prevents_malformed_starvation(self):
+        conn = server.get_db()
+        try:
+            for idx in range(600):
+                pid = f"sq_bad_{idx:04d}"
+                _seed(conn, pid, coords=None, created_at=_ts(idx % 60))
+                conn.execute("UPDATE posts SET location_coords = 'not-a-coord' WHERE id = ?", (pid,))
+            for idx in range(60):
+                pid = f"sq_ok_{idx:04d}"
+                _seed(conn, pid, coords=None, created_at=_ts(idx % 60))
+                conn.execute("UPDATE posts SET location_coords = '12.972000,77.595000' WHERE id = ?", (pid,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Pass 1 handles the first 500 early malformed rows and marks them unparseable without inventing coords.
+        server.init_db()
+        conn = server.get_db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE location_geo_status = 'unparseable'").fetchone()[0], 500)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE id LIKE 'sq_ok_%' AND location_lat IS NOT NULL").fetchone()[0], 0)
+        finally:
+            conn.close()
+
+        # Pass 2 skips the first 500 unparseable rows, processes remaining 100 invalid + all 60 valid rows.
+        server.init_db()
+        conn = server.get_db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE location_geo_status = 'unparseable'").fetchone()[0], 600)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE id LIKE 'sq_ok_%' AND location_lat IS NOT NULL AND location_lon IS NOT NULL").fetchone()[0], 60)
+            sample_bad = conn.execute("SELECT location_lat, location_lon, location_coords FROM posts WHERE id = 'sq_bad_0000'").fetchone()
+            self.assertIsNone(sample_bad[0])
+            self.assertIsNone(sample_bad[1])
+            self.assertEqual(sample_bad[2], "not-a-coord")
+        finally:
+            conn.close()
 
 
 class NearbyGeographicFeedPostgresTest(unittest.TestCase):
@@ -1283,6 +1323,7 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
     _pg_ctl = None
     _pgserver_handle = None
     _dsn = None
+    _target_host = None
     _orig_state = None
     _orig_trusted_proxy = None
     _httpd = None
@@ -1409,6 +1450,7 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
                 text=True,
             )
             cls._dsn = f"postgresql://postgres:@/postgres?host={cls._sock_dir}&port={port}"
+            cls._target_host = cls._sock_dir
         else:
             try:
                 import pgserver
@@ -1416,6 +1458,7 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
                 cls._pgserver_handle = pgserver.get_server(cls._pgdata, cleanup_mode="delete")
                 info = cls._pgserver_handle.get_postmaster_info()
                 cls._dsn = f"postgresql://postgres:@/postgres?host={info.socket_dir}&port={info.port}"
+                cls._target_host = info.socket_dir
             except Exception as exc:
                 raise unittest.SkipTest(f"Local PostgreSQL binaries and pgserver unavailable: {exc}")
 
@@ -1881,10 +1924,13 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
         finally:
             conn.close()
 
-        # Pass 2 finishes remaining 50 valid rows + 2 partials, skips 3 malformed & leaves no-coord partial and complete intact.
+        # Pass 2 finishes remaining 50 valid rows + 2 partials, skips/marks 3 malformed & leaves no-coord partial and complete intact.
         stats2 = server._backfill_posts_geo_pg(self._dsn)
         self.assertEqual(stats2["examined"], 55)
         self.assertEqual(stats2["updated"], 52)
+        self.assertEqual(stats2["unparseable"], 3)
+        stats3 = server._backfill_posts_geo_pg(self._dsn)
+        self.assertEqual(stats3, {"examined": 0, "updated": 0, "unparseable": 0, "chunks": 0})
         conn = server.get_db()
         try:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE id LIKE 'pg_cap_%' AND location_lat IS NOT NULL AND location_lon IS NOT NULL").fetchone()[0], 550)
@@ -1892,7 +1938,7 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             p_lon = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zpart_lon'").fetchone()
             p_nc = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zpart_nocoord'").fetchone()
             p_cmp = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zcomplete'").fetchone()
-            p_mal = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_zmal_0'").fetchone()
+            p_mal = conn.execute("SELECT location_lat, location_lon, location_coords, location_geo_status FROM posts WHERE id = 'pg_zmal_0'").fetchone()
             self.assertAlmostEqual(p_lat[0], 12.9725, places=6)
             self.assertAlmostEqual(p_lat[1], 77.5955, places=6)
             self.assertAlmostEqual(p_lon[0], 12.9726, places=6)
@@ -1903,6 +1949,8 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             self.assertAlmostEqual(p_cmp[1], 20.2222, places=6)
             self.assertIsNone(p_mal[0])
             self.assertIsNone(p_mal[1])
+            self.assertEqual(p_mal[2], "not-coords")
+            self.assertEqual(p_mal[3], "unparseable")
         finally:
             conn.close()
 
@@ -2014,13 +2062,19 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
         self.assertIn("sslmode=require", secured)
 
         p_no_confirm = subprocess.run(
-            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply"],
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--target-host", self._target_host, "--apply"],
             env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(p_no_confirm.returncode, 2)
 
+        p_no_host = subprocess.run(
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_no_host.returncode, 2)
+
         p_mismatch = subprocess.run(
-            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "wrong_db_name", "--verify-only"],
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "wrong_db_name", "--target-host", self._target_host, "--verify-only"],
             env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(p_mismatch.returncode, 1)
@@ -2035,7 +2089,8 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
                     "ALTER TABLE posts "
                     "DROP COLUMN IF EXISTS location_lat, "
                     "DROP COLUMN IF EXISTS location_lon, "
-                    "DROP COLUMN IF EXISTS location_accuracy"
+                    "DROP COLUMN IF EXISTS location_accuracy, "
+                    "DROP COLUMN IF EXISTS location_geo_status"
                 )
                 for idx in range(1200):
                     cur.execute(
@@ -2085,7 +2140,7 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
         try:
             time.sleep(0.02)
             p_apply = subprocess.run(
-                [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+                [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--target-host", self._target_host, "--apply", "--confirm-apply"],
                 env=env, capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_apply.returncode, 0, p_apply.stdout + p_apply.stderr)
@@ -2102,7 +2157,7 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
 
         # Re-running migration is idempotent (already_valid_noop).
         p_reapply = subprocess.run(
-            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--target-host", self._target_host, "--apply", "--confirm-apply"],
             env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(p_reapply.returncode, 0, p_reapply.stdout + p_reapply.stderr)
@@ -2136,7 +2191,7 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
         self.assertEqual(p_still_invalid.returncode, 1)
 
         p_recover = subprocess.run(
-            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--target-host", self._target_host, "--apply", "--confirm-apply"],
             env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(p_recover.returncode, 0, p_recover.stdout + p_recover.stderr)
@@ -2205,11 +2260,281 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             [],
         )
         p_rebuild = subprocess.run(
-            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--apply", "--confirm-apply"],
+            [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--target-host", self._target_host, "--apply", "--confirm-apply"],
             env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(p_rebuild.returncode, 0, p_rebuild.stdout + p_rebuild.stderr)
         self.assertTrue(json.loads(p_rebuild.stdout)["index_valid"])
+
+    def test_08_postgres_backfill_starvation_recovery_concurrent_and_interrupted(self):
+        # 1. Seed 600 malformed early rows (> 500 budget) lexically BEFORE 120 valid rows + 1 partial malformed + 1 already-valid row.
+        conn = server.get_db()
+        try:
+            malformed_samples = ("not-coords", "999,999", "12.97", "nan,77.59")
+            for idx in range(600):
+                pid = f"pg_a_bad_{idx:04d}"
+                _seed(conn, pid, coords=None, created_at=_ts(idx % 60))
+                conn.execute(
+                    "UPDATE posts SET location_coords = ? WHERE id = ?",
+                    (malformed_samples[idx % len(malformed_samples)], pid),
+                )
+            _seed(conn, "pg_b_bad_part", coords=None, created_at=_ts(5))
+            conn.execute(
+                "UPDATE posts SET location_coords = 'invalid-partial', location_lat = 12.9711, location_lon = NULL WHERE id = 'pg_b_bad_part'"
+            )
+            for idx in range(120):
+                pid = f"pg_c_ok_{idx:04d}"
+                _seed(conn, pid, coords=None, created_at=_ts(idx % 60))
+                conn.execute(
+                    "UPDATE posts SET location_coords = ? WHERE id = ?",
+                    (f"{12.9716 + (idx % 10) * 0.0001:.6f},{77.5946 + (idx % 10) * 0.0001:.6f}", pid),
+                )
+            _seed(conn, "pg_d_existing", coords=(10.2222, 20.3333), created_at=_ts(10))
+            conn.execute("UPDATE posts SET location_coords = '12.9800,77.6000' WHERE id = 'pg_d_existing'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Startup/Pass 1: bounded 500-row budget marks first 500 early malformed rows unparseable without inventing or erasing data.
+        s1 = server._backfill_posts_geo_pg(self._dsn)
+        self.assertEqual(s1, {"examined": 500, "updated": 0, "unparseable": 500, "chunks": 5})
+
+        conn = server.get_db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE location_geo_status = 'unparseable'").fetchone()[0], 500)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE id LIKE 'pg_c_ok_%' AND location_lat IS NOT NULL").fetchone()[0], 0)
+            row0 = conn.execute("SELECT location_lat, location_lon, location_coords, location_geo_status FROM posts WHERE id = 'pg_a_bad_0000'").fetchone()
+            self.assertIsNone(row0[0])
+            self.assertIsNone(row0[1])
+            self.assertEqual(row0[2], "not-coords")
+            self.assertEqual(row0[3], "unparseable")
+        finally:
+            conn.close()
+
+        # Pass 2: skips first 500, processes remaining 101 malformed + all 120 later valid rows in chunks of 100.
+        s2 = server._backfill_posts_geo_pg(self._dsn)
+        self.assertEqual(s2, {"examined": 221, "updated": 120, "unparseable": 101, "chunks": 3})
+
+        # Pass 3: completely converged no-op.
+        s3 = server._backfill_posts_geo_pg(self._dsn)
+        self.assertEqual(s3, {"examined": 0, "updated": 0, "unparseable": 0, "chunks": 0})
+
+        conn = server.get_db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE id LIKE 'pg_c_ok_%' AND location_lat IS NOT NULL AND location_lon IS NOT NULL").fetchone()[0], 120)
+            b_part = conn.execute("SELECT location_lat, location_lon, location_coords, location_geo_status FROM posts WHERE id = 'pg_b_bad_part'").fetchone()
+            self.assertAlmostEqual(b_part[0], 12.9711, places=6)
+            self.assertIsNone(b_part[1])
+            self.assertEqual(b_part[2], "invalid-partial")
+            self.assertEqual(b_part[3], "unparseable")
+            d_ex = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'pg_d_existing'").fetchone()
+            self.assertAlmostEqual(d_ex[0], 10.2222, places=6)
+            self.assertAlmostEqual(d_ex[1], 20.3333, places=6)
+        finally:
+            conn.close()
+
+        # 2. Interrupted chunk rollback + retry + 3 concurrent SKIP LOCKED workers over mixed malformed & valid rows.
+        conn = server.get_db()
+        try:
+            conn.execute("DELETE FROM posts")
+            for idx in range(180):
+                pid = f"pg_mix_bad_{idx:04d}"
+                _seed(conn, pid, coords=None, created_at=_ts(idx % 60))
+                conn.execute("UPDATE posts SET location_coords = 'bad-coord' WHERE id = ?", (pid,))
+            for idx in range(120):
+                pid = f"pg_mix_ok_{idx:04d}"
+                _seed(conn, pid, coords=None, created_at=_ts(idx % 60))
+                conn.execute("UPDATE posts SET location_coords = '12.972012,77.595034' WHERE id = ?", (pid,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        def fail_chunk_2(chunk_num, rows, updates, raw_conn):
+            if chunk_num == 2:
+                raise RuntimeError("simulated interruption on chunk 2")
+
+        with self.assertRaises(RuntimeError):
+            server._backfill_posts_geo_pg(self._dsn, limit=300, chunk_size=100, per_chunk_hook=fail_chunk_2)
+
+        conn = server.get_db()
+        try:
+            # Chunk 1 marked 100 malformed rows atomically; chunk 2 rolled back cleanly.
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE location_geo_status = 'unparseable'").fetchone()[0], 100)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE location_lat IS NOT NULL").fetchone()[0], 0)
+        finally:
+            conn.close()
+
+        worker_errors = []
+
+        def worker():
+            try:
+                server._backfill_posts_geo_pg(self._dsn, limit=300, chunk_size=25)
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertEqual(worker_errors, [])
+        conn = server.get_db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE location_geo_status = 'unparseable'").fetchone()[0], 180)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts WHERE id LIKE 'pg_mix_ok_%' AND location_lat IS NOT NULL AND location_lon IS NOT NULL").fetchone()[0], 120)
+        finally:
+            conn.close()
+
+    def test_09_postgres_migration_target_server_identity_guards(self):
+        mig, script_path = self._load_migration_module()
+        initdb_bin, pg_ctl_bin = self._resolve_pg_binaries()
+        if not initdb_bin or not pg_ctl_bin:
+            raise unittest.SkipTest("initdb/pg_ctl required for TCP endpoint identity verification")
+
+        # Start an isolated local PostgreSQL TCP server (127.0.0.1:<port>) with pre-PR-#82 posts schema.
+        tcp_dir = tempfile.mkdtemp(prefix="kandid_mig_tcp_")
+        tcp_pgdata = os.path.join(tcp_dir, "pgdata")
+        tcp_sock = os.path.join(tcp_dir, "sock")
+        tcp_log = os.path.join(tcp_dir, "postgres.log")
+        os.makedirs(tcp_sock, exist_ok=True)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            tcp_port = s.getsockname()[1]
+
+        subprocess.run(
+            [initdb_bin, "-D", tcp_pgdata, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--no-locale"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        subprocess.run(
+            [pg_ctl_bin, "-D", tcp_pgdata, "-l", tcp_log, "-o", f"-k {tcp_sock} -h 127.0.0.1 -p {tcp_port} -F", "-w", "start"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            tcp_dsn = f"postgresql://postgres:secret_pw@127.0.0.1:{tcp_port}/postgres"
+            raw = server._create_raw_postgres_connection(tcp_dsn)
+            try:
+                raw.autocommit = True
+                with raw.cursor() as cur:
+                    cur.execute("CREATE TABLE posts (id TEXT PRIMARY KEY, location_coords TEXT DEFAULT '')")
+            finally:
+                raw.close()
+
+            env_tcp = dict(os.environ, TEST_TCP_MIG_DSN=tcp_dsn)
+
+            # A. Verify-only with matching identity reports missing schema read-only (no DDL changes).
+            p_vo = subprocess.run(
+                [sys.executable, script_path, "--dsn-env", "TEST_TCP_MIG_DSN", "--target-database", "postgres", "--target-host", "127.0.0.1", "--target-port", str(tcp_port), "--verify-only"],
+                env=env_tcp, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_vo.returncode, 1, p_vo.stdout + p_vo.stderr)
+            self.assertNotIn("secret_pw", p_vo.stdout + p_vo.stderr)
+
+            # B. Matching database / wrong host fails closed without DDL.
+            for bad_host in ("127.0.0.2", "wrong-server.invalid"):
+                p_bad_host = subprocess.run(
+                    [sys.executable, script_path, "--dsn-env", "TEST_TCP_MIG_DSN", "--target-database", "postgres", "--target-host", bad_host, "--apply", "--confirm-apply"],
+                    env=env_tcp, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_bad_host.returncode, 1, p_bad_host.stdout + p_bad_host.stderr)
+                self.assertNotIn("secret_pw", p_bad_host.stdout + p_bad_host.stderr)
+
+            # C. Wrong database / matching host fails closed without DDL.
+            p_bad_db = subprocess.run(
+                [sys.executable, script_path, "--dsn-env", "TEST_TCP_MIG_DSN", "--target-database", "wrong_db", "--target-host", "127.0.0.1", "--apply", "--confirm-apply"],
+                env=env_tcp, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_bad_db.returncode, 1, p_bad_db.stdout + p_bad_db.stderr)
+            self.assertNotIn("secret_pw", p_bad_db.stdout + p_bad_db.stderr)
+
+            # D. Matching database / matching host / wrong port fails closed without DDL.
+            wrong_port = tcp_port + 1 if tcp_port < 65000 else tcp_port - 1
+            p_bad_port = subprocess.run(
+                [sys.executable, script_path, "--dsn-env", "TEST_TCP_MIG_DSN", "--target-database", "postgres", "--target-host", f"127.0.0.1:{wrong_port}", "--apply", "--confirm-apply"],
+                env=env_tcp, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_bad_port.returncode, 1, p_bad_port.stdout + p_bad_port.stderr)
+
+            # E. Confirm no columns/index were created during rejected runs.
+            raw = server._create_raw_postgres_connection(tcp_dsn)
+            try:
+                with raw.cursor() as cur:
+                    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name = 'posts'")
+                    self.assertEqual({r[0] for r in cur.fetchall()}, {"id", "location_coords"})
+            finally:
+                raw.close()
+
+            # F. Unavailable identity fails closed: TCP expectation against Unix socket & null SQL server_addr.
+            p_unix_vs_tcp = subprocess.run(
+                [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--target-host", "127.0.0.1", "--apply", "--confirm-apply"],
+                env=dict(os.environ, TEST_GEO_MIGRATION_DSN=self._dsn), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_unix_vs_tcp.returncode, 1, p_unix_vs_tcp.stdout + p_unix_vs_tcp.stderr)
+
+            p_bad_sock = subprocess.run(
+                [sys.executable, script_path, "--dsn-env", "TEST_GEO_MIGRATION_DSN", "--target-database", "postgres", "--target-host", "/nonexistent/pg/sock", "--apply", "--confirm-apply"],
+                env=dict(os.environ, TEST_GEO_MIGRATION_DSN=self._dsn), capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_bad_sock.returncode, 1, p_bad_sock.stdout + p_bad_sock.stderr)
+
+            class _UnavailableIdentityCursor:
+                def __init__(self):
+                    self._q = ""
+                def execute(self, sql, params=None):
+                    self._q = sql
+                def fetchone(self):
+                    if "inet_server_addr" in self._q:
+                        return ("postgres", "public", None, None, None, None)
+                    return ("posts",)
+                def fetchall(self):
+                    return []
+                def close(self):
+                    pass
+
+            class _UnavailableIdentityConn:
+                autocommit = True
+                def get_dsn_parameters(self):
+                    return {"host": "127.0.0.1", "port": "5432", "dbname": "postgres"}
+                def cursor(self):
+                    return _UnavailableIdentityCursor()
+                def close(self):
+                    pass
+
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                mig.run_migration(
+                    "postgresql://postgres@127.0.0.1:5432/postgres",
+                    target_database="postgres",
+                    target_host="127.0.0.1",
+                    apply=True,
+                    confirm_apply=True,
+                    connect_fn=lambda _dsn: _UnavailableIdentityConn(),
+                )
+
+            # G. Matching database + matching TCP host + port succeeds, builds CONCURRENTLY, and redacts secret.
+            p_ok = subprocess.run(
+                [sys.executable, script_path, "--dsn-env", "TEST_TCP_MIG_DSN", "--target-database", "postgres", "--target-host", "127.0.0.1", "--target-port", str(tcp_port), "--apply", "--confirm-apply"],
+                env=env_tcp, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            self.assertNotIn("secret_pw", p_ok.stdout + p_ok.stderr)
+            ok_payload = json.loads(p_ok.stdout)
+            self.assertTrue(ok_payload["ok"])
+            self.assertTrue(ok_payload["index_valid"])
+            self.assertEqual(ok_payload["server"]["transport"], "tcp")
+            self.assertEqual(ok_payload["server"]["server_addr"], "127.0.0.1")
+            self.assertEqual(ok_payload["server"]["server_port"], tcp_port)
+
+            p_vo_after = subprocess.run(
+                [sys.executable, script_path, "--dsn-env", "TEST_TCP_MIG_DSN", "--target-database", "postgres", "--target-host", "127.0.0.1", "--verify-only"],
+                env=env_tcp, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_vo_after.returncode, 0, p_vo_after.stdout + p_vo_after.stderr)
+            self.assertTrue(json.loads(p_vo_after.stdout)["ok"])
+        finally:
+            subprocess.run(
+                [pg_ctl_bin, "-D", tcp_pgdata, "-m", "immediate", "stop"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
+            )
+            shutil.rmtree(tcp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

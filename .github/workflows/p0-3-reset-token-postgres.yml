@@ -30,6 +30,7 @@ jobs:
 
       - name: Verify PostgreSQL test dependencies are importable
         run: |
+          node --version
           python - <<'PY'
           import importlib.metadata as m, shutil, glob, os, pgserver, psycopg2
           assert m.version("pgserver") == "0.1.4", m.version("pgserver")
@@ -53,7 +54,7 @@ jobs:
             "test_init_db_schema_lock" \
             "test_init_db_schema_postgres" \
             "test_nearby_geographic_feed" \
-            "test_feed_community_separation.FeedCommunitySeparationPostgresTest test_feed_community_separation.FeedCommunitySeparationBackendTest"
+            "test_feed_community_separation"
           do
             echo "=== SUITE: ${spec} ===" | tee -a unittest.log
             python -m unittest -v ${spec} 2>&1 | tee -a unittest.log
@@ -80,6 +81,9 @@ jobs:
             'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_02_postgres_community_posts_never_enter_nearby_across_all_vectors)' \
             'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_06_postgres_bounded_backfill_concurrency_partial_and_real_compat)' \
             'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_07_postgres_migration_script_concurrency_invalid_recovery_and_rolling_deploy)' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_08_postgres_backfill_starvation_recovery_concurrent_and_interrupted)' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_09_postgres_migration_target_server_identity_guards)' \
+            'test_feed_community_separation.FeedCommunitySeparationFrontendTest.test_10_frontend_personal_posts_render_ordinary_location_never_clickable_community)' \
             'test_feed_community_separation.FeedCommunitySeparationPostgresTest.test_01_postgres_feed_separation_and_drop_id_validation)' \
             'test_feed_community_separation.FeedCommunitySeparationBackendTest.test_12_cursor_pagination_never_reintroduces_community_posts)'
           do
