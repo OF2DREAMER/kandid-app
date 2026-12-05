@@ -238,32 +238,209 @@ body {
 }
 
 /* ==========================================================================
-   COMMUNITY DETAIL 3-TAB ARCHITECTURE (SCOPED TO #screen-campus-page)
+   COMMUNITY HUB (MEMBER-SIDE PRESENTATION SCOPED TO #headerCampusPage & #screen-campus-page)
    ========================================================================== */
+#headerCampusPage .campus-hub-back-btn,
+#headerCampusPage .campus-hub-more-btn {
+  min-height: 32px;
+  min-width: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+#headerCampusPage .campus-hub-more-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+#headerCampusPage .campus-hub-back-btn:focus-visible,
+#headerCampusPage .campus-hub-more-btn:focus-visible,
+#screen-campus-page .campus-join-btn:focus-visible,
+#screen-campus-page .community-tab-btn:focus-visible,
+#screen-campus-page .campus-empty-cta:focus-visible,
+#screen-campus-page #campusShareMomentBtn:focus-visible {
+  outline: 2px solid #f59e0b;
+  outline-offset: 2px;
+}
+
+#screen-campus-page {
+  padding-bottom: calc(var(--dock-offset, 0px) + var(--dock-height, 78px) + 28px);
+}
+
+#screen-campus-page .campus-hub-header {
+  background: rgba(24, 24, 27, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 20px;
+  padding: 16px;
+}
+
+#screen-campus-page .campus-hub-type {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #a1a1aa;
+  text-transform: uppercase;
+}
+
+#screen-campus-page .campus-hub-title {
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.22;
+  letter-spacing: -0.02em;
+  color: #f4f4f5;
+  overflow-wrap: anywhere;
+}
+
+#screen-campus-page .campus-hub-meta {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #a1a1aa;
+  overflow-wrap: anywhere;
+}
+
+#screen-campus-page .campus-hub-desc {
+  font-size: 13px;
+  line-height: 1.48;
+  color: #d4d4d8;
+}
+
+#screen-campus-page .campus-join-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: 'JetBrains Mono', monospace;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+
+#screen-campus-page .campus-join-btn.is-primary {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 16px;
+  border-radius: 12px;
+  background: #f59e0b;
+  color: #09090b;
+  font-size: 11px;
+  font-weight: 700;
+  border: none;
+  cursor: pointer;
+}
+
+#screen-campus-page .campus-join-btn.is-primary:hover {
+  background: #fbbf24;
+}
+
+#screen-campus-page .campus-join-btn.is-primary:active,
+#screen-campus-page .campus-join-btn.is-secondary:active {
+  transform: scale(0.98);
+}
+
+#screen-campus-page .campus-join-btn.is-secondary {
+  width: auto;
+  min-height: 32px;
+  padding: 5px 14px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #a1a1aa;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+#screen-campus-page .campus-join-btn.is-secondary:hover {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(248, 113, 113, 0.28);
+  color: #f87171;
+}
+
+#screen-campus-page .campus-join-btn.is-badge {
+  width: auto;
+  min-height: 28px;
+  padding: 4px 12px;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+  font-size: 10px;
+  cursor: default;
+}
+
+#screen-campus-page .campus-join-btn.is-pending {
+  width: auto;
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #71717a;
+  font-size: 10px;
+  cursor: not-allowed;
+}
+
+#screen-campus-page .campus-connection-strip {
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
 #screen-campus-page .community-tab-bar {
   display: flex;
-  background: #09090b;
-  padding: 4px;
-  border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  gap: 4px;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.03);
+  padding: 3px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  gap: 2px;
 }
 
 #screen-campus-page .community-tab-btn {
-  flex: 1;
-  padding: 8px 10px;
-  border-radius: 10px;
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 10px;
-  font-weight: 700;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 7px 6px;
+  border-radius: 9px;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 8.75px;
+  font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.015em;
+  white-space: nowrap;
   color: #71717a;
   background: transparent;
-  border: none;
+  border: 1px solid transparent;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   text-align: center;
+}
+
+@media screen and (max-width: 374px) {
+  #screen-campus-page .community-tab-btn {
+    font-size: 7.5px;
+    letter-spacing: -0.01em;
+    padding: 7px 4px;
+  }
+
+  #screen-campus-page .campus-connection-strip {
+    padding: 9px 10px;
+  }
+
+  #screen-campus-page .campus-connection-strip span:not([aria-hidden="true"]) {
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 640px) {
+  #headerCampusPage {
+    padding-top: max(12px, env(safe-area-inset-top, 12px));
+  }
 }
 
 #screen-campus-page .community-tab-btn:hover {
@@ -271,14 +448,78 @@ body {
 }
 
 #screen-campus-page .community-tab-btn.active {
-  background: #18181b;
-  color: #ffffff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #1c1c20;
+  color: #f4f4f5;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  border-color: rgba(255, 255, 255, 0.09);
 }
 
 #screen-campus-page .community-tab-panel {
   transition: opacity 0.15s ease;
+}
+
+#screen-campus-page .campus-surface-card,
+#screen-campus-page .campus-empty-card {
+  background: rgba(24, 24, 27, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 18px;
+}
+
+#screen-campus-page .campus-empty-card {
+  padding: 28px 20px;
+}
+
+#screen-campus-page .campus-empty-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 8px 18px;
+  border-radius: 9999px;
+  background: #f59e0b;
+  color: #09090b;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease, transform 0.12s ease;
+}
+
+#screen-campus-page .campus-empty-cta:hover {
+  background: #fbbf24;
+}
+
+#screen-campus-page .campus-empty-cta:active {
+  transform: scale(0.97);
+}
+
+#headerCampusPage .campus-hub-eyebrow {
+  display: block;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #71717a;
+}
+
+#screen-campus-page .campus-section-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #a1a1aa;
+}
+
+#screen-campus-page .campus-moments-toolbar {
+  min-height: 28px;
+}
+
+#screen-campus-page #campusPagePeopleList > div:last-child {
+  border-bottom: 0;
+}
+
+#screen-campus-page #campusPagePrivacyNotice {
+  padding: 8px 12px 4px;
+  text-align: center;
 }
 
 /* ==========================================================================
