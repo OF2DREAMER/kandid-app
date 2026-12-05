@@ -74,18 +74,27 @@ jobs:
             exit 1
           fi
           for expected in \
-            'test_p0_3_reset_token_real_postgres.ResetTokenRealPostgresTests.test_concurrent_redemption_claims_the_token_exactly_once) ... ok' \
-            'test_init_db_schema_postgres.PostgresInitDbSchemaTests.test_08_pg_concurrent_startup_advisory_lock_serialization) ... ok' \
-            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_01_postgres_schema_precision_index_and_idempotent_backfill) ... ok' \
-            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_02_postgres_community_posts_never_enter_nearby_across_all_vectors) ... ok' \
-            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_06_postgres_bounded_backfill_concurrency_partial_and_real_compat) ... ok' \
-            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_07_postgres_migration_script_concurrency_invalid_recovery_and_rolling_deploy) ... ok' \
-            'test_feed_community_separation.FeedCommunitySeparationPostgresTest.test_01_postgres_feed_separation_and_drop_id_validation) ... ok' \
-            'test_feed_community_separation.FeedCommunitySeparationBackendTest.test_12_cursor_pagination_never_reintroduces_community_posts) ... ok'
+            'test_p0_3_reset_token_real_postgres.ResetTokenRealPostgresTests.test_concurrent_redemption_claims_the_token_exactly_once)' \
+            'test_init_db_schema_postgres.PostgresInitDbSchemaTests.test_08_pg_concurrent_startup_advisory_lock_serialization)' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_01_postgres_schema_precision_index_and_idempotent_backfill)' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_02_postgres_community_posts_never_enter_nearby_across_all_vectors)' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_06_postgres_bounded_backfill_concurrency_partial_and_real_compat)' \
+            'test_nearby_geographic_feed.NearbyGeographicFeedPostgresTest.test_07_postgres_migration_script_concurrency_invalid_recovery_and_rolling_deploy)' \
+            'test_feed_community_separation.FeedCommunitySeparationPostgresTest.test_01_postgres_feed_separation_and_drop_id_validation)' \
+            'test_feed_community_separation.FeedCommunitySeparationBackendTest.test_12_cursor_pagination_never_reintroduces_community_posts)'
           do
             if ! grep -Fq -- "$expected" unittest.log; then
-              echo "::error::Required regression did not execute and pass: $expected"
+              echo "::error::Required regression did not execute: $expected"
               exit 1
             fi
           done
-          echo "All PostgreSQL and Community exclusion regressions executed and passed; no tests were skipped."
+          if grep -Eq "^(FAIL|ERROR):|FAILED \(" unittest.log; then
+            echo "::error::Test failures or errors recorded in unittest.log."
+            exit 1
+          fi
+          if [ "$(grep -c '^OK$' unittest.log)" -ne 6 ]; then
+            echo "::error::Expected 6 clean OK suite summaries, found $(grep -c '^OK$' unittest.log)"
+            grep -nE "^(=== SUITE:|Ran |OK|FAILED)" unittest.log || true
+            exit 1
+          fi
+          echo "All 6 suites (PostgreSQL + Community exclusion) executed and passed; no tests were skipped."
