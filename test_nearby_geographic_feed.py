@@ -16,6 +16,7 @@ database; no production database, no network geocoder, no Cloudinary.
 """
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -1084,6 +1085,128 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(self._ids(body["feed"]), ["p_22km"])
         self.assertEqual(body["feed"][0]["distance_bucket"], "5-25 km")
+
+    # -- request context isolation (keep-alive handler reuse) -------------
+    def test_48_nearby_context_is_cleared_after_an_early_return(self):
+        handler = server.KandidHandler.__new__(server.KandidHandler)
+        handler.path = "/api/nearby/feed"
+        with patch.object(server.KandidHandler, "do_GET", return_value=None):
+            result = handler._serve_nearby_feed_post({"lat": 1.0, "lon": 2.0})
+        self.assertIsNone(result)
+        self.assertIsNone(handler._nearby_location_body)
+        self.assertEqual(handler.path, "/api/nearby/feed")
+
+    def test_49_nearby_context_is_cleared_when_the_pipeline_raises(self):
+        handler = server.KandidHandler.__new__(server.KandidHandler)
+        handler.path = "/api/nearby/feed"
+        with patch.object(server.KandidHandler, "do_GET", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                handler._serve_nearby_feed_post({"lat": 1.0, "lon": 2.0})
+        self.assertIsNone(handler._nearby_location_body)
+        self.assertEqual(handler.path, "/api/nearby/feed")
+
+    def test_50_sequential_requests_share_no_nearby_state(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_ctx_a", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_ctx_b1", coords=DELHI, city="Delhi", created_at=_ts(2))
+            _seed(conn, "p_ctx_b2", coords=(DELHI[0] + 0.0005, DELHI[1]), city="Delhi", created_at=_ts(3))
+            _seed(conn, "p_ctx_b3", coords=(DELHI[0] + 0.0010, DELHI[1]), city="Delhi", created_at=_ts(4))
+            _seed(conn, "p_ctx_fy", coords=FAR_100KM, circle="foryou", created_at=_ts(5))
+            conn.commit()
+        finally:
+            conn.close()
+
+        created = []
+        original_init = server.KandidHandler.__init__
+
+        def counting_init(handler_self, *args, **kwargs):
+            created.append(1)
+            return original_init(handler_self, *args, **kwargs)
+
+        server.KandidHandler.__init__ = counting_init
+        http_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        auth = {"Authorization": "Bearer " + TOKEN_VIEWER}
+
+        def call(method, path, body=None):
+            headers = {"Connection": "keep-alive"}
+            headers.update(auth)
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            http_conn.request(method, path, body=data, headers=headers)
+            resp = http_conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        try:
+            # 1. A valid Nearby POST with limit=1.
+            status, first = call("POST", "/api/nearby/feed", {
+                "lat": VIEWER_LAT, "lon": VIEWER_LON, "accuracy": 20, "limit": 1,
+            })
+            self.assertEqual(status, 200, first)
+            self.assertEqual(self._ids(first["feed"]), ["p_ctx_a"])
+
+            # 2. An invalid Nearby POST returns early with 400.
+            status, invalid = call("POST", "/api/nearby/feed", {"lat": 91, "lon": 0})
+            self.assertEqual(status, 400, invalid)
+            self.assertEqual(invalid.get("code"), "INVALID_LOCATION")
+
+            # 3. A plain Nearby GET must not inherit the earlier body.
+            status, plain_get = call("GET", "/api/feed?circle=nearby")
+            self.assertEqual(status, 200, plain_get)
+            self.assertTrue(plain_get.get("location_required"), plain_get)
+            self.assertEqual(plain_get["feed"], [])
+
+            # 4. A second POST at another place with no cursor and no limit.
+            status, second_post = call("POST", "/api/nearby/feed", {
+                "lat": DELHI[0], "lon": DELHI[1], "accuracy": 20,
+            })
+            self.assertEqual(status, 200, second_post)
+            ids = self._ids(second_post["feed"])
+            self.assertEqual(sorted(ids), ["p_ctx_b1", "p_ctx_b2", "p_ctx_b3"])
+            self.assertNotIn("p_ctx_a", ids)
+            # The first request's limit=1 must not carry over.
+            self.assertGreater(len(ids), 1)
+
+            # 5. For You is untouched by any of it.
+            status, for_you = call("GET", "/api/feed?circle=foryou")
+            self.assertEqual(status, 200, for_you)
+            for_you_ids = self._ids(for_you["feed"])
+            self.assertIn("p_ctx_fy", for_you_ids)
+            # For You stays the plain feed: no nearby scope, no distance label.
+            self.assertIsNone(for_you.get("nearby_scope"))
+            self.assertIsNone(for_you.get("radius_km"))
+        finally:
+            http_conn.close()
+            server.KandidHandler.__init__ = original_init
+
+        # The server answers HTTP/1.0, so this client opens a fresh handler per
+        # request; the count is recorded rather than asserted. Keep-alive reuse
+        # safety is proved directly in test_51.
+        self.assertGreaterEqual(len(created), 1)
+        self._handler_instances = len(created)
+
+    def test_51_one_handler_instance_never_sees_a_previous_nearby_body(self):
+        handler = server.KandidHandler.__new__(server.KandidHandler)
+        handler.path = "/api/feed?circle=nearby"
+        seen = []
+
+        def fake_get(handler_self):
+            seen.append(dict(handler_self._nearby_location_body or {}))
+            return None
+
+        with patch.object(server.KandidHandler, "do_GET", new=fake_get):
+            handler._serve_nearby_feed_post({"lat": 1.0, "lon": 2.0, "limit": 1, "cursor": "old"})
+            self.assertIsNone(handler._nearby_location_body)
+            handler._serve_nearby_feed_post({"lat": 3.0, "lon": 4.0, "accuracy": 9})
+            self.assertIsNone(handler._nearby_location_body)
+
+        self.assertEqual(seen, [
+            {"lat": 1.0, "lon": 2.0, "limit": 1, "cursor": "old"},
+            {"lat": 3.0, "lon": 4.0, "accuracy": 9},
+        ])
+        self.assertEqual(handler.path, "/api/feed?circle=nearby")
 
     def test_30_coarse_fix_never_advertises_tighter_proximity(self):
         conn = server.get_db()

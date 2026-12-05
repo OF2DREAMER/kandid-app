@@ -7334,6 +7334,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     except Exception:
                         pass
         finally:
+            # Request boundary: nothing request-scoped may survive into the next
+            # request served by this handler instance.
+            self._nearby_location_body = None
             # B1: deterministic release of any pooled connection left open by
             # this request thread. Guarded so a release error can never mask
             # the response already sent above.
@@ -7341,6 +7344,24 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 _release_checked_out_pooled_connections()
             except Exception:
                 pass
+
+    def _serve_nearby_feed_post(self, body):
+        """Answer a POSTed Nearby request through the /api/feed pipeline.
+
+        The body is bound to this call only: it is installed immediately before
+        the pipeline runs and cleared in a ``finally`` block, so an early
+        return, a raised exception or a keep-alive connection handling another
+        request can never inherit the previous request's coordinates, cursor or
+        limit. ``self.path`` is restored for the same reason.
+        """
+        original_path = self.path
+        self._nearby_location_body = body if isinstance(body, dict) else {}
+        try:
+            self.path = "/api/feed?circle=nearby"
+            return self.do_GET()
+        finally:
+            self._nearby_location_body = None
+            self.path = original_path
 
     @staticmethod
     def _static_asset_etag(fs_path):
@@ -13720,9 +13741,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
         # request is answered by the same /api/feed pipeline, with the location
         # read from the body instead of the query string.
         if path == "/api/nearby/feed":
-            self._nearby_location_body = body if isinstance(body, dict) else {}
-            self.path = "/api/feed?circle=nearby"
-            return self.do_GET()
+            return self._serve_nearby_feed_post(body)
 
         # Phase Admin Security Hardening: Dedicated Admin Authentication APIs
         if path == "/api/admin/auth/login":
