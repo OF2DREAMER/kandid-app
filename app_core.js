@@ -968,73 +968,29 @@ function selectSubTab(circleName) {
 }
 window.selectSubTab = selectSubTab;
 
-async function loadNearbyScreen() {
-  var container = document.getElementById('nearbyMomentsContainer');
-  var banner = document.getElementById('nearbyProximityBanner');
-  var emptyState = document.getElementById('nearbyEmptyState');
-  var locState = document.getElementById('nearbyLocationState');
-
-  if (!container) return;
-
-  var locStatus = localStorage.getItem('kandid_location_status') || 'needed';
-
-  if (locStatus === 'needed') {
-    if (typeof _nextFeedRequestGen === 'function') _nextFeedRequestGen('nearby');
-    if (banner) banner.style.display = 'none';
-    if (container) container.style.display = 'none';
-    if (emptyState) { emptyState.style.display = 'none'; emptyState.classList.add('hidden'); }
-    if (locState) { locState.style.display = 'flex'; locState.classList.remove('hidden'); }
-    return;
-  }
-
-  if (locStatus === 'denied') {
-    if (typeof _nextFeedRequestGen === 'function') _nextFeedRequestGen('nearby');
-    if (banner) banner.style.display = 'none';
-    if (container) container.style.display = 'none';
-    if (locState) { locState.style.display = 'none'; locState.classList.add('hidden'); }
-    if (emptyState) { emptyState.style.display = 'flex'; emptyState.classList.remove('hidden'); }
-    return;
-  }
-
-  // Location Granted -> Fetch Data
-  var reqCtx = (typeof _beginFeedAsyncRequest === 'function')
-    ? _beginFeedAsyncRequest('nearby', 'nearby')
-    : null;
-  if (reqCtx && reqCtx.ownerChanged && container) {
-    container.innerHTML = '';
-  }
-  var data = await apiRequest('/api/feed?circle=nearby');
-  if (reqCtx && typeof _isFeedRequestCurrent === 'function' && !_isFeedRequestCurrent(reqCtx)) {
-    return;
-  }
-  var nearbyClusterCtx = (data && (data.clusters || data.clusters_by_id || data.clustersById)) || null;
-  var nearbyPosts = (data && data.success && Array.isArray(data.feed))
-    ? _filterNonCommunityFeedPosts(data.feed, nearbyClusterCtx)
-    : [];
-  if (data && data.success && nearbyPosts.length > 0) {
-    if (banner) banner.style.display = 'flex';
-    if (locState) { locState.style.display = 'none'; locState.classList.add('hidden'); }
-    if (emptyState) { emptyState.style.display = 'none'; emptyState.classList.add('hidden'); }
-    if (container) { container.style.display = 'block'; renderFeedCards(nearbyPosts, container, { append: false, circle: 'nearby', clusters: nearbyClusterCtx }); }
-  } else {
-    // Has location but no posts nearby
-    if (banner) banner.style.display = 'none';
-    if (locState) { locState.style.display = 'none'; locState.classList.add('hidden'); }
-    if (container) container.style.display = 'none';
-    if (emptyState) { emptyState.style.display = 'flex'; emptyState.classList.remove('hidden'); }
-  }
-}
-window.loadNearbyScreen = loadNearbyScreen;
-
 function requestLocation() {
-  localStorage.setItem('kandid_location_status', 'granted');
-  loadNearbyScreen();
+  // Requests a real browser fix. Nothing about the viewer's location is
+  // persisted; only the in-memory fix used by the current nearby query.
+  _nearbyGeoFixCache.at = 0;
+  if (!_nearbyGeoSupported()) {
+    _showNearbyLocationState('unsupported');
+    return;
+  }
+  _acquireNearbyFix().then(function() { loadNearbyScreen(); });
 }
 window.requestLocation = requestLocation;
 
 function showNearbyEmptyState() {
-  localStorage.setItem('kandid_location_status', 'denied');
-  loadNearbyScreen();
+  var locState = document.getElementById('nearbyLocationState');
+  if (locState) {
+    locState.classList.add('hidden');
+    locState.style.display = 'none';
+  }
+  var emptyState = document.getElementById('nearbyEmptyState');
+  if (emptyState) {
+    emptyState.classList.remove('hidden');
+    emptyState.style.display = 'flex';
+  }
 }
 window.showNearbyEmptyState = showNearbyEmptyState;
 
@@ -1101,8 +1057,9 @@ function renderGlobalCards(moments, container) {
 
     var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'hana_k');
     var city = escapeHtml((m.location_city || m.campus || 'GLOBAL').toUpperCase());
-    var coords = m.location_coords ? escapeHtml(m.location_coords) : '';
-    var locBanner = coords ? (city + ' · ' + coords) : city;
+    // Precise coordinates are never rendered: the API only exposes a coarse
+    // city-level label (and, for Nearby, a distance bucket).
+    var locBanner = m.location_label ? escapeHtml(m.location_label) : city;
     var commTarget = m.community_name || m.primary_community_name || m.primary_community_id || (m.campus ? m.campus.replace(/^Near\s+/i, '') : '');
     var timeAgo = escapeHtml((m.timeAgo || m.time_ago || '18 MIN AGO').toUpperCase());
     var captionText = escapeHtml(m.caption || 'Real moment across global coordinates.');
@@ -1951,12 +1908,19 @@ function renderCommunityCards(moments, container, mode) {
     var timeAgo = escapeHtml(m.created_at ? formatTimeAgoClean(m.created_at) : (m.timeAgo || m.time_ago || 'JUST NOW').toUpperCase());
     var rawCaption = (m.caption || '').trim();
     var captionText = escapeHtml(rawCaption || 'Unfiltered moment.');
-    var rawLoc = m.location_city || m.campus || 'Near Quad';
-    if (rawLoc.toUpperCase() === 'INDEPENDENT CREATOR / CITY') {
-      rawLoc = m.location_city || 'Around You';
+    var locName;
+    if (m.location_label) {
+      // Server-authored, privacy-safe label (city + distance bucket, or
+      // "Same city" for the labelled fallback). Used verbatim.
+      locName = escapeHtml(m.location_label);
+    } else {
+      var rawLoc = m.location_city || m.campus || 'Near Quad';
+      if (rawLoc.toUpperCase() === 'INDEPENDENT CREATOR / CITY') {
+        rawLoc = m.location_city || 'Around You';
+      }
+      locName = escapeHtml(rawLoc);
+      if (!locName.toLowerCase().startsWith('near ')) locName = 'Near ' + locName;
     }
-    var locName = escapeHtml(rawLoc);
-    if (!locName.toLowerCase().startsWith('near ')) locName = 'Near ' + locName;
     var commTarget = m.community_name || m.primary_community_name || m.primary_community_id || (m.campus ? m.campus.replace(/^Near\s+/i, '') : '');
 
     // Deduplicated lowercase location / community context ("near quad · independent creator / city")
@@ -5873,26 +5837,61 @@ function getApproxLocationString(m) {
 }
 
 state.currentGeoApprox = '';
+// The publish payload's fix. In-memory only: never written to localStorage,
+// never logged, never rendered. A moment publishes without it if the user has
+// not granted location -- it simply stays out of distance-based Nearby.
+state.currentGeoCoords = null;
+
 function captureCurrentGeoLocation() {
-    if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(async function(pos) {
-        try {
-            var lat = pos.coords.latitude;
-            var lon = pos.coords.longitude;
-            var res = await fetch('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' + lat + '&longitude=' + lon + '&localityLanguage=en');
-            if (res.ok) {
-                var data = await res.json();
-                var place = data.locality || data.city || data.principalSubdivision || '';
-                if (place) {
-                    state.currentGeoApprox = place;
-                }
-            }
-        } catch(e) {
-            console.warn('Geolocation geocode fallback:', e);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(function(pos) {
+        state.currentGeoCoords = {
+            lat: pos.coords.latitude,
+            lon: pos.coords.longitude,
+            accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : 0
+        };
+        // City-level naming is the server's job. No third-party reverse
+        // geocoder is used, so a blocked or unavailable geocoder can never
+        // degrade the feed (and the CSP does not permit one).
+        if (!state.currentGeoApprox && state.currentUser && state.currentUser.location_city) {
+            state.currentGeoApprox = state.currentUser.location_city;
         }
-    }, function(err) {
-        console.warn('Geolocation error:', err);
-    }, { timeout: 3500, maximumAge: 60000 });
+    }, function() {
+        state.currentGeoCoords = null;
+    }, { timeout: 5000, maximumAge: 300000 });
+}
+
+function _publishGeoFields() {
+    var fix = state.currentGeoCoords;
+    if (!fix || typeof fix.lat !== 'number' || typeof fix.lon !== 'number') return {};
+    return {
+        locationCoords: fix.lat + ',' + fix.lon,
+        locationAccuracy: typeof fix.accuracy === 'number' ? fix.accuracy : 0
+    };
+}
+
+function _awaitPublishGeoFix() {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return Promise.resolve(false);
+    return new Promise(function(resolve) {
+        var settled = false;
+        var timer = setTimeout(function() { if (!settled) { settled = true; resolve(false); } }, 4500);
+        navigator.geolocation.getCurrentPosition(function(pos) {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            state.currentGeoCoords = {
+                lat: pos.coords.latitude,
+                lon: pos.coords.longitude,
+                accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : 0
+            };
+            resolve(true);
+        }, function() {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(false);
+        }, { enableHighAccuracy: false, timeout: 4000, maximumAge: 300000 });
+    });
 }
 
 // =====================================================================
@@ -9007,6 +9006,14 @@ async function publishCapturedMoment() {
       cluster_id: ''
     };
   }
+
+  if (!state.currentGeoCoords) {
+    // One short attempt so a capture made straight after opening the camera
+    // still carries a fix. A denial or timeout is safe: the moment publishes
+    // normally and is simply excluded from distance-based Nearby.
+    try { await _awaitPublishGeoFix(); } catch (e) {}
+  }
+  Object.assign(payload, _publishGeoFields());
 
   var pubBtn = document.querySelector('button[onclick="publishCapturedMoment()"]');
   var origText = pubBtn ? pubBtn.innerHTML : '';
@@ -17690,6 +17697,63 @@ window.savePrivacySettings = savePrivacySettings;
 // =====================================================================
 // NEARBY SCREEN ENGINE (REAL PROXIMITY MOMENTS, COMMUNITIES & DROPS)
 // =====================================================================
+// The viewer's fix lives in memory only (never localStorage, never a log,
+// never a cache key) and expires quickly so a stale position is not reused.
+var _nearbyGeoFixCache = { lat: null, lon: null, accuracy: 0, at: 0 };
+var _NEARBY_FIX_TTL_MS = 5 * 60 * 1000;
+
+function _nearbyGeoSupported() {
+  return typeof navigator !== 'undefined' && !!navigator && !!navigator.geolocation;
+}
+
+function _acquireNearbyFix() {
+  var now = Date.now();
+  if (_nearbyGeoFixCache.lat !== null && (now - _nearbyGeoFixCache.at) < _NEARBY_FIX_TTL_MS) {
+    return Promise.resolve({
+      lat: _nearbyGeoFixCache.lat,
+      lon: _nearbyGeoFixCache.lon,
+      accuracy: _nearbyGeoFixCache.accuracy,
+      cached: true
+    });
+  }
+  if (!_nearbyGeoSupported()) return Promise.resolve({ error: 'unsupported' });
+  return new Promise(function(resolve) {
+    navigator.geolocation.getCurrentPosition(function(pos) {
+      var fix = {
+        lat: pos.coords.latitude,
+        lon: pos.coords.longitude,
+        accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : 0
+      };
+      _nearbyGeoFixCache = { lat: fix.lat, lon: fix.lon, accuracy: fix.accuracy, at: Date.now() };
+      resolve(fix);
+    }, function(err) {
+      var code = err && typeof err.code === 'number' ? err.code : 2;
+      resolve({ error: code === 1 ? 'denied' : (code === 3 ? 'timeout' : 'unavailable') });
+    }, { enableHighAccuracy: false, timeout: 8000, maximumAge: 300000 });
+  });
+}
+
+function _showNearbyLocationState(reason) {
+  var locState = document.getElementById('nearbyLocationState');
+  var emptyState = document.getElementById('nearbyEmptyState');
+  var banner = document.getElementById('nearbyProximityBanner');
+  var container = document.getElementById('nearbyMomentsContainer');
+  if (emptyState) { emptyState.classList.add('hidden'); emptyState.style.display = 'none'; }
+  if (banner) banner.style.display = 'none';
+  if (container) container.style.display = 'none';
+  if (!locState) return;
+  var copy = {
+    denied: 'Location access is blocked. Allow location for this site to see moments around you.',
+    timeout: 'Finding your location took too long. Try again to load Nearby.',
+    unavailable: 'Your location is unavailable right now, so Nearby cannot show measured proximity.',
+    unsupported: 'This browser does not support location, so Nearby cannot show measured proximity.'
+  }[reason] || 'Enable location to discover moments and activity around your community.';
+  var p = locState.querySelector('p');
+  if (p) p.textContent = copy;
+  locState.classList.remove('hidden');
+  locState.style.display = 'flex';
+}
+
 async function loadNearbyScreen() {
   var container = document.getElementById('nearbyMomentsContainer');
   var emptyState = document.getElementById('nearbyEmptyState');
@@ -17734,13 +17798,42 @@ async function loadNearbyScreen() {
     }
   }
 
+  // Location first: Nearby is geographic, so a circle label alone is never
+  // treated as proximity. Denial, timeout and unavailability are distinct.
+  var fix = await _acquireNearbyFix();
+  if (reqCtx && typeof _isFeedRequestCurrent === 'function' && !_isFeedRequestCurrent(reqCtx)) {
+    return;
+  }
+  if (fix && fix.error) {
+    if (container && container.dataset) {
+      delete container.dataset.nearbyLoading;
+      container.dataset.nearbyError = 'location';
+    }
+    if (container) container.innerHTML = '';
+    _showNearbyLocationState(fix.error);
+    return;
+  }
+
   var data = null;
   try {
-    data = await apiRequest('/api/feed?circle=nearby');
+    data = await apiRequest(
+      '/api/feed?circle=nearby&lat=' + encodeURIComponent(fix.lat) +
+      '&lon=' + encodeURIComponent(fix.lon) +
+      '&accuracy=' + encodeURIComponent(typeof fix.accuracy === 'number' ? fix.accuracy : 0)
+    );
   } catch (e) {
     data = { success: false, error: e && e.message ? e.message : 'Network error', _network: true };
   }
   if (reqCtx && typeof _isFeedRequestCurrent === 'function' && !_isFeedRequestCurrent(reqCtx)) {
+    return;
+  }
+  if (data && data.success && data.location_required) {
+    if (container && container.dataset) {
+      delete container.dataset.nearbyLoading;
+      container.dataset.nearbyError = 'location';
+    }
+    if (container) container.innerHTML = '';
+    _showNearbyLocationState('unavailable');
     return;
   }
   if (data && data.success && Array.isArray(data.feed)) {

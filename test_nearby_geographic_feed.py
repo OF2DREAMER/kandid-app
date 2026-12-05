@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""Nearby geographic feed regression suite.
+
+Covers the release-blocking invariants:
+  * Nearby is geographic, never a circle-label filter.
+  * Community posts cannot enter Nearby through any path (radius, expansion,
+    same-city fallback, pagination, cursor continuation, forged cursors).
+  * Precise coordinates never leave the server.
+  * Radius expansion is bounded, deterministic and labelled.
+  * Pagination has stable cursors with no duplicates or skipped rows.
+  * The additive migration is idempotent and never invents coordinates.
+
+Absolute coordinates are documented in the test names so the intent is
+readable. Runs against the real HTTP handler with an isolated temporary SQLite
+database; no production database, no network geocoder, no Cloudinary.
+"""
+
+import json
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+
+_TEST_ENV = {
+    "ENVIRONMENT": "test",
+    "DATABASE_URL": "",
+    "BREVO_API_KEY": "",
+    "RESEND_API_KEY": "",
+    "RENDER": "",
+    "RENDER_SERVICE_ID": "",
+    "SESSION_SECRET": "nearby-geographic-test-secret-0123456789abcdef",
+}
+_ORIGINAL_ENV = {k: os.environ.get(k) for k in _TEST_ENV}
+os.environ.update(_TEST_ENV)
+
+import nearby_geo  # noqa: E402
+import server  # noqa: E402
+
+for _k in ("ENVIRONMENT", "BREVO_API_KEY", "RESEND_API_KEY"):
+    os.environ.pop(_k, None)
+
+_ORIG_DB = server.DB_FILE
+_ORIG_URL = server.DATABASE_URL
+
+TOKEN_VIEWER = "tok_near_viewer"
+TOKEN_AUTHOR = "tok_near_author"
+TOKEN_OTHER = "tok_near_other"
+TOKEN_BLOCKED = "tok_near_blocked"
+TOKEN_BLOCKER = "tok_near_blocker"
+
+UID_VIEWER = "u_near_viewer"
+UID_AUTHOR = "u_near_author"
+UID_OTHER = "u_near_other"
+UID_BLOCKED = "u_near_blocked"
+UID_BLOCKER = "u_near_blocker"
+
+COMM_PUBLIC = "comm_near_public"
+COMM_PRIVATE = "comm_near_private"
+
+# Viewer sits in Bengaluru. Distances below are approximate great-circle km.
+VIEWER_LAT = 12.9716
+VIEWER_LON = 77.5946
+HERE = (12.9720, 77.5950)          # ~0.06 km
+NEARBY_3KM = (12.9980, 77.5946)    # ~2.9 km
+NEARBY_10KM = (13.0616, 77.5946)   # ~10 km
+FAR_100KM = (13.8716, 77.5946)     # ~100 km
+DELHI = (28.6139, 77.2090)         # ~1740 km
+
+
+def tearDownModule():
+    for key, value in _ORIGINAL_ENV.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    server.DB_FILE = _ORIG_DB
+    server.DATABASE_URL = _ORIG_URL
+
+
+def _ts(offset_seconds=0):
+    base = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    return (base + timedelta(seconds=offset_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _nearby_path(extra="", lat=VIEWER_LAT, lon=VIEWER_LON, accuracy=20):
+    return (
+        "/api/feed?circle=nearby&lat=%s&lon=%s&accuracy=%s" % (lat, lon, accuracy)
+    ) + extra
+
+
+def _seed(
+    conn,
+    pid,
+    coords=HERE,
+    circle="campus",
+    city="Bengaluru",
+    campus="Central Campus",
+    user_id=UID_AUTHOR,
+    handle="near_author",
+    primary_community_id="",
+    context_community_id="",
+    drop_id="",
+    cluster_id="",
+    is_private=0,
+    moderation_status="active",
+    created_at=None,
+):
+    if created_at is None:
+        created_at = _ts(0)
+    lat, lon = (coords if coords else (None, None))
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO posts (
+            id, user_id, author_name, author_handle, avatar_letter, avatar_url,
+            campus, main_img, pip_img, caption, circle, region, location_city,
+            location_coords, location_lat, location_lon, is_private, moderation_status,
+            primary_community_id, context_community_id, drop_id, cluster_id, created_at
+        ) VALUES (
+            ?, ?, 'Near Author', ?, 'N', '',
+            ?, 'https://example.test/main.jpg', 'https://example.test/pip.jpg',
+            'Moment', ?, 'all', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
+        """,
+        (
+            pid,
+            user_id,
+            handle,
+            campus,
+            circle,
+            city,
+            nearby_geo.coords_to_text(lat, lon) if lat is not None else "",
+            lat,
+            lon,
+            is_private,
+            moderation_status,
+            primary_community_id,
+            context_community_id,
+            drop_id,
+            cluster_id,
+            created_at,
+        ),
+    )
+
+
+class NearbyGeoPolicyTest(unittest.TestCase):
+    """Pure policy: validation, distance, tiers, labels, cursors."""
+
+    def test_01_viewer_location_validation(self):
+        self.assertIsNone(nearby_geo.parse_viewer_location("", "", None))
+        self.assertIsNone(nearby_geo.parse_viewer_location(None, None, None))
+        parsed = nearby_geo.parse_viewer_location(str(VIEWER_LAT), str(VIEWER_LON), "25")
+        self.assertAlmostEqual(parsed["lat"], VIEWER_LAT)
+        self.assertAlmostEqual(parsed["accuracy"], 25.0)
+        for bad in (("91", "0"), ("0", "181"), ("-90.1", "0"), ("abc", "1"), ("1", "1", "99999"), ("1", "1", "-3")):
+            with self.assertRaises(nearby_geo.InvalidLocation):
+                nearby_geo.parse_viewer_location(*bad)
+
+    def test_02_stored_coordinate_parsing_never_invents(self):
+        self.assertIsNone(nearby_geo.coords_from_text(""))
+        self.assertIsNone(nearby_geo.coords_from_text("not-a-coord"))
+        self.assertIsNone(nearby_geo.coords_from_text("200,400"))
+        self.assertIsNone(nearby_geo.coords_from_text('{"lat": 91, "lon": 0}'))
+        self.assertEqual(nearby_geo.coords_from_text("12.9,77.6"), (12.9, 77.6))
+        self.assertEqual(nearby_geo.coords_from_text('{"lat": 12.9, "lon": 77.6}'), (12.9, 77.6))
+
+    def test_03_distance_matches_reference(self):
+        here_to_3km = nearby_geo.haversine_km((VIEWER_LAT, VIEWER_LON), NEARBY_3KM)
+        self.assertAlmostEqual(here_to_3km, 2.94, delta=0.1)
+        here_to_delhi = nearby_geo.haversine_km((VIEWER_LAT, VIEWER_LON), DELHI)
+        self.assertAlmostEqual(here_to_delhi, 1740, delta=30)
+        self.assertEqual(nearby_geo.haversine_km(HERE, HERE), 0.0)
+        self.assertIsNone(nearby_geo.haversine_km(None, HERE))
+
+    def test_04_adaptive_tier_selection_is_bounded(self):
+        self.assertEqual(nearby_geo.select_radius_tier([0.1] * 25, 20), (0, 1.0))
+        self.assertEqual(nearby_geo.select_radius_tier([0.1] * 20, 20), (0, 1.0))
+        self.assertEqual(nearby_geo.select_radius_tier([0.1] * 2 + [3.0] * 20, 20), (1, 5.0))
+        self.assertEqual(nearby_geo.select_radius_tier([], 20), (2, 25.0))
+        self.assertEqual(nearby_geo.select_radius_tier([60.0], 20), (2, 25.0))
+        self.assertEqual(nearby_geo.NEARBY_MAX_RADIUS_KM, 25.0)
+
+    def test_05_labels_are_coarse_never_coordinates(self):
+        self.assertEqual(nearby_geo.distance_bucket(0.2), "Within 1 km")
+        self.assertEqual(nearby_geo.distance_bucket(2.0), "1-5 km")
+        self.assertEqual(nearby_geo.distance_bucket(9.0), "5-25 km")
+        self.assertEqual(nearby_geo.distance_bucket(None), "Same city")
+        label = nearby_geo.public_location_label("Bengaluru", nearby_geo.RADIUS_SCOPE, 0.2)
+        self.assertIn("Bengaluru", label)
+        self.assertIn("Within 1 km", label)
+        self.assertNotIn("12.97", label)
+        city_label = nearby_geo.public_location_label("Bengaluru", nearby_geo.CITY_SCOPE)
+        self.assertIn("Same city", city_label)
+
+    def test_06_city_label_normalisation(self):
+        for raw, expected in (
+            ("Near Quad \u00b7 Supaul", "Supaul"),
+            ("Near Quad . Supaul", "Supaul"),
+            ("Near Supaul", "Supaul"),
+            ("Supaul, Bihar", "Supaul"),
+            ("  bengaluru  ", "bengaluru"),
+        ):
+            self.assertEqual(nearby_geo.normalize_city_label(raw), expected)
+
+    def test_07_cursor_is_versioned_and_tamper_evident(self):
+        cursor = nearby_geo.encode_nearby_cursor({
+            "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+            "m": nearby_geo.RADIUS_SCOPE,
+            "t": 1,
+            "d": 2.5,
+            "ts": _ts(0),
+            "id": "post_abc",
+        })
+        decoded = nearby_geo.decode_nearby_cursor(cursor)
+        self.assertEqual(decoded["t"], 1)
+        self.assertEqual(decoded["d"], 2.5)
+        # Another eligibility version is not reinterpreted.
+        self.assertIsNone(nearby_geo.decode_nearby_cursor(
+            nearby_geo.encode_nearby_cursor({
+                "v": "old-version", "m": "radius", "t": 0, "d": 0.0,
+                "ts": _ts(0), "id": "post_abc",
+            })
+        ))
+        for bad in (
+            "not-base64!!",
+            cursor[:-4] + "AAAA",
+            nearby_geo.encode_nearby_cursor({"v": nearby_geo.NEARBY_ELIGIBILITY_VERSION, "m": "radius", "t": 99, "d": 1.0, "ts": _ts(0), "id": "post_abc"}),
+            nearby_geo.encode_nearby_cursor({"v": nearby_geo.NEARBY_ELIGIBILITY_VERSION, "m": "radius", "t": 0, "d": "far", "ts": _ts(0), "id": "post_abc"}),
+            "x" * (nearby_geo.NEARBY_CURSOR_MAX_LEN + 1),
+        ):
+            self.assertIsNone(nearby_geo.decode_nearby_cursor(bad))
+
+    def test_08_ordering_is_deterministic_on_ties(self):
+        rows = [
+            {"id": "p_b", "created_at": _ts(1), "_distance_km": 0.5},
+            {"id": "p_a", "created_at": _ts(1), "_distance_km": 0.5},
+            {"id": "p_c", "created_at": _ts(2), "_distance_km": 2.0},
+            {"id": "p_d", "created_at": _ts(3), "_distance_km": 0.1},
+        ]
+        ordered = nearby_geo.sort_radius_rows(list(rows))
+        self.assertEqual([r["id"] for r in ordered], ["p_d", "p_b", "p_a", "p_c"])
+
+    def test_09_publish_coordinates_validation(self):
+        self.assertIsNone(nearby_geo.parse_publish_coordinates(""))
+        self.assertEqual(nearby_geo.parse_publish_coordinates("12.97,77.59", "15"), (12.97, 77.59, 15.0))
+        for bad in (("999,999", None), ("abc", None), ("12.97,77.59", "99999"), ("12.97,77.59", "-1")):
+            with self.assertRaises(nearby_geo.InvalidLocation):
+                nearby_geo.parse_publish_coordinates(*bad)
+
+
+class NearbyGeographicFeedTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmpdir = tempfile.mkdtemp(prefix="kandid_nearby_geo_")
+        server.DATABASE_URL = ""
+        server.DB_FILE = os.path.join(cls._tmpdir, "nearby_geo.db")
+        server.init_db()
+
+        conn = server.get_db()
+        try:
+            future = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+            for uid, email, handle, name, campus, tok in (
+                (UID_VIEWER, "viewer@near.test", "near_viewer", "Viewer", "North City University", TOKEN_VIEWER),
+                (UID_AUTHOR, "author@near.test", "near_author", "Author", "North City University", TOKEN_AUTHOR),
+                (UID_OTHER, "other@near.test", "near_other", "Other", "Other Place", TOKEN_OTHER),
+                (UID_BLOCKED, "blocked@near.test", "near_blocked", "Blocked", "Other Place", TOKEN_BLOCKED),
+                (UID_BLOCKER, "blocker@near.test", "near_blocker", "Blocker", "Other Place", TOKEN_BLOCKER),
+            ):
+                conn.execute(
+                    "INSERT INTO users (id, email, handle, name, password_hash, salt, campus, "
+                    "role, email_verified, is_onboarded, account_status) "
+                    "VALUES (?, ?, ?, ?, 'h', 's', ?, 'student', 1, 1, 'active')",
+                    (uid, email, handle, name, campus),
+                )
+                conn.execute(
+                    "INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
+                    ("sess_" + uid, uid, tok, future),
+                )
+            conn.execute(
+                "INSERT INTO communities (id, name, type, city, description, creator_id, creator_handle, visibility, members_count, moderation_status) "
+                "VALUES (?, 'Nearby Public Hub', 'Interest', 'Bengaluru', 'Public', ?, 'near_author', 'public', 2, 'active')",
+                (COMM_PUBLIC, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO communities (id, name, type, city, description, creator_id, creator_handle, visibility, members_count, moderation_status) "
+                "VALUES (?, 'Nearby Private Vault', 'Interest', 'Bengaluru', 'Private', ?, 'near_author', 'private', 1, 'active')",
+                (COMM_PRIVATE, UID_AUTHOR),
+            )
+            conn.execute(
+                "INSERT INTO blocks (id, user_id, blocked_user_id) VALUES ('blk_n1', ?, ?)",
+                (UID_VIEWER, UID_BLOCKED),
+            )
+            conn.execute(
+                "INSERT INTO blocks (id, user_id, blocked_user_id) VALUES ('blk_n2', ?, ?)",
+                (UID_BLOCKER, UID_VIEWER),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.KandidHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.httpd.shutdown()
+            cls.httpd.server_close()
+        finally:
+            server.DB_FILE = _ORIG_DB
+            server.DATABASE_URL = _ORIG_URL
+            shutil.rmtree(cls._tmpdir, ignore_errors=True)
+
+    def setUp(self):
+        conn = server.get_db()
+        try:
+            for table in ("reactions", "moment_cluster_members", "moment_clusters", "posts"):
+                conn.execute("DELETE FROM " + table)
+            conn.commit()
+        finally:
+            conn.close()
+
+    # -- helpers ---------------------------------------------------------
+    def _request(self, path, token=None, city=None, method="GET", body=None):
+        headers = {}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if city:
+            headers["CF-IPCity"] = city
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d%s" % (self.port, path), data=data, headers=headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8")), dict(resp.headers)
+        except urllib.error.HTTPError as err:
+            try:
+                raw = err.read().decode("utf-8")
+                code = err.code
+                hdrs = dict(err.headers)
+            finally:
+                err.close()
+            try:
+                return code, json.loads(raw), hdrs
+            except Exception:
+                return code, {"raw": raw}, hdrs
+
+    def _ids(self, feed):
+        return [p["id"] for p in feed]
+
+    def _walk(self, path, token=TOKEN_VIEWER, city=None, limit_pages=30):
+        seen, pages, cursor = [], [], ""
+        for _ in range(limit_pages):
+            url = path + ("&cursor=" + urllib.parse.quote(cursor) if cursor else "")
+            status, body, _headers = self._request(url, token=token, city=city)
+            self.assertEqual(status, 200, body)
+            pages.append(body)
+            seen.extend(self._ids(body.get("feed", [])))
+            cursor = body.get("next_cursor") or ""
+            if not cursor or not body.get("has_more"):
+                break
+        return seen, pages
+
+    def _seed_conn(self, conn, *args, **kwargs):
+        _seed(conn, *args, **kwargs)
+
+    # -- geographic eligibility -----------------------------------------
+    def test_10_close_normal_post_appears_with_distance_bucket(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_close", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_3km", coords=NEARBY_3KM, created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, headers = self._request(_nearby_path(), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_close", "p_3km"])
+        by_id = {p["id"]: p for p in body["feed"]}
+        self.assertEqual(by_id["p_close"]["location_scope"], "radius")
+        self.assertEqual(by_id["p_close"]["distance_bucket"], "Within 1 km")
+        self.assertEqual(by_id["p_3km"]["distance_bucket"], "1-5 km")
+        self.assertEqual(body["nearby_scope"], "radius")
+        self.assertEqual(body["eligibility_version"], nearby_geo.NEARBY_ELIGIBILITY_VERSION)
+        self.assertEqual(headers.get("Cache-Control"), "private, no-store")
+        # Privacy: no precise coordinate field or value may be serialised.
+        raw = json.dumps(body)
+        for key in ("location_coords", "location_lat", "location_lon", "location_accuracy"):
+            self.assertNotIn(key, raw)
+        self.assertNotIn("12.972", raw)
+        self.assertNotIn("77.595", raw)
+
+    def test_11_distant_post_is_excluded_even_when_circle_says_nearby(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_close", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_delhi_nearby", coords=DELHI, circle="nearby", city="Delhi", created_at=_ts(2))
+            _seed(conn, "p_far_nearby", coords=FAR_100KM, circle="nearby", created_at=_ts(3))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER, city="Bengaluru")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_close"])
+
+    def test_12_campus_label_is_never_proximity(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_campus_far", coords=FAR_100KM, circle="campus", campus="Central Campus", created_at=_ts(1))
+            _seed(conn, "p_campus_delhi", coords=DELHI, circle="campus", campus="Central Campus", created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["feed"], [])
+        self.assertEqual(body["nearby_scope"], "radius")
+
+    def test_13_community_posts_never_appear_through_primary_radius(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_ok", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_comm_primary", coords=HERE, primary_community_id=COMM_PUBLIC, created_at=_ts(2))
+            _seed(conn, "p_comm_context", coords=HERE, context_community_id=COMM_PUBLIC, created_at=_ts(3))
+            _seed(conn, "p_comm_drop", coords=HERE, drop_id="drop_near", created_at=_ts(4))
+            _seed(conn, "p_comm_circle", coords=HERE, circle=" Community ", created_at=_ts(5))
+            _seed(conn, "p_comm_private", coords=HERE, primary_community_id=COMM_PRIVATE, created_at=_ts(6))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request(_nearby_path("&limit=50"), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_ok"])
+
+    def test_14_community_posts_never_appear_on_later_pages(self):
+        conn = server.get_db()
+        try:
+            for idx in range(6):
+                _seed(conn, "p_page_%02d" % idx, coords=HERE, created_at=_ts(idx * 10))
+                _seed(conn, "p_page_comm_%02d" % idx, coords=HERE, primary_community_id=COMM_PUBLIC, created_at=_ts(idx * 10 + 1))
+                _seed(conn, "p_page_ctx_%02d" % idx, coords=HERE, context_community_id=COMM_PUBLIC, created_at=_ts(idx * 10 + 2))
+                _seed(conn, "p_page_drop_%02d" % idx, coords=HERE, drop_id="drop_%d" % idx, created_at=_ts(idx * 10 + 3))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk(_nearby_path("&limit=2"), token=TOKEN_VIEWER)
+        self.assertEqual(len(seen), 6)
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertTrue(all(i.startswith("p_page_") and "_comm_" not in i and "_ctx_" not in i and "_drop_" not in i for i in seen))
+        self.assertGreater(len(pages), 1)
+
+    def test_15_community_posts_never_appear_through_radius_expansion(self):
+        conn = server.get_db()
+        try:
+            # Only community posts are close; the single eligible post is 10 km
+            # away, forcing expansion from the 1 km tier to the 25 km tier.
+            _seed(conn, "p_comm_close", coords=HERE, primary_community_id=COMM_PUBLIC, created_at=_ts(9))
+            _seed(conn, "p_comm_close2", coords=HERE, circle=" Community ", created_at=_ts(8))
+            _seed(conn, "p_ok_10km", coords=NEARBY_10KM, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request(_nearby_path("&limit=2"), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_ok_10km"])
+        self.assertGreaterEqual(body["radius_km"], 5.0)
+        self.assertEqual(body["feed"][0]["distance_bucket"], "5-25 km")
+
+    def test_16_community_posts_never_appear_through_same_city_fallback(self):
+        conn = server.get_db()
+        try:
+            # No usable coordinates: only the city fallback could surface these.
+            _seed(conn, "p_city_ok", coords=None, city="Bengaluru", created_at=_ts(2))
+            _seed(conn, "p_city_comm", coords=None, city="Bengaluru", primary_community_id=COMM_PUBLIC, created_at=_ts(3))
+            _seed(conn, "p_city_comm_ctx", coords=None, city="Bengaluru", context_community_id=COMM_PUBLIC, created_at=_ts(4))
+            _seed(conn, "p_city_comm_circle", coords=None, city="Bengaluru", circle="community", created_at=_ts(5))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER, city="Bengaluru")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_city_ok"])
+        self.assertEqual(body["feed"][0]["location_scope"], "city")
+        self.assertEqual(body["nearby_scope"], "city")
+
+    def test_17_missing_coordinates_are_not_fabricated_into_proximity(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_no_coords", coords=None, city="Bengaluru", created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # With no verified viewer city the post cannot appear at all.
+        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["feed"], [])
+
+        # With a verified city it appears only as labelled same-city content.
+        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER, city="Bengaluru")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_no_coords"])
+        post = body["feed"][0]
+        self.assertEqual(post["location_scope"], "city")
+        self.assertEqual(post["distance_bucket"], "Same city")
+        self.assertIn("Same city", post["location_label"])
+        self.assertNotIn("Within", post["location_label"])
+
+    def test_18_city_fallback_requires_verified_city_not_client_input(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_no_coords", coords=None, city="Bengaluru", created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # A client-supplied city query parameter must not enable the fallback.
+        status, body, _ = self._request(
+            _nearby_path("&limit=20") + "&city=Bengaluru", token=TOKEN_VIEWER
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["feed"], [])
+
+        # A different verified city also yields nothing (no cross-city leak).
+        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER, city="Delhi")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["feed"], [])
+
+    def test_19_invalid_and_out_of_range_coordinates_are_rejected(self):
+        for query in (
+            "?circle=nearby&lat=91&lon=0",
+            "?circle=nearby&lat=0&lon=181",
+            "?circle=nearby&lat=abc&lon=77",
+            "?circle=nearby&lat=12&lon=77&accuracy=99999",
+        ):
+            status, body, _ = self._request("/api/feed" + query, token=TOKEN_VIEWER)
+            self.assertEqual(status, 400, (query, body))
+            self.assertEqual(body.get("code"), "INVALID_LOCATION")
+
+    def test_20_no_location_returns_explicit_location_required(self):
+        status, body, headers = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["location_required"])
+        self.assertEqual(body["nearby_scope"], "location_required")
+        self.assertEqual(body["feed"], [])
+        self.assertEqual(headers.get("Cache-Control"), "private, no-store")
+
+    def test_21_geocoding_failure_does_not_break_the_feed(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_close", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_no_coords", coords=None, city="Bengaluru", created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # No CF-IPCity header simulates an unavailable/blocked geocoder: the
+        # radius results still work and the unlabelled post is simply omitted.
+        status, body, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_close"])
+
+    # -- pagination ------------------------------------------------------
+    def test_22_pagination_has_no_duplicates_or_skipped_rows(self):
+        conn = server.get_db()
+        try:
+            expected = []
+            # Seven posts inside the 1 km tier, each ~0.11 km further out, so a
+            # limit=2 walk needs four pages and every page boundary falls inside
+            # the frozen radius.
+            for idx in range(7):
+                pid = "p_walk_%02d" % idx
+                _seed(conn, pid, coords=(VIEWER_LAT + idx * 0.001, VIEWER_LON), created_at=_ts(idx))
+                expected.append(pid)
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk(_nearby_path("&limit=2"), token=TOKEN_VIEWER)
+        self.assertEqual(seen, expected)
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertGreater(len(pages), 1)
+        self.assertEqual(pages[0]["radius_km"], 1.0)
+
+    def test_23_tampered_cursor_cannot_bypass_eligibility(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_ok", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_comm", coords=HERE, primary_community_id=COMM_PUBLIC, created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        forged = [
+            nearby_geo.encode_nearby_cursor({"v": nearby_geo.NEARBY_ELIGIBILITY_VERSION, "m": "radius", "t": 0, "d": 0.0, "ts": "", "id": "post_x"}),
+            nearby_geo.encode_nearby_cursor({"v": "spoofed", "m": "radius", "t": 0, "d": 0.0, "ts": _ts(0), "id": "post_x"}),
+            urllib.parse.quote("../../etc/passwd"),
+            "A" * 400,
+        ]
+        for cursor in forged:
+            status, body, _ = self._request(
+                _nearby_path("&limit=20&cursor=" + urllib.parse.quote(cursor)), token=TOKEN_VIEWER
+            )
+            self.assertEqual(status, 200, body)
+            self.assertEqual(self._ids(body["feed"]), ["p_ok"])
+            self.assertNotIn("p_comm", self._ids(body["feed"]))
+
+    # -- privacy / visibility -------------------------------------------
+    def test_24_visibility_blocking_and_moderation_are_unchanged(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_public", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_own_private", coords=HERE, user_id=UID_VIEWER, is_private=1, created_at=_ts(2))
+            _seed(conn, "p_other_private", coords=HERE, is_private=1, created_at=_ts(3))
+            _seed(conn, "p_hidden", coords=HERE, moderation_status="hidden", created_at=_ts(4))
+            _seed(conn, "p_removed", coords=HERE, moderation_status="removed", created_at=_ts(5))
+            _seed(conn, "p_by_blocked", coords=HERE, user_id=UID_BLOCKED, handle="near_blocked", created_at=_ts(6))
+            _seed(conn, "p_blocker", coords=HERE, user_id=UID_BLOCKER, handle="near_blocker", created_at=_ts(7))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request(_nearby_path("&limit=50"), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_own_private", "p_public"])
+
+        # Anonymous viewers get no viewer-specific private content. Blocking is
+        # viewer-specific, so an anonymous request is not subject to it.
+        status, body, _ = self._request(_nearby_path("&limit=50"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_blocker", "p_by_blocked", "p_public"])
+
+    def test_25_for_you_is_unchanged(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_for_you_far", coords=DELHI, circle="foryou", city="Delhi", created_at=_ts(1))
+            _seed(conn, "p_nearby", coords=HERE, circle="nearby", created_at=_ts(2))
+            _seed(conn, "p_comm", coords=HERE, primary_community_id=COMM_PUBLIC, created_at=_ts(3))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request("/api/feed?circle=all", token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._ids(body["feed"]), ["p_nearby", "p_for_you_far"])
+        self.assertNotIn("p_comm", self._ids(body["feed"]))
+        self.assertNotIn("nearby_scope", body)
+
+    def test_26_location_scopes_are_isolated_between_viewers(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_bengaluru", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_delhi", coords=DELHI, city="Delhi", created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        s1, b1, _ = self._request(_nearby_path(), token=TOKEN_VIEWER)
+        s2, b2, _ = self._request(_nearby_path(lat=DELHI[0], lon=DELHI[1]), token=TOKEN_VIEWER)
+        self.assertEqual(s1, 200)
+        self.assertEqual(s2, 200)
+        self.assertEqual(self._ids(b1["feed"]), ["p_bengaluru"])
+        self.assertEqual(self._ids(b2["feed"]), ["p_delhi"])
+        self.assertNotIn("p_delhi", self._ids(b1["feed"]))
+        self.assertNotIn("p_bengaluru", self._ids(b2["feed"]))
+
+    # -- capture / migration --------------------------------------------
+    def test_27_capture_persists_valid_coordinates_privately(self):
+        payload = {
+            "caption": "Nearby capture",
+            "circle": "nearby",
+            "mainImg": "data:image/png;base64,AAAA",
+            "pipImg": "data:image/png;base64,BBBB",
+            "locationCoords": "12.9720,77.5950",
+            "locationAccuracy": 12,
+        }
+        with patch("server.save_base64_image", return_value="/uploads/near_test.png"):
+            status, body, _ = self._request(
+                "/api/moments/capture", method="POST", token=TOKEN_VIEWER, body=payload
+            )
+        self.assertEqual(status, 201, body)
+        post_id = body["post"]["id"]
+
+        conn = server.get_db()
+        try:
+            row = conn.execute(
+                "SELECT location_lat, location_lon, location_accuracy, location_coords "
+                "FROM posts WHERE id = ?", (post_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertAlmostEqual(row[0], 12.9720)
+        self.assertAlmostEqual(row[1], 77.5950)
+        self.assertAlmostEqual(row[2], 12.0)
+        self.assertEqual(row[3], "12.972000,77.595000")
+
+        status, feed, _ = self._request(_nearby_path("&limit=20"), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200)
+        self.assertIn(post_id, self._ids(feed["feed"]))
+
+    def test_28_capture_rejects_invalid_coordinates_without_writing(self):
+        payload = {
+            "caption": "Bad coords",
+            "circle": "nearby",
+            "mainImg": "data:image/png;base64,AAAA",
+            "pipImg": "data:image/png;base64,BBBB",
+            "locationCoords": "999,999",
+        }
+        with patch("server.save_base64_image", return_value="/uploads/near_test.png"):
+            status, body, _ = self._request(
+                "/api/moments/capture", method="POST", token=TOKEN_VIEWER, body=payload
+            )
+        self.assertEqual(status, 400, body)
+        conn = server.get_db()
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(count, 0)
+
+    def test_30_coarse_fix_never_advertises_tighter_proximity(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_here", coords=HERE, created_at=_ts(1))
+            _seed(conn, "p_here2", coords=(12.9721, 77.5951), created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body, _ = self._request(_nearby_path("&limit=1", accuracy=4000), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        # A 4 km-accurate fix cannot support a 1 km claim.
+        self.assertGreaterEqual(body["radius_km"], 5.0)
+        post = body["feed"][0]
+        self.assertNotEqual(post["distance_bucket"], "Within 1 km")
+        self.assertNotIn("Within 1 km", post["location_label"])
+
+        # The same post with an accurate fix is truthfully labelled.
+        status, body, _ = self._request(_nearby_path("&limit=1", accuracy=15), token=TOKEN_VIEWER)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["radius_km"], 1.0)
+        self.assertEqual(body["feed"][0]["distance_bucket"], "Within 1 km")
+
+    def test_29_migration_is_additive_idempotent_and_never_invents(self):
+        conn = server.get_db()
+        try:
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(posts)").fetchall()]
+            for column in ("location_lat", "location_lon", "location_accuracy"):
+                self.assertIn(column, columns)
+            indexes = [row[1] for row in conn.execute("PRAGMA index_list(posts)").fetchall()]
+            self.assertIn("idx_posts_geo", indexes)
+
+            # Existing rows with a stored pair are backfilled on the next init.
+            _seed(conn, "p_backfill_ok", coords=None, created_at=_ts(1))
+            _seed(conn, "p_backfill_bad", coords=None, created_at=_ts(2))
+            conn.execute("UPDATE posts SET location_coords = '12.9720,77.5950' WHERE id = 'p_backfill_ok'")
+            conn.execute("UPDATE posts SET location_coords = 'not-a-coordinate' WHERE id = 'p_backfill_bad'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        server.init_db()  # idempotent: must not raise or duplicate anything
+
+        conn = server.get_db()
+        try:
+            good = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'p_backfill_ok'").fetchone()
+            bad = conn.execute("SELECT location_lat, location_lon FROM posts WHERE id = 'p_backfill_bad'").fetchone()
+            total = conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(posts)").fetchall()]
+        finally:
+            conn.close()
+        self.assertAlmostEqual(good[0], 12.9720)
+        self.assertAlmostEqual(good[1], 77.5950)
+        self.assertIsNone(bad[0])
+        self.assertIsNone(bad[1])
+        self.assertEqual(total, 2)
+        self.assertEqual(columns.count("location_lat"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

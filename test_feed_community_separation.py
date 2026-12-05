@@ -61,6 +61,20 @@ UID_BLOCKER = "u_sep_blocker"
 COMM_PUBLIC = "comm_sep_public"
 COMM_PRIVATE = "comm_sep_private"
 
+# Nearby is geographic: a valid request needs a viewer location, and a seeded
+# post needs coordinates to be a distance candidate. Co-locating the seeds in
+# this suite keeps its original purpose (community exclusion) intact.
+NEARBY_LAT = 12.9716
+NEARBY_LON = 77.5946
+NEARBY_ACCURACY = 20
+
+
+def _nearby_path(extra=""):
+    return (
+        "/api/feed?circle=nearby&lat=%s&lon=%s&accuracy=%s"
+        % (NEARBY_LAT, NEARBY_LON, NEARBY_ACCURACY)
+    ) + extra
+
 
 def tearDownModule():
     for key, value in _ORIGINAL_ENV.items():
@@ -98,6 +112,8 @@ def _seed_post(
     is_private=0,
     moderation_status="active",
     created_at=None,
+    lat=NEARBY_LAT,
+    lon=NEARBY_LON,
 ):
     if created_at is None:
         created_at = _ts(0)
@@ -106,11 +122,11 @@ def _seed_post(
         INSERT OR REPLACE INTO posts (
             id, user_id, author_name, author_handle, avatar_letter, avatar_url,
             campus, main_img, pip_img, caption, circle, region, location_city,
-            location_coords, is_private, moderation_status,
+            location_coords, location_lat, location_lon, is_private, moderation_status,
             primary_community_id, context_community_id, drop_id, cluster_id, created_at
         ) VALUES (
             ?, ?, ?, ?, 'S', '', ?, 'https://example.test/main.jpg',
-            'https://example.test/pip.jpg', ?, ?, 'all', ?, '', ?, ?, ?, ?, ?, ?, ?
+            'https://example.test/pip.jpg', ?, ?, 'all', ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
         """,
         (
@@ -122,6 +138,8 @@ def _seed_post(
             caption,
             circle,
             location_city,
+            lat,
+            lon,
             is_private,
             moderation_status,
             primary_community_id,
@@ -379,7 +397,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             "p_c_upper",
             "p_c_mixed_ws",
         }
-        for path in ("/api/feed?circle=all", "/api/feed?circle=nearby"):
+        for path in ("/api/feed?circle=all", _nearby_path()):
             s, r = self._request(path, token=TOKEN_VIEWER)
             self.assertEqual(s, 200)
             ids = set(m["id"] for m in r["feed"])
@@ -489,7 +507,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         self.assertEqual(r_pc["post"]["circle"], "community")
         persp_api_id = r_pc["post"]["id"]
 
-        for path in ("/api/feed?circle=all", "/api/feed?circle=nearby"):
+        for path in ("/api/feed?circle=all", _nearby_path()):
             s, r = self._request(path, token=TOKEN_VIEWER)
             self.assertEqual(s, 200)
             ids = [m["id"] for m in r["feed"]]
@@ -525,10 +543,13 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         finally:
             conn.close()
 
-        s_near, r_near = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        s_near, r_near = self._request(_nearby_path(), token=TOKEN_VIEWER)
         self.assertEqual(s_near, 200)
         near_ids = [m["id"] for m in r_near["feed"]]
-        self.assertEqual(near_ids, ["p_near_ok_2", "p_near_ok_1"])
+        # Nearby is proximity-based: every eligible personal post at the
+        # viewer's location is included regardless of its circle label, while
+        # every community-associated post stays out.
+        self.assertEqual(near_ids, ["p_foryou_only", "p_near_ok_2", "p_near_ok_1"])
 
         s_all, r_all = self._request("/api/feed?circle=all", token=TOKEN_VIEWER)
         self.assertEqual(s_all, 200)
@@ -562,7 +583,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         finally:
             conn.close()
 
-        for path in ("/api/feed?circle=all", "/api/feed?circle=nearby"):
+        for path in ("/api/feed?circle=all", _nearby_path()):
             s, r = self._request(path, token=TOKEN_OUTSIDER)
             self.assertEqual(s, 200)
             ids = [m["id"] for m in r["feed"]]
@@ -648,19 +669,30 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         for page in pages_all[:-1]:
             self.assertEqual(len(page["feed"]), 2)
 
-        seen_near, pages_near = self._walk_feed("/api/feed?circle=nearby&limit=2")
+        seen_near, pages_near = self._walk_feed(_nearby_path("&limit=2"))
         self.assertEqual(seen_near, expected_near)
         self.assertEqual(len(seen_near), len(set(seen_near)))
         for page in pages_near[:-1]:
             self.assertEqual(len(page["feed"]), 2)
 
-        # Legacy ISO timestamp cursor walk also remains isolated
+        # For You keeps its legacy ISO timestamp cursor semantics unchanged.
         s_leg, r_leg = self._request(
-            "/api/feed?circle=nearby&limit=3&cursor=" + urllib.parse.quote(_ts(55)),
+            "/api/feed?circle=all&limit=3&cursor=" + urllib.parse.quote(_ts(55)),
             token=TOKEN_VIEWER,
         )
         self.assertEqual(s_leg, 200)
         self.assertEqual([m["id"] for m in r_leg["feed"]], ["p_pag_ok_05", "p_pag_ok_04", "p_pag_ok_03"])
+
+        # Nearby cursors are opaque and versioned: a forged legacy-style value
+        # cannot bypass eligibility, it only restarts the first page.
+        s_forged, r_forged = self._request(
+            _nearby_path("&limit=3&cursor=" + urllib.parse.quote(_ts(55))),
+            token=TOKEN_VIEWER,
+        )
+        self.assertEqual(s_forged, 200)
+        forged_ids = [m["id"] for m in r_forged["feed"]]
+        self.assertEqual(forged_ids, ["p_pag_ok_08", "p_pag_ok_07", "p_pag_ok_06"])
+        self.assertTrue(all(i.startswith("p_pag_ok_") for i in forged_ids))
 
     def test_14_existing_privacy_moderation_block_auth_and_deletion_unchanged(self):
         self._clear_dynamic_rows()
@@ -680,7 +712,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             conn.close()
 
         # Viewer sees own private + public unblocked non-moderated personal posts
-        for path in ("/api/feed?circle=all", "/api/feed?circle=nearby"):
+        for path in ("/api/feed?circle=all", _nearby_path()):
             s, r = self._request(path, token=TOKEN_VIEWER)
             self.assertEqual(s, 200)
             self.assertEqual([m["id"] for m in r["feed"]], ["p_self_priv", "p_vis_ok"])
@@ -712,7 +744,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
             body={"postId": "p_vis_ok"},
         )
         self.assertEqual(s_del, 200, r_del)
-        s_after, r_after = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        s_after, r_after = self._request(_nearby_path(), token=TOKEN_VIEWER)
         self.assertEqual(s_after, 200)
         self.assertNotIn("p_vis_ok", [m["id"] for m in r_after["feed"]])
 
@@ -760,7 +792,16 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
 
         s_ws_nearby, r_ws_nearby = self._capture(
             TOKEN_VIEWER,
-            dict(base_media, circle="nearby", caption="Whitespace nearby drop", dropId="   "),
+            dict(
+                base_media,
+                circle="nearby",
+                caption="Whitespace nearby drop",
+                dropId="   ",
+                # Nearby is geographic: the capture carries the same fix the
+                # viewer queries with, so it is a distance candidate.
+                locationCoords="%s,%s" % (NEARBY_LAT, NEARBY_LON),
+                locationAccuracy=NEARBY_ACCURACY,
+            ),
         )
         self.assertEqual(s_ws_nearby, 201, r_ws_nearby)
         ws_nearby_post = r_ws_nearby["post"]
@@ -792,7 +833,7 @@ class FeedCommunitySeparationBackendTest(unittest.TestCase):
         self.assertNotIn(r_str["post"]["id"], ids_all)
         self.assertNotIn(r_cam["post"]["id"], ids_all)
 
-        st_near, d_near = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        st_near, d_near = self._request(_nearby_path(), token=TOKEN_VIEWER)
         self.assertEqual(st_near, 200)
         ids_near = {m["id"] for m in d_near["feed"]}
         self.assertIn(ws_nearby_post["id"], ids_near)
@@ -821,8 +862,11 @@ const RENDER = sliceBetween('function renderFeedCards(moments, container, option
 const SETUP_SCROLL = sliceBetween('function setupFeedInfiniteScroll(container, circle) {', 'async function loadMoreFeedMoments(circle) {');
 const LOAD_MORE = sliceBetween('async function loadMoreFeedMoments(circle) {', 'function attachCardInteractions(card, momentData) {');
 const SELECT_SUB_TAB = sliceBetween('function selectSubTab(circleName) {', 'async function loadNearbyScreen() {');
-const LOAD_NEARBY_FIRST = sliceBetween('async function loadNearbyScreen() {', 'function requestLocation() {');
 const LOAD_NEARBY = sliceBetween('// NEARBY SCREEN ENGINE', 'window.loadNearbyScreen = loadNearbyScreen;');
+// Nearby now has a single authoritative implementation: the former shadowed
+// first definition was removed. Both names are kept so the existing race
+// scenarios keep compiling, and both exercise the shipped function.
+const LOAD_NEARBY_FIRST = LOAD_NEARBY;
 const LIVE_PULSE = sliceBetween('async function openLivePulse(communityName) {', 'window.openLivePulse = openLivePulse;');
 const RENDER_COMM = sliceBetween('function renderCommunityCards(moments, container, mode) {', 'window.renderCommunityCards = renderCommunityCards;');
 const OPEN_CLUSTER_MODAL = sliceBetween('async function openMomentClusterModal(clusterId, momentId) {', 'window.openMomentClusterModal = openMomentClusterModal;');
@@ -1035,6 +1079,15 @@ function makeSandbox(initialCircle, opts) {
 
   const env = {
     window: { KandidObservability: null, location: { reload() {} } },
+    // Nearby is geographic: it asks for a browser fix before querying, so the
+    // sandbox provides a deterministic one and the request stays observable.
+    navigator: {
+      geolocation: {
+        getCurrentPosition: (success) => success({
+          coords: { latitude: 12.9716, longitude: 77.5946, accuracy: 10 }
+        })
+      }
+    },
     document: doc,
     state: state,
     localStorage: storage,
@@ -4269,7 +4322,7 @@ class FeedCommunitySeparationPostgresTest(unittest.TestCase):
         self.assertEqual(st_all, 200, res_all)
         self.assertEqual({m["id"] for m in res_all["feed"]}, {"pg_p_personal", "pg_p_nearby", "pg_p_pers_cls"})
 
-        st_near, res_near = self._request("/api/feed?circle=nearby", token=TOKEN_VIEWER)
+        st_near, res_near = self._request(_nearby_path(), token=TOKEN_VIEWER)
         self.assertEqual(st_near, 200, res_near)
         self.assertEqual({m["id"] for m in res_near["feed"]}, {"pg_p_nearby"})
 

@@ -32,6 +32,7 @@ from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 
 import conditional_requests
+import nearby_geo
 import release_identity
 
 try:
@@ -4334,6 +4335,45 @@ def _init_db_schema(conn, cursor, is_pg):
     ]:
         _ensure_column(cursor, is_pg, posts_cols, "posts", col, col_def, catch=BaseException)
 
+    # Nearby geographic eligibility (additive, idempotent, backward compatible).
+    # posts.location_coords stays the canonical private text form; the REAL
+    # columns are the queryable projection used for distance work. Coordinates
+    # are user-supplied and therefore never derived from a city or campus label:
+    # a post with no usable coordinates is excluded from distance results
+    # instead of being given invented ones.
+    for col, col_def in [
+        ("location_lat", "REAL DEFAULT NULL"),
+        ("location_lon", "REAL DEFAULT NULL"),
+        ("location_accuracy", "REAL DEFAULT NULL")
+    ]:
+        _ensure_column(cursor, is_pg, posts_cols, "posts", col, col_def, catch=BaseException)
+    try:
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_posts_geo "
+            "ON posts (location_lat, location_lon)"
+        )
+    except BaseException:
+        pass
+    # Backfill only from coordinates that were already stored with the post and
+    # still validate. Nothing is inferred, and reruns are no-ops because rows
+    # with a value are skipped.
+    try:
+        cursor.execute(
+            "SELECT id, location_coords FROM posts "
+            "WHERE location_coords IS NOT NULL AND location_coords != '' "
+            "AND location_lat IS NULL"
+        )
+        for row in cursor.fetchall():
+            parsed = nearby_geo.coords_from_text(row[1])
+            if not parsed:
+                continue
+            cursor.execute(
+                "UPDATE posts SET location_lat = ?, location_lon = ? WHERE id = ?",
+                (parsed[0], parsed[1], row[0]),
+            )
+    except BaseException:
+        pass
+
     # Auto-migrations for communities table (status, location_context)
     cursor.execute("PRAGMA table_info(communities)")
     comm_cols = [row[1] for row in cursor.fetchall()]
@@ -6258,6 +6298,205 @@ def build_non_community_post_where_clauses(alias=""):
     ]
 
 
+# Precise coordinates are private server-side state. Anything that will be
+# serialised to a client (feed, moment retrieval, capture echo, global window)
+# has these fields removed first; a coarse city label is the only location
+# information a response may carry.
+PRIVATE_LOCATION_FIELDS = (
+    "location_coords",
+    "location_lat",
+    "location_lon",
+    "location_accuracy",
+)
+
+
+def _strip_private_location(payload):
+    if isinstance(payload, dict):
+        for field in PRIVATE_LOCATION_FIELDS:
+            payload.pop(field, None)
+    return payload
+
+
+def _nearby_radius_rows(cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km):
+    """Eligible posts inside ``radius_km`` of the viewer, distance-annotated.
+
+    A bounding box narrows the candidate set in SQL (indexed on
+    ``(location_lat, location_lon)``) and the exact great-circle distance is
+    applied afterwards. A post with missing or out-of-range coordinates is
+    skipped: it is never given an invented location.
+    """
+    min_lat, max_lat, min_lon, max_lon = nearby_geo.bounding_box(viewer_lat, viewer_lon, radius_km)
+    sql = (
+        "SELECT * FROM posts WHERE " + where_sql
+        + " AND posts.location_lat IS NOT NULL AND posts.location_lon IS NOT NULL"
+        " AND posts.location_lat BETWEEN ? AND ? AND posts.location_lon BETWEEN ? AND ?"
+        " ORDER BY posts.created_at DESC, posts.id DESC LIMIT ?"
+    )
+    params = list(base_params) + [min_lat, max_lat, min_lon, max_lon, nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
+    cursor.execute(sql, tuple(params))
+    rows = []
+    for raw in cursor.fetchall():
+        row = dict(raw)
+        try:
+            lat = float(row.get("location_lat"))
+            lon = float(row.get("location_lon"))
+        except (TypeError, ValueError):
+            continue
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            continue
+        distance = nearby_geo.haversine_km((viewer_lat, viewer_lon), (lat, lon))
+        if distance is None or distance > radius_km + 1e-9:
+            continue
+        row["_distance_km"] = distance
+        rows.append(row)
+    return nearby_geo.sort_radius_rows(rows)
+
+
+def _nearby_city_rows(cursor, where_sql, base_params, viewer_city):
+    """Same-city fallback candidates: city-level only, never a distance.
+
+    Restricted to posts without usable coordinates, so the fallback set is
+    disjoint from distance results by construction and can never duplicate a
+    primary-radius row. Requires a verified viewer city and a stored post city
+    label; a campus string is not a city and is never used here.
+    """
+    target_city = nearby_geo.normalize_city_label(viewer_city).lower()
+    if not target_city:
+        return []
+    sql = (
+        "SELECT * FROM posts WHERE " + where_sql
+        + " AND posts.location_lat IS NULL"
+        " AND posts.location_city IS NOT NULL AND posts.location_city != ''"
+        " ORDER BY posts.created_at DESC, posts.id DESC LIMIT ?"
+    )
+    params = list(base_params) + [nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
+    cursor.execute(sql, tuple(params))
+    rows = []
+    for raw in cursor.fetchall():
+        row = dict(raw)
+        if nearby_geo.normalize_city_label(row.get("location_city")).lower() != target_city:
+            continue
+        rows.append(row)
+    return nearby_geo.sort_city_rows(rows)
+
+
+def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_param, limit_val, viewer_city):
+    """Geographic Nearby page assembly.
+
+    Every page re-applies the complete eligibility predicate supplied by the
+    caller (visibility, blocks, moderation and the authoritative
+    non-community rule), so a cursor can never bypass eligibility. The chosen
+    radius tier is frozen into the cursor, so a pagination walk cannot change
+    radius and cannot duplicate or skip rows.
+    """
+    viewer_lat = viewer_location["lat"]
+    viewer_lon = viewer_location["lon"]
+    # A fix that is only accurate to N metres cannot honestly support a radius
+    # smaller than N: the smallest usable tier is floored at the fix accuracy.
+    min_radius_km = max(0.0, float(viewer_location.get("accuracy") or 0.0) / 1000.0)
+    last_index = len(nearby_geo.NEARBY_RADIUS_TIERS_KM) - 1
+    city_hash = nearby_geo.city_scope_hash(viewer_city)
+    cursor_page = nearby_geo.decode_nearby_cursor(cursor_param)
+    if cursor_page and cursor_page["m"] == nearby_geo.CITY_SCOPE and cursor_page.get("ch") != city_hash:
+        # The viewer's city changed mid-walk: restart rather than mixing scopes.
+        cursor_page = None
+    if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
+        if nearby_geo.NEARBY_RADIUS_TIERS_KM[cursor_page["t"]] < min_radius_km:
+            cursor_page = None
+
+    scanned = _nearby_radius_rows(
+        cursor, where_sql, base_params, viewer_lat, viewer_lon, nearby_geo.NEARBY_MAX_RADIUS_KM
+    )
+    radius_index, radius_km = nearby_geo.select_radius_tier(
+        [row["_distance_km"] for row in scanned], limit_val + 1
+    )
+    while radius_index < last_index and radius_km < min_radius_km:
+        radius_index += 1
+        radius_km = nearby_geo.NEARBY_RADIUS_TIERS_KM[radius_index]
+    if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
+        radius_index = cursor_page["t"]
+        radius_km = nearby_geo.NEARBY_RADIUS_TIERS_KM[radius_index]
+
+    if cursor_page and cursor_page["m"] == nearby_geo.CITY_SCOPE:
+        candidates = [
+            row for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
+            if nearby_geo.after_city_cursor(row.get("created_at"), row.get("id"), cursor_page)
+        ]
+        page = candidates[:limit_val]
+        has_more = len(candidates) > len(page)
+        next_cursor = ""
+        if has_more and page:
+            next_cursor = nearby_geo.encode_nearby_cursor({
+                "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                "m": nearby_geo.CITY_SCOPE,
+                "ts": str(page[-1].get("created_at") or ""),
+                "id": str(page[-1].get("id") or ""),
+                "ch": city_hash,
+            })
+        return {
+            "posts": page,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "nearby_scope": nearby_geo.CITY_SCOPE,
+            "radius_km": None,
+        }
+
+    radius_page_source = [row for row in scanned if row["_distance_km"] <= radius_km + 1e-9]
+    if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
+        radius_page_source = [
+            row for row in radius_page_source
+            if nearby_geo.after_radius_cursor(row["_distance_km"], row.get("created_at"), row.get("id"), cursor_page)
+        ]
+    page = radius_page_source[:limit_val]
+    more_radius = len(radius_page_source) > len(page)
+    next_cursor = ""
+    has_more = more_radius
+    if more_radius and page:
+        # The distance is stored unrounded: rounding down would make the row it
+        # came from compare as "after" itself and repeat on the next page.
+        next_cursor = nearby_geo.encode_nearby_cursor({
+            "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+            "m": nearby_geo.RADIUS_SCOPE,
+            "t": radius_index,
+            "d": float(page[-1]["_distance_km"]),
+            "ts": str(page[-1].get("created_at") or ""),
+            "id": str(page[-1].get("id") or ""),
+        })
+    elif radius_index == len(nearby_geo.NEARBY_RADIUS_TIERS_KM) - 1 and len(page) < limit_val and viewer_city:
+        # Only once the largest radius has been exhausted, and only while the
+        # page is still short: same-city content is a labelled fallback, never
+        # a substitute for measured proximity.
+        seen = set(row.get("id") for row in page)
+        city_candidates = [
+            row for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
+            if row.get("id") not in seen
+        ]
+        fill = city_candidates[:max(0, limit_val - len(page))]
+        page.extend(fill)
+        remaining_city = city_candidates[len(fill):]
+        if remaining_city and fill:
+            has_more = True
+            next_cursor = nearby_geo.encode_nearby_cursor({
+                "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                "m": nearby_geo.CITY_SCOPE,
+                "ts": str(fill[-1].get("created_at") or ""),
+                "id": str(fill[-1].get("id") or ""),
+                "ch": city_hash,
+            })
+    page_scope = nearby_geo.RADIUS_SCOPE
+    if page and all(row.get("_distance_km") is None for row in page):
+        # A page made only of fallback rows is a city-scoped page; a mixed page
+        # keeps the radius scope and marks each fallback row individually.
+        page_scope = nearby_geo.CITY_SCOPE
+    return {
+        "posts": page,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "nearby_scope": page_scope,
+        "radius_km": radius_km,
+    }
+
+
 def get_current_user(headers, body=None, query=None, require_session=False):
     auth = headers.get("Authorization", "")
     token = None
@@ -7747,6 +7986,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(404, {"error": "Moment not found", "success": False})
 
             post_dict = dict(row)
+            _strip_private_location(post_dict)
             post_dict["moderation_status"] = post_dict.get("moderation_status") or "active"
             post_dict["is_private"] = bool(post_dict.get("is_private"))
 
@@ -8219,6 +8459,24 @@ class KandidHandler(SimpleHTTPRequestHandler):
         if path == "/api/feed":
             circle = (query.get("circle", ["all"])[0] or "all").strip().lower()
             cursor_param = query.get("cursor", [""])[0].strip()
+            # Nearby is geographic. The viewer's coordinates are validated here
+            # and used for this query only: never persisted, logged, cached or
+            # echoed back. A supplied-but-unusable coordinate is a client error
+            # rather than a silent fallback to a circle label.
+            viewer_location = None
+            if circle == "nearby":
+                try:
+                    viewer_location = nearby_geo.parse_viewer_location(
+                        query.get("lat", [""])[0],
+                        query.get("lon", [""])[0],
+                        query.get("accuracy", [""])[0],
+                    )
+                except nearby_geo.InvalidLocation as exc:
+                    return self.send_json(
+                        400,
+                        {"success": False, "error": "Invalid location", "code": "INVALID_LOCATION", "detail": str(exc)},
+                        headers={"Cache-Control": "private, no-store"},
+                    )
             try:
                 limit_val = int(query.get("limit", ["20"])[0])
                 limit_val = max(1, min(50, limit_val))
@@ -8247,7 +8505,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
             where_clauses.extend(build_non_community_post_where_clauses())
 
             if circle == "nearby":
-                where_clauses.append("LOWER(TRIM(COALESCE(posts.circle, ''))) IN ('nearby', 'campus')")
+                # No circle-label predicate: 'nearby'/'campus' is never proof of
+                # proximity. Eligibility is distance-based below.
+                pass
             elif circle in ["campus", "global"]:
                 where_clauses.append("LOWER(TRIM(COALESCE(posts.circle, ''))) = ?")
                 params.append(circle)
@@ -8264,33 +8524,72 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 params.append(user_id)
                 params.append(user_id)
 
-            if cursor_param:
-                cursor_page = decode_feed_cursor(cursor_param)
-                if cursor_page and cursor_page.get("circle") and cursor_page["circle"] != circle:
-                    cursor_page = None
-                if cursor_page:
-                    if cursor_page.get("id"):
-                        where_clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
-                        params.append(cursor_page["created_at"])
-                        params.append(cursor_page["created_at"])
-                        params.append(cursor_page["id"])
-                    else:
-                        # Legacy timestamp-only cursors have no tie-breaker.
-                        where_clauses.append("created_at < ?")
-                        params.append(cursor_page["created_at"])
+            nearby_meta = {}
+            if circle == "nearby":
+                if viewer_location is None:
+                    # No viewer fix means no geographic evidence. Answering with
+                    # the circle label would be fabricated proximity, so the
+                    # client is asked for a location instead.
+                    conn.close()
+                    return self.send_json(200, {
+                        "success": True,
+                        "feed": [],
+                        "next_cursor": "",
+                        "has_more": False,
+                        "nearby_scope": nearby_geo.LOCATION_REQUIRED_SCOPE,
+                        "location_required": True,
+                        "radius_km": None,
+                        "eligibility_version": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                    }, headers={"Cache-Control": "private, no-store"})
 
-            sql = "SELECT * FROM posts WHERE " + " AND ".join(where_clauses) + " ORDER BY created_at DESC, id DESC LIMIT ?"
-            params.append(limit_val + 1)
+                # City comes from the edge, never from a client-supplied name.
+                viewer_city = (self.headers.get("CF-IPCity") or "").strip()
+                nearby_result = _query_nearby_feed(
+                    cursor,
+                    " AND ".join(where_clauses),
+                    params,
+                    viewer_location,
+                    cursor_param,
+                    limit_val,
+                    viewer_city,
+                )
+                posts = nearby_result["posts"]
+                has_more = nearby_result["has_more"]
+                next_cursor = nearby_result["next_cursor"]
+                nearby_meta = {
+                    "nearby_scope": nearby_result["nearby_scope"],
+                    "radius_km": nearby_result["radius_km"],
+                    "location_required": False,
+                    "eligibility_version": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                }
+            else:
+                if cursor_param:
+                    cursor_page = decode_feed_cursor(cursor_param)
+                    if cursor_page and cursor_page.get("circle") and cursor_page["circle"] != circle:
+                        cursor_page = None
+                    if cursor_page:
+                        if cursor_page.get("id"):
+                            where_clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+                            params.append(cursor_page["created_at"])
+                            params.append(cursor_page["created_at"])
+                            params.append(cursor_page["id"])
+                        else:
+                            # Legacy timestamp-only cursors have no tie-breaker.
+                            where_clauses.append("created_at < ?")
+                            params.append(cursor_page["created_at"])
 
-            cursor.execute(sql, tuple(params))
-            raw_posts = [dict(r) for r in cursor.fetchall()]
+                sql = "SELECT * FROM posts WHERE " + " AND ".join(where_clauses) + " ORDER BY created_at DESC, id DESC LIMIT ?"
+                params.append(limit_val + 1)
 
-            has_more = len(raw_posts) > limit_val
-            posts = raw_posts[:limit_val]
+                cursor.execute(sql, tuple(params))
+                raw_posts = [dict(r) for r in cursor.fetchall()]
 
-            next_cursor = ""
-            if has_more and posts:
-                next_cursor = encode_feed_cursor(posts[-1].get("created_at", ""), posts[-1].get("id", ""), circle)
+                has_more = len(raw_posts) > limit_val
+                posts = raw_posts[:limit_val]
+
+                next_cursor = ""
+                if has_more and posts:
+                    next_cursor = encode_feed_cursor(posts[-1].get("created_at", ""), posts[-1].get("id", ""), circle)
 
             # One grouped reaction query (constant statement count). Skipped
             # entirely for an empty page: `IN ()` is invalid SQL.
@@ -8327,13 +8626,36 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 p["primary_community_name"] = ""
                 p["context_community_id"] = ""
                 p["drop_id"] = ""
+
+                # Precise coordinates are private: they are removed here and
+                # never reach a response, a cache or a log line. Only a coarse
+                # city-level label and a distance bucket may be exposed.
+                distance_km = p.pop("_distance_km", None)
+                _strip_private_location(p)
+                if circle == "nearby":
+                    scope = nearby_geo.RADIUS_SCOPE if distance_km is not None else nearby_geo.CITY_SCOPE
+                    # The label includes the fix uncertainty, so an imprecise
+                    # fix never advertises a tighter bucket than it can support.
+                    labelled_km = distance_km
+                    if labelled_km is not None:
+                        labelled_km = labelled_km + float(viewer_location.get("accuracy") or 0.0) / 1000.0
+                    p["location_scope"] = scope
+                    p["distance_bucket"] = nearby_geo.distance_bucket(labelled_km)
+                    p["location_label"] = nearby_geo.public_location_label(
+                        p.get("location_city"), scope, labelled_km
+                    )
             conn.close()
-            return self.send_json(200, {
+            payload = {
                 "success": True,
                 "feed": posts,
                 "next_cursor": next_cursor,
                 "has_more": has_more
-            })
+            }
+            payload.update(nearby_meta)
+            if circle == "nearby":
+                # Location-scoped and viewer-specific: never shareable cacheable.
+                return self.send_json(200, payload, headers={"Cache-Control": "private, no-store"})
+            return self.send_json(200, payload)
 
         # Single-moment retrieval for notification deep links.
         # Visibility mirrors /api/feed (moderation, drops, private moments,
@@ -10534,6 +10856,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
 
             for m in moments:
+                _strip_private_location(m)
                 m["realmojis"] = realmoji_map.get(m["id"], {})
                 if not m.get("timeAgo"):
                     m["timeAgo"] = "18 MIN AGO"
@@ -16386,7 +16709,26 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             location_city = body.get("location_city") or body.get("locationCity") or cf_city or user.get("campus", "Central Campus")
             region = body.get("region") or cf_region or ""
-            location_coords = body.get("locationCoords", "")
+            # Nearby coordinates are validated before anything is written. A
+            # malformed or out-of-range pair is rejected outright rather than
+            # stored and later trusted. Absent coordinates are allowed: the
+            # post simply stays out of distance-based Nearby.
+            raw_location_coords = body.get("locationCoords", body.get("location_coords", ""))
+            try:
+                published_location = nearby_geo.parse_publish_coordinates(
+                    raw_location_coords,
+                    body.get("locationAccuracy", body.get("location_accuracy")),
+                )
+            except nearby_geo.InvalidLocation:
+                return self.send_json(400, {"success": False, "error": "Invalid location coordinates"})
+            location_coords = ""
+            location_lat = None
+            location_lon = None
+            location_accuracy = None
+            if published_location:
+                location_lat, location_lon, location_accuracy = published_location
+                # Private canonical form; never returned by any public endpoint.
+                location_coords = nearby_geo.coords_to_text(location_lat, location_lon)
             iso = body.get("iso", "ISO 400")
             aperture = body.get("aperture", "f/2.8")
             shutter = body.get("shutter", "1/250s")
@@ -16525,9 +16867,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 circle = "community"
 
             conn.execute("""
-                INSERT INTO posts (id, user_id, author_name, author_handle, avatar_letter, avatar_url, campus, main_img, pip_img, caption, circle, region, location_city, location_coords, exif_iso, exif_aperture, exif_shutter, is_private, event_id, audio_url, audio_duration, motion_url, primary_community_id, context_community_id, context_location, drop_id, cluster_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (post_id, user["id"], user.get("name", "Student"), user.get("handle", "user"), user.get("avatar_letter") or (user.get("name", "K")[0]).upper(), user.get("avatar_url", ""), location_city, main_img, pip_img, caption, circle, region, location_city, location_coords, iso, aperture, shutter, event_id, audio_url, audio_duration, motion_url, primary_comm, context_comm, context_loc, drop_id, cluster_id))
+                INSERT INTO posts (id, user_id, author_name, author_handle, avatar_letter, avatar_url, campus, main_img, pip_img, caption, circle, region, location_city, location_coords, location_lat, location_lon, location_accuracy, exif_iso, exif_aperture, exif_shutter, is_private, event_id, audio_url, audio_duration, motion_url, primary_community_id, context_community_id, context_location, drop_id, cluster_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (post_id, user["id"], user.get("name", "Student"), user.get("handle", "user"), user.get("avatar_letter") or (user.get("name", "K")[0]).upper(), user.get("avatar_url", ""), location_city, main_img, pip_img, caption, circle, region, location_city, location_coords, location_lat, location_lon, location_accuracy, iso, aperture, shutter, event_id, audio_url, audio_duration, motion_url, primary_comm, context_comm, context_loc, drop_id, cluster_id))
             
             if cluster_id:
                 cursor_cls = conn.cursor()
@@ -16575,6 +16917,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             cursor.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
             new_post = dict(cursor.fetchone())
+            # Even the author does not receive raw coordinates back: they are
+            # not needed client-side and must never enter a client cache.
+            _strip_private_location(new_post)
             new_post["realmojis"] = {}
             new_post["timeAgo"] = "JUST NOW"
             conn.close()
