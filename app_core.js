@@ -15494,6 +15494,37 @@ function _chatAppendOverlapLength(cached, fresh) {
   return -1;
 }
 
+// A live insert slides the server's newest-N window forward, so the oldest
+// message(s) of the previous window drop out of it. With older pages already
+// loaded, those messages are newer than everything in chatOlderMessages and
+// older than the new window, so without this they fall into the gap between
+// the two stores and vanish from the thread. Returns that contiguous prefix of
+// the previous window (chronological) so it can be kept as older history.
+function _chatSeamOrphans(priorLoaded, fresh) {
+  if (!Array.isArray(priorLoaded) || !priorLoaded.length) return [];
+  if (!Array.isArray(fresh) || !fresh.length) return [];
+  var i;
+  var freshIds = {};
+  for (i = 0; i < fresh.length; i++) {
+    if (fresh[i] && fresh[i].id) freshIds[String(fresh[i].id)] = true;
+  }
+  // The window only slides forward, so the dropped messages are the prefix of
+  // the previous window that ends where the new window begins.
+  var cut = -1;
+  for (i = 0; i < priorLoaded.length; i++) {
+    var probe = priorLoaded[i];
+    if (probe && probe.id && freshIds[String(probe.id)]) { cut = i; break; }
+  }
+  // No overlap at all: not a slid window, so never guess across threads.
+  if (cut <= 0) return [];
+  var out = [];
+  for (i = 0; i < cut; i++) {
+    var orphan = priorLoaded[i];
+    if (orphan && orphan.id && !freshIds[String(orphan.id)]) out.push(orphan);
+  }
+  return out;
+}
+
 function appendFreshChatMessages(container, cached, fresh) {
   if (!container || !Array.isArray(cached) || !cached.length || !Array.isArray(fresh) || !fresh.length) return false;
   var dropped = _chatAppendOverlapLength(cached, fresh);
@@ -16841,7 +16872,36 @@ async function loadChatMessages(userId, isSilent = false) {
       state.chatHasMore = (data.has_more === true);
     }
 
-    var allMessages = state.chatOlderMessages.concat(data.messages);
+    // Keep any message that slid off the back of the window instead of dropping
+    // it. They are newer than the existing older history, so they append to it;
+    // this keeps chatOldestId (and therefore the pagination cursor) at the real
+    // oldest loaded message.
+    if (!isNewConversation && state.chatOlderMessages.length && priorMessages.length) {
+      var seamOrphans = _chatSeamOrphans(priorMessages, data.messages);
+      if (seamOrphans.length) {
+        var seamKnown = {};
+        state.chatOlderMessages.forEach(function(m) {
+          if (m && m.id) seamKnown[String(m.id)] = true;
+        });
+        seamOrphans = seamOrphans.filter(function(m) {
+          return m && m.id && !seamKnown[String(m.id)];
+        });
+        if (seamOrphans.length) state.chatOlderMessages = state.chatOlderMessages.concat(seamOrphans);
+      }
+    }
+
+    // One id, one bubble: overlapping live/history responses can repeat ids.
+    var seamSeen = {};
+    var seamMerged = [];
+    state.chatOlderMessages.concat(data.messages).forEach(function(m) {
+      if (!m || !m.id) return;
+      var key = String(m.id);
+      if (seamSeen[key]) return;
+      seamSeen[key] = true;
+      seamMerged.push(m);
+    });
+
+    var allMessages = seamMerged;
     state.chatOldestId = allMessages.length ? allMessages[0].id : null;
 
     // Only jump to the bottom on open or when already near the bottom; never yank
@@ -17224,8 +17284,14 @@ async function loadOlderChatMessages() {
       (state.chatLoadedMessages || []).forEach(function(m) {
         if (m && m.id) knownIds[String(m.id)] = true;
       });
+      // Stable-id dedupe: drop ids already shown and ids repeated in this page.
+      var pageSeen = {};
       data.messages = data.messages.filter(function(m) {
-        return m && m.id && !knownIds[String(m.id)];
+        if (!m || !m.id) return false;
+        var key = String(m.id);
+        if (knownIds[key] || pageSeen[key]) return false;
+        pageSeen[key] = true;
+        return true;
       });
 
       if (!data.messages.length) {
