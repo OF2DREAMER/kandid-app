@@ -3814,6 +3814,40 @@ def _pg_index_validity(cursor, table_name, index_name):
     return bool(row[0])
 
 
+def _log_optional_backfill_failure(exc):
+    """Report a non-fatal optional geo-backfill failure without leaking secrets.
+
+    Only the exception class and, when present, the PostgreSQL SQLSTATE are
+    recorded. The exception message, DSN, host, user, password and any bound
+    values are deliberately omitted: driver messages can echo connection
+    details, and the rows being backfilled carry private coordinates.
+    """
+    reason = type(exc).__name__
+    try:
+        sqlstate = str(getattr(exc, "pgcode", "") or "")[:16]
+    except Exception:
+        sqlstate = ""
+    try:
+        log_operational_event(
+            "nearby_geo_backfill_failed",
+            category="db",
+            properties={
+                "phase": "nearby_geo_backfill",
+                "exception_type": reason[:64],
+                "sqlstate": sqlstate,
+            },
+            level="WARNING",
+        )
+    except Exception:
+        pass
+    detail = ("sqlstate=" + sqlstate) if sqlstate else "no sqlstate"
+    print(
+        "[DB] WARNING: optional Nearby geo backfill failed (%s, %s); "
+        "startup continues and the uncommitted rows will be retried on the next startup."
+        % (reason, detail)
+    )
+
+
 def _backfill_posts_geo_sqlite(cursor, limit=None):
     """Bounded legacy location_coords -> (location_lat, location_lon) backfill for SQLite.
 
@@ -3971,8 +4005,11 @@ def init_db():
     serves on a half-initialised schema.
 
     Bounded PostgreSQL legacy geo coordinate backfill runs post-commit after the
-    advisory lock is released. On SQLite nothing PostgreSQL-specific is
-    executed and the single init transaction behaviour is preserved.
+    advisory lock is released. It is optional maintenance: a failure is logged
+    and startup continues, because the mandatory schema transaction has already
+    committed and the next startup retries the uncommitted rows. On SQLite
+    nothing PostgreSQL-specific is executed and the single init transaction
+    behaviour is preserved.
     """
     conn = get_db()
     cursor = conn.cursor()
@@ -3998,7 +4035,15 @@ def init_db():
     conn.close()
 
     if is_pg and DATABASE_URL:
-        _backfill_posts_geo_pg(DATABASE_URL)
+        # Optional data upkeep only: the schema transaction above has already
+        # committed, and the backfill is bounded, idempotent and committed per
+        # chunk, so a failure here must never decide whether the process
+        # starts. Rows that were not committed stay eligible and are retried on
+        # the next startup or by an explicit rerun.
+        try:
+            _backfill_posts_geo_pg(DATABASE_URL)
+        except Exception as exc:
+            _log_optional_backfill_failure(exc)
 
     # Start automated Drop lifecycle processor daemon
     try:
@@ -6699,14 +6744,42 @@ def _nearby_city_rows(cursor, where_sql, base_params, viewer_city):
     return nearby_geo.sort_city_rows(rows)
 
 
+def _nearby_tier_rows(cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km, uncertainty_km):
+    """Eligible non-community rows conservatively inside one radius tier.
+
+    The caller's full eligibility predicate is passed through unchanged, so the
+    community exclusion is re-applied for every tier (including expansion
+    tiers) exactly as it is for the tightest ring.
+    """
+    return [
+        row for row in _nearby_radius_rows(
+            cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km
+        )
+        if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= radius_km + 1e-9
+    ]
+
+
+def _nearby_radius_fence(row):
+    """Cursor-shaped position of one returned row inside the radius ordering."""
+    return {
+        "m": nearby_geo.RADIUS_SCOPE,
+        "d": float(row["_distance_km"]),
+        "ts": str(row.get("created_at") or ""),
+        "id": str(row.get("id") or ""),
+    }
+
+
 def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_param, limit_val, viewer_city):
-    """Geographic Nearby page assembly.
+    """Geographic Nearby page assembly with progressive radius expansion.
 
     Every page re-applies the complete eligibility predicate supplied by the
     caller (visibility, blocks, moderation and the authoritative
     non-community rule), uses encrypted HMAC-authenticated cursors bound to the
     viewer's grid cell so distances cannot be decoded or replayed across cells,
-    and probes tightest radius tiers upward before wider rings.
+    and walks the 1 km -> 5 km -> 25 km rings: a page is filled from the
+    tightest ring first, the walk only widens once the current ring has nothing
+    left after the cursor, and same-city fallback starts only after the 25 km
+    ring is exhausted.
     """
     viewer_lat = viewer_location["lat"]
     viewer_lon = viewer_location["lon"]
@@ -6716,6 +6789,18 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
     city_hash = nearby_geo.city_scope_hash(viewer_city)
     viewer_cell = nearby_geo.viewer_cell_hash(viewer_lat, viewer_lon)
     cursor_secret = _nearby_cursor_secret()
+
+    tier_cache = {}
+
+    def _tier_rows(tier_index):
+        """Eligible rows of one ring, scanned at most once per page assembly."""
+        if tier_index not in tier_cache:
+            tier_cache[tier_index] = _nearby_tier_rows(
+                cursor, where_sql, base_params, viewer_lat, viewer_lon,
+                nearby_geo.NEARBY_RADIUS_TIERS_KM[tier_index], uncertainty_km,
+            )
+        return tier_cache[tier_index]
+
     cursor_page = nearby_geo.decode_nearby_cursor(cursor_param, secret=cursor_secret)
     if cursor_page and cursor_page["m"] == nearby_geo.CITY_SCOPE and cursor_page.get("ch") != city_hash:
         # The viewer's city changed mid-walk: restart rather than mixing scopes.
@@ -6750,71 +6835,69 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
             "radius_km": None,
         }
 
+    start_index = 0
+    fence = None
     if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
-        radius_index = cursor_page["t"]
-        radius_km = nearby_geo.NEARBY_RADIUS_TIERS_KM[radius_index]
-        scanned = [
-            row for row in _nearby_radius_rows(
-                cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km
-            )
-            if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= radius_km + 1e-9
-        ]
+        # ``t`` records the tier to resume scanning and ``d``/``ts``/``id`` the
+        # exact position of the last returned row. Both survive tier expansion,
+        # so a cursor issued before expansion existed still resumes correctly:
+        # it continues at its own ring and widens when that ring is exhausted.
+        start_index = cursor_page["t"]
+        fence = {
+            "m": nearby_geo.RADIUS_SCOPE,
+            "d": cursor_page["d"],
+            "ts": cursor_page["ts"],
+            "id": cursor_page["id"],
+        }
     else:
         probe_idx = 0
         while probe_idx < last_index and nearby_geo.NEARBY_RADIUS_TIERS_KM[probe_idx] < min_radius_km:
             probe_idx += 1
-        radius_index = probe_idx
-        radius_km = nearby_geo.NEARBY_RADIUS_TIERS_KM[radius_index]
-        scanned = []
-        while probe_idx <= last_index:
-            probe_radius = nearby_geo.NEARBY_RADIUS_TIERS_KM[probe_idx]
-            scanned = [
-                row for row in _nearby_radius_rows(
-                    cursor, where_sql, base_params, viewer_lat, viewer_lon, probe_radius
-                )
-                if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= probe_radius + 1e-9
-            ]
-            radius_index = probe_idx
-            radius_km = probe_radius
-            if len(scanned) >= limit_val + 1 or probe_idx == last_index:
+        start_index = probe_idx
+        # First page only: keep the existing smallest-tier-first behaviour by
+        # starting at the tightest ring that can fill one page, so a dense 1 km
+        # ring is not padded with 25 km content on page one.
+        while start_index < last_index:
+            if len(_tier_rows(start_index)) >= limit_val + 1:
                 break
-            probe_idx += 1
+            start_index += 1
 
-    radius_page_source = [
-        row for row in scanned
-        if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= radius_km + 1e-9
-    ]
-    if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
-        radius_page_source = [
-            row for row in radius_page_source
-            if nearby_geo.after_radius_cursor(row["_distance_km"], row.get("created_at"), row.get("id"), cursor_page)
-        ]
-    page = radius_page_source[:limit_val]
-    more_radius = len(radius_page_source) > len(page)
+    page = []
+    page_tier = start_index
+    scanned_tier = start_index
+    more_in_current_tier = False
+    while scanned_tier <= last_index and len(page) < limit_val:
+        candidates = _tier_rows(scanned_tier)
+        if fence is not None:
+            candidates = [
+                row for row in candidates
+                if nearby_geo.after_radius_cursor(
+                    row["_distance_km"], row.get("created_at"), row.get("id"), fence
+                )
+            ]
+        take = candidates[:limit_val - len(page)]
+        if take:
+            page.extend(take)
+            page_tier = scanned_tier
+            fence = _nearby_radius_fence(take[-1])
+        if len(page) >= limit_val:
+            more_in_current_tier = len(candidates) > len(take)
+            break
+        # This ring has nothing left after the cursor: widen instead of ending
+        # the walk (1 km -> 5 km -> 25 km).
+        scanned_tier += 1
+
     next_cursor = ""
-    has_more = more_radius
-    if more_radius and page:
-        # Encrypted cursor preserves full-precision ordering tie-breaker cleanly
-        # without exposing distance to clients.
-        next_cursor = nearby_geo.encode_nearby_cursor({
-            "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
-            "m": nearby_geo.RADIUS_SCOPE,
-            "t": radius_index,
-            "d": float(page[-1]["_distance_km"]),
-            "ts": str(page[-1].get("created_at") or ""),
-            "id": str(page[-1].get("id") or ""),
-            "vh": viewer_cell,
-        }, secret=cursor_secret)
-    elif radius_index == last_index and viewer_city:
-        # Once the largest radius is exhausted, transition to disjoint same-city
-        # fallback rows (both when the page has remaining capacity and when it
-        # hits exact limit_val with remaining city-level content).
-        seen = set(row.get("id") for row in page)
-        city_candidates = [
-            row for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
-            if row.get("id") not in seen
-        ]
-        if len(page) < limit_val:
+    has_more = False
+    if len(page) < limit_val:
+        # Every radius ring is exhausted; only same-city fallback can still add
+        # rows, and only under its existing trusted-proxy condition.
+        if viewer_city:
+            seen = set(row.get("id") for row in page)
+            city_candidates = [
+                row for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
+                if row.get("id") not in seen
+            ]
             fill = city_candidates[:max(0, limit_val - len(page))]
             page.extend(fill)
             remaining_city = city_candidates[len(fill):]
@@ -6827,15 +6910,51 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
                     "id": str(fill[-1].get("id") or ""),
                     "ch": city_hash,
                 }, secret=cursor_secret)
-        elif city_candidates and page:
+    else:
+        # Page is full: resume strictly after the last returned row. The active
+        # ring keeps priority; look ahead only so has_more is accurate and an
+        # empty ring is skipped instead of handed to the client as a dead page.
+        resume_tier = scanned_tier
+        if more_in_current_tier:
             has_more = True
+        else:
+            for look in range(scanned_tier + 1, last_index + 1):
+                look_rows = [
+                    row for row in _tier_rows(look)
+                    if nearby_geo.after_radius_cursor(
+                        row["_distance_km"], row.get("created_at"), row.get("id"), fence
+                    )
+                ]
+                if look_rows:
+                    has_more = True
+                    resume_tier = look
+                    break
+            if not has_more and scanned_tier >= last_index and viewer_city:
+                seen = set(row.get("id") for row in page)
+                if any(
+                    row.get("id") not in seen
+                    for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
+                ):
+                    has_more = True
+                    next_cursor = nearby_geo.encode_nearby_cursor({
+                        "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                        "m": nearby_geo.CITY_SCOPE,
+                        "ts": str(page[-1].get("created_at") or ""),
+                        "id": str(page[-1].get("id") or ""),
+                        "ch": city_hash,
+                        "s": 1,
+                    }, secret=cursor_secret)
+        if has_more and not next_cursor:
+            # Encrypted cursor preserves the full-precision ordering tie-breaker
+            # without exposing any distance to clients.
             next_cursor = nearby_geo.encode_nearby_cursor({
                 "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
-                "m": nearby_geo.CITY_SCOPE,
+                "m": nearby_geo.RADIUS_SCOPE,
+                "t": resume_tier,
+                "d": float(page[-1]["_distance_km"]),
                 "ts": str(page[-1].get("created_at") or ""),
                 "id": str(page[-1].get("id") or ""),
-                "ch": city_hash,
-                "s": 1,
+                "vh": viewer_cell,
             }, secret=cursor_secret)
     page_scope = nearby_geo.RADIUS_SCOPE
     if page and all(row.get("_distance_km") is None for row in page):
@@ -6847,7 +6966,7 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
         "has_more": has_more,
         "next_cursor": next_cursor,
         "nearby_scope": page_scope,
-        "radius_km": radius_km,
+        "radius_km": nearby_geo.NEARBY_RADIUS_TIERS_KM[page_tier],
     }
 
 

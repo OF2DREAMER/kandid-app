@@ -1481,6 +1481,164 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertEqual(st_seam, 200, body_seam)
         self.assertEqual(self._ids(body_seam["feed"]), ["p_seam"])
 
+    # -- progressive radius expansion (1 km -> 5 km -> 25 km) ---------------
+    def test_55_inner_tier_pages_fully_before_expansion(self):
+        """A filled inner ring must be returned completely before any wider ring."""
+        conn = server.get_db()
+        try:
+            for idx in range(5):
+                _seed(conn, "p_in_%d" % idx, coords=(12.9720 + 0.0002 * idx, 77.5950), created_at=_ts(idx))
+            for idx in range(2):
+                _seed(conn, "p_out_%d" % idx, coords=NEARBY_10KM, created_at=_ts(20 + idx))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, limit=2)
+        self.assertEqual(
+            seen,
+            ["p_in_0", "p_in_1", "p_in_2", "p_in_3", "p_in_4", "p_out_1", "p_out_0"],
+        )
+        self.assertEqual(len(seen), len(set(seen)))
+        # No wider-ring post may appear on a page that still has inner-ring content.
+        self.assertEqual(seen.index("p_out_1"), 5)
+        self.assertEqual(pages[0]["radius_km"], 1.0)
+
+    def test_56_expands_one_km_to_five_km_to_twenty_five_km(self):
+        """Each exhausted ring continues into the next one instead of ending."""
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_t1_a", coords=(12.9730, 77.5950), created_at=_ts(1))
+            _seed(conn, "p_t1_b", coords=(12.9740, 77.5950), created_at=_ts(2))
+            _seed(conn, "p_t5_a", coords=(12.9980, 77.5946), created_at=_ts(3))
+            _seed(conn, "p_t5_b", coords=(13.0050, 77.5946), created_at=_ts(4))
+            _seed(conn, "p_t25_a", coords=NEARBY_10KM, created_at=_ts(5))
+            _seed(conn, "p_t25_b", coords=(13.0716, 77.5946), created_at=_ts(6))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, limit=1)
+        self.assertEqual(
+            seen,
+            ["p_t1_a", "p_t1_b", "p_t5_a", "p_t5_b", "p_t25_a", "p_t25_b"],
+        )
+        self.assertEqual([p["radius_km"] for p in pages], [1.0, 1.0, 5.0, 5.0, 25.0, 25.0])
+        self.assertEqual([p["has_more"] for p in pages], [True, True, True, True, True, False])
+        self.assertTrue(all(p["nearby_scope"] == "radius" for p in pages))
+        self.assertEqual(pages[-1]["next_cursor"], "")
+
+    def test_57_last_tier_exhausted_reports_no_more_without_city(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_25_a", coords=NEARBY_10KM, created_at=_ts(1))
+            _seed(conn, "p_25_b", coords=(13.0716, 77.5946), created_at=_ts(2))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, limit=1)
+        self.assertEqual(seen, ["p_25_a", "p_25_b"])
+        self.assertFalse(pages[-1]["has_more"])
+        self.assertEqual(pages[-1]["next_cursor"], "")
+        self.assertEqual(pages[-1]["radius_km"], 25.0)
+
+    def test_58_same_city_fallback_only_after_the_last_tier(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_25_a", coords=NEARBY_10KM, created_at=_ts(1))
+            _seed(conn, "p_25_b", coords=(13.0716, 77.5946), created_at=_ts(2))
+            _seed(conn, "p_city_a", coords=None, city="Bengaluru", created_at=_ts(30))
+            _seed(conn, "p_city_b", coords=None, city="Bengaluru", created_at=_ts(31))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=1)
+        self.assertEqual(seen, ["p_25_a", "p_25_b", "p_city_b", "p_city_a"])
+        # While the 25 km ring still has rows, no city-level row is admitted.
+        self.assertNotIn("p_city", str(pages[0]["feed"]))
+        self.assertNotIn("p_city", str(pages[1]["feed"]))
+        self.assertEqual(pages[2]["nearby_scope"], "city")
+        self.assertIsNone(pages[2]["radius_km"])
+
+    def test_59_community_never_enters_any_tier_or_transition(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_ok_in_1", coords=(12.9720, 77.5950), created_at=_ts(1))
+            _seed(conn, "p_ok_in_2", coords=(12.9730, 77.5950), created_at=_ts(2))
+            _seed(conn, "p_ok_5km", coords=(12.9980, 77.5946), created_at=_ts(3))
+            _seed(conn, "p_ok_25km", coords=NEARBY_10KM, created_at=_ts(4))
+            # Every community vector, co-located with the viewer (closest possible).
+            _seed(conn, "p_com_primary", coords=HERE, primary_community_id=COMM_PUBLIC, circle="nearby", created_at=_ts(10))
+            _seed(conn, "p_com_context", coords=HERE, context_community_id=COMM_PUBLIC, created_at=_ts(11))
+            _seed(conn, "p_com_drop", coords=HERE, drop_id="drop_transition", created_at=_ts(12))
+            _seed(conn, "p_com_circle", coords=HERE, circle=" Community ", created_at=_ts(13))
+            _seed(conn, "p_com_city", coords=None, city="Bengaluru", primary_community_id=COMM_PUBLIC, created_at=_ts(14))
+            conn.commit()
+        finally:
+            conn.close()
+
+        seen, pages = self._walk_nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=1)
+        self.assertEqual(seen, ["p_ok_in_1", "p_ok_in_2", "p_ok_5km", "p_ok_25km"])
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertFalse(any(i.startswith("p_com") for i in seen))
+        for page in pages:
+            self.assertFalse(any(p["id"].startswith("p_com") for p in page["feed"]))
+
+    def test_60_cursor_tamper_and_cell_mismatch_fail_closed_across_tiers(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_in_1", coords=(12.9720, 77.5950), created_at=_ts(1))
+            _seed(conn, "p_in_2", coords=(12.9730, 77.5950), created_at=_ts(2))
+            _seed(conn, "p_out", coords=NEARBY_10KM, created_at=_ts(3))
+            _seed(conn, "p_com", coords=HERE, primary_community_id=COMM_PUBLIC, created_at=_ts(4))
+            conn.commit()
+        finally:
+            conn.close()
+
+        st1, page1, _ = self._nearby(token=TOKEN_VIEWER, limit=1)
+        self.assertEqual(self._ids(page1["feed"]), ["p_in_1"])
+        st2, page2, _ = self._nearby(token=TOKEN_VIEWER, limit=1, cursor=page1["next_cursor"])
+        self.assertEqual(self._ids(page2["feed"]), ["p_in_2"])
+        transition_cursor = page2["next_cursor"]
+        self.assertTrue(transition_cursor)
+
+        st3, page3, _ = self._nearby(token=TOKEN_VIEWER, limit=1, cursor=transition_cursor)
+        self.assertEqual(self._ids(page3["feed"]), ["p_out"])
+
+        tampered = transition_cursor[:8] + ("A" if transition_cursor[8:9] != "A" else "B") + transition_cursor[9:]
+        st4, page4, _ = self._nearby(token=TOKEN_VIEWER, limit=1, cursor=tampered)
+        self.assertEqual(st4, 200)
+        self.assertEqual(self._ids(page4["feed"]), ["p_in_1"])
+        self.assertFalse(any(p["id"] == "p_com" for p in page4["feed"]))
+
+        st5, page5, _ = self._nearby(lat=DELHI[0], lon=DELHI[1], token=TOKEN_VIEWER, limit=1, cursor=transition_cursor)
+        self.assertEqual(st5, 200)
+        self.assertEqual(page5["feed"], [])
+
+    def test_61_a_new_walk_never_inherits_the_previous_tier(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_nw_in_1", coords=(12.9720, 77.5950), created_at=_ts(1))
+            _seed(conn, "p_nw_in_2", coords=(12.9730, 77.5950), created_at=_ts(2))
+            _seed(conn, "p_nw_out", coords=NEARBY_10KM, created_at=_ts(3))
+            conn.commit()
+        finally:
+            conn.close()
+
+        _seen1, pages1 = self._walk_nearby(token=TOKEN_VIEWER, limit=1)
+        self.assertEqual(pages1[0]["radius_km"], 1.0)
+        self.assertEqual([p["radius_km"] for p in pages1], [1.0, 1.0, 25.0])
+
+        # A fresh request with no cursor must start over at the tightest ring and
+        # must not continue the previous walk's tier or position.
+        st, fresh, _ = self._nearby(token=TOKEN_VIEWER, limit=1)
+        self.assertEqual(st, 200)
+        self.assertEqual(self._ids(fresh["feed"]), ["p_nw_in_1"])
+        self.assertEqual(fresh["radius_km"], 1.0)
+        self.assertTrue(fresh["has_more"])
+
 
 class NearbyGeographicFeedPostgresTest(unittest.TestCase):
     """Real isolated PostgreSQL verification for Nearby geography & exclusion."""
@@ -1865,15 +2023,22 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
         finally:
             conn.close()
 
-        # When 4 posts sit inside 1 km and limit=2, Nearby locks into the 1 km tier
-        # and returns only the 4 close non-community posts across all pages.
+        # When 4 posts sit inside 1 km and limit=2, Nearby pages the 1 km ring
+        # first and then expands through 5 km to 25 km, so the 10 km
+        # non-community post is reached as well. No community post is admitted at
+        # any point of the walk.
         seen, pages = self._walk_nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=2)
         self.assertTrue(pages)
-        self.assertEqual(set(seen), {"pg_pers_root", "pg_ok_nearby", "pg_ok_campus", "pg_ok_foryou"})
+        self.assertEqual(
+            set(seen),
+            {"pg_pers_root", "pg_ok_nearby", "pg_ok_campus", "pg_ok_foryou", "pg_ok_10km"},
+        )
+        self.assertEqual(seen[-1], "pg_ok_10km")
         self.assertEqual(len(seen), len(set(seen)))
 
-        # With a larger page size, tier expands up to 25 km and falls back to same city
-        # without ever admitting any of the 13 co-located or city community posts.
+        # With a larger page size the same expansion happens inside one page and
+        # falls back to same city, without ever admitting any of the 13
+        # co-located or city community posts.
         st_wide, res_wide, _ = self._nearby(token=TOKEN_VIEWER, city="Bengaluru", limit=20)
         self.assertEqual(st_wide, 200, res_wide)
         self.assertEqual(
@@ -2861,6 +3026,92 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
         st_seam, body_seam, _ = self._nearby(lat=0.0, lon=179.999, accuracy=10, token=TOKEN_VIEWER, limit=10)
         self.assertEqual(st_seam, 200, body_seam)
         self.assertEqual(self._ids(body_seam["feed"]), ["p_seam"])
+
+    # -- F1: the optional geo backfill must never block startup --------------
+    def _insert_legacy_geo_rows(self, *ids):
+        conn = server.get_db()
+        try:
+            for pid in ids:
+                conn.execute(
+                    "INSERT INTO posts (id, user_id, author_name, author_handle, main_img, pip_img, "
+                    "caption, circle, created_at, location_coords) VALUES (?, ?, 'A', 'a', 'm', 'p', "
+                    "'c', 'campus', ?, ?)",
+                    (pid, UID_AUTHOR, _ts(1), "12.900000,77.500000"),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _legacy_geo_state(self, pid):
+        conn = server.get_db()
+        try:
+            row = conn.execute(
+                "SELECT location_lat, location_lon, location_geo_status FROM posts WHERE id = ?",
+                (pid,),
+            ).fetchone()
+            return row
+        finally:
+            conn.close()
+
+    def test_10_optional_geo_backfill_success_still_runs(self):
+        self._insert_legacy_geo_rows("pg_legacy_ok")
+        server.init_db()
+        row = self._legacy_geo_state("pg_legacy_ok")
+        self.assertAlmostEqual(float(row["location_lat"]), 12.9, places=6)
+        self.assertAlmostEqual(float(row["location_lon"]), 77.5, places=6)
+        self.assertEqual(row["location_geo_status"], "backfilled")
+
+    def test_11_backfill_failure_is_non_fatal_and_logs_no_secrets(self):
+        self._insert_legacy_geo_rows("pg_legacy_fail")
+        leaking = RuntimeError(
+            "connection to postgresql://kandid:hunter2_secret@db.internal:5432/app failed "
+            "while parsing 12.971600,77.594600"
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(server, "_backfill_posts_geo_pg", side_effect=leaking):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                server.init_db()  # must return normally, not raise
+        logs = out.getvalue() + err.getvalue()
+        self.assertIn("nearby_geo_backfill_failed", logs)
+        self.assertIn("RuntimeError", logs)
+        for forbidden in ("hunter2_secret", "postgresql://", "db.internal", "12.971600", "77.594600"):
+            self.assertNotIn(forbidden, logs)
+        # Startup continued, the schema is usable, and the failed row was not
+        # marked as processed (so the next attempt can retry it).
+        row = self._legacy_geo_state("pg_legacy_fail")
+        self.assertIsNone(row["location_lat"])
+        self.assertNotEqual(row["location_geo_status"], "unparseable")
+        conn = server.get_db()
+        try:
+            self.assertIsNotNone(conn.execute("SELECT COUNT(*) AS c FROM posts").fetchone())
+        finally:
+            conn.close()
+
+    def test_12_mandatory_schema_failure_still_propagates(self):
+        with patch.object(server, "_init_db_schema", side_effect=RuntimeError("schema boom")):
+            with self.assertRaises(RuntimeError):
+                server.init_db()
+
+    def test_13_failed_backfill_is_retried_on_next_startup(self):
+        self._insert_legacy_geo_rows("pg_legacy_retry")
+        real = server._backfill_posts_geo_pg
+        calls = {"n": 0}
+
+        def flaky(dsn, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient failure")
+            return real(dsn, *args, **kwargs)
+
+        with patch.object(server, "_backfill_posts_geo_pg", side_effect=flaky):
+            server.init_db()
+            self.assertIsNone(self._legacy_geo_state("pg_legacy_retry")["location_lat"])
+            server.init_db()
+
+        row = self._legacy_geo_state("pg_legacy_retry")
+        self.assertAlmostEqual(float(row["location_lat"]), 12.9, places=6)
+        self.assertEqual(row["location_geo_status"], "backfilled")
+        self.assertEqual(calls["n"], 2)
 
 
 if __name__ == "__main__":
