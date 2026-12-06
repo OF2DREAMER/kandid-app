@@ -906,19 +906,11 @@ function selectSubTab(circleName) {
     switchScreenView('feed');
   }
 
-  // The feed exposes exactly two tabs (For You, Nearby). Community is a
-  // separate surface: its header entry stays available, the tab bar is hidden
-  // while it is open, and no third tab exists in the DOM.
   var subTabsBar = document.getElementById('subTabsBar');
-  if (subTabsBar) subTabsBar.style.display = isCommunityCircle ? 'none' : 'flex';
-  var communityEntry = document.getElementById('communityEntryBtn');
-  if (communityEntry) {
-    if (isCommunityCircle) communityEntry.classList.add('bg-amber-500/20');
-    else communityEntry.classList.remove('bg-amber-500/20');
-  }
+  if (subTabsBar) subTabsBar.style.display = 'flex';
 
   document.querySelectorAll('.sub-tab-btn[data-circle]').forEach(function(t) {
-    if (t.dataset.circle === circleName) {
+    if (t.dataset.circle === circleName || (isCommunityCircle && t.dataset.circle === 'campus')) {
       t.className = 'sub-tab-btn flex-1 py-1.5 bg-zinc-800 text-white font-bold rounded-lg shadow-sm active transition-all';
     } else {
       t.className = 'sub-tab-btn flex-1 py-1.5 text-zinc-400 hover:text-white transition-colors cursor-pointer';

@@ -317,23 +317,22 @@ async function run() {
   check("the distance chip renders only the server label", /nearby-distance-chip[\s\S]{0,400}escapeHtml\(String\(m\.location_label\)\)/.test(SRC_APP));
   check("the distance chip is restricted to the nearby circle", /var isNearbyCard = Boolean\([^)]*explicitCircle === 'nearby'/.test(SRC_APP));
 
-  // 8. Exactly two feed tabs; Community keeps its own separate surface.
+  // 8. Three segmented navigation tabs: FOR YOU, NEARBY, COMMUNITY.
   const SRC_HTML = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
   const barStart = SRC_HTML.indexOf('id="subTabsBar"');
   if (barStart < 0) throw new Error("Missing subTabsBar");
   const BAR = SRC_HTML.slice(barStart, SRC_HTML.indexOf("</div>", barStart));
   const circleCount = (BAR.match(/data-circle="/g) || []).length;
-  check("feed exposes exactly two tabs", circleCount === 2, String(circleCount));
-  check("the two tabs are For You and Nearby", /data-circle="foryou"/.test(BAR) && /data-circle="nearby"/.test(BAR));
-  check("no Community feed tab exists", !/data-circle="(campus|community)"/.test(BAR));
-  check("Community word is absent from the tab bar", !/>COMMUNITY</.test(BAR));
-  check("Community has its own header entry", /id="communityEntryBtn"/.test(SRC_HTML) && /openCommunitySurface\(\)/.test(SRC_HTML));
-  check("the tab bar is hidden while the community surface is open", /isCommunityCircle \? 'none' : 'flex'/.test(SRC_APP));
+  check("feed exposes three segmented tabs", circleCount === 3, String(circleCount));
+  check("the three tabs are For You, Nearby, and Community", /data-circle="foryou"/.test(BAR) && /data-circle="nearby"/.test(BAR) && /data-circle="campus"/.test(BAR));
+  check("tab labels are FOR YOU, NEARBY, COMMUNITY", />FOR YOU</.test(BAR) && />NEARBY</.test(BAR) && />COMMUNITY</.test(BAR));
+  check("no separate Community header pill clutters the header", !/id="communityEntryBtn"/.test(SRC_HTML));
+  check("the tab bar stays visible while Community is open", !/isCommunityCircle \? 'none' : 'flex'/.test(SRC_APP));
 
   const communityFn = SRC_APP.slice(SRC_APP.indexOf("function openCommunitySurface"), SRC_APP.indexOf("window.openCommunitySurface"));
   let openedSurface = null;
   vm.runInNewContext(communityFn + "\nopenCommunitySurface();", { selectSubTab: function (c) { openedSurface = c; } });
-  check("Community entry opens the community surface", openedSurface === "campus", String(openedSurface));
+  check("openCommunitySurface helper routes to the Community tab", openedSurface === "campus", String(openedSurface));
 
   console.log("\n" + (failures === 0 ? "OK" : "FAILED") + " - " + checks + " checks, " + failures + " failure(s)");
   process.exit(failures === 0 ? 0 : 1);
