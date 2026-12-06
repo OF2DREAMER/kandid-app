@@ -346,6 +346,13 @@
           </div>
 
           <div class="flex items-center gap-2">
+            <!-- Community stays a separate surface, not a feed tab. -->
+            <button type="button" id="communityEntryBtn"
+              onclick="openCommunitySurface()"
+              title="Open Community"
+              class="font-mono-tag text-[9px] tracking-wider uppercase text-amber-400 border border-amber-500/30 bg-amber-500/10 px-2 py-1 rounded-md hover:text-amber-300 hover:border-amber-400/60 transition cursor-pointer active:scale-95">
+              Community
+            </button>
             <!-- Quiet Notification Indicator -->
             <button class="singularity-btn no-notifications" id="notifBtn" onclick="switchScreenView('notifications')" title="Notifications">
               <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="singularity-icon">
@@ -357,11 +364,11 @@
           </div>
         </div>
 
-        <!-- Segmented Navigation Tabs: FOR YOU | NEARBY | COMMUNITY -->
+        <!-- Segmented Navigation Tabs: exactly FOR YOU | NEARBY. Community is a
+             separate surface reached from the header, never a third feed tab. -->
         <div class="flex justify-between items-center bg-zinc-950 p-1 rounded-xl border border-zinc-800 text-[10px] font-mono-tag sub-tabs-bar" id="subTabsBar">
           <button class="sub-tab-btn flex-1 py-1.5 bg-zinc-800 text-white font-bold rounded-lg shadow-sm active transition-all" data-circle="foryou" onclick="selectSubTab('foryou')">FOR YOU</button>
           <button class="sub-tab-btn flex-1 py-1.5 text-zinc-400 hover:text-white transition-colors cursor-pointer" data-circle="nearby" onclick="selectSubTab('nearby')">NEARBY</button>
-          <button class="sub-tab-btn flex-1 py-1.5 text-zinc-400 hover:text-white transition-colors cursor-pointer" data-circle="campus" onclick="selectSubTab('campus')">COMMUNITY</button>
         </div>
 
         <!-- Memories Header Info (Visible only on Memories screen) -->

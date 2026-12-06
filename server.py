@@ -32,6 +32,7 @@ from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 
 import conditional_requests
+import nearby_geo
 import release_identity
 
 try:
@@ -148,6 +149,8 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 # build and let init_db() finish, (3) verify idx_notifications_reaction_unique
 # exists and is valid (pg_index.indisvalid), (4) start the remaining instances.
 NOTIFICATION_MIGRATION_LOCK_KEY = 5423936711
+NEARBY_GEO_BACKFILL_STARTUP_LIMIT = 500
+NEARBY_GEO_BACKFILL_CHUNK_SIZE = 100
 
 def parse_cloudinary_url(url_str):
     if not url_str or not isinstance(url_str, str):
@@ -3793,6 +3796,203 @@ def _ensure_column(cursor, is_pg, existing_cols, table, col, col_def, catch=Exce
             except catch:
                 pass
 
+def _pg_index_validity(cursor, table_name, index_name):
+    """Return True if index exists and pg_index.indisvalid is true, False if invalid, None if absent."""
+    cursor.execute(
+        "SELECT i.indisvalid "
+        "FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_class t ON t.oid = i.indrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = current_schema() AND t.relname = ? AND c.relname = ? "
+        "LIMIT 1",
+        (table_name, index_name),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    return bool(row[0])
+
+
+def _log_optional_backfill_failure(exc):
+    """Report a non-fatal optional geo-backfill failure without leaking secrets.
+
+    Only the exception class and, when present, the PostgreSQL SQLSTATE are
+    recorded. The exception message, DSN, host, user, password and any bound
+    values are deliberately omitted: driver messages can echo connection
+    details, and the rows being backfilled carry private coordinates.
+    """
+    reason = type(exc).__name__
+    try:
+        sqlstate = str(getattr(exc, "pgcode", "") or "")[:16]
+    except Exception:
+        sqlstate = ""
+    try:
+        log_operational_event(
+            "nearby_geo_backfill_failed",
+            category="db",
+            properties={
+                "phase": "nearby_geo_backfill",
+                "exception_type": reason[:64],
+                "sqlstate": sqlstate,
+            },
+            level="WARNING",
+        )
+    except Exception:
+        pass
+    detail = ("sqlstate=" + sqlstate) if sqlstate else "no sqlstate"
+    print(
+        "[DB] WARNING: optional Nearby geo backfill failed (%s, %s); "
+        "startup continues and the uncommitted rows will be retried on the next startup."
+        % (reason, detail)
+    )
+
+
+def _backfill_posts_geo_sqlite(cursor, limit=None):
+    """Bounded legacy location_coords -> (location_lat, location_lon) backfill for SQLite.
+
+    Examines at most ``limit`` rows (default 500) where projected numeric
+    coordinates are still missing and ``location_geo_status != 'unparseable'``.
+    Rows with malformed/unparseable ``location_coords`` keep their original
+    ``location_coords`` untouched and ``location_lat``/``location_lon`` NULL,
+    while recording ``location_geo_status = 'unparseable'`` so early malformed
+    rows cannot starve later valid rows across startups. If ``location_coords``
+    is later repaired out-of-band, resetting ``location_geo_status = ''`` makes
+    the row eligible again.
+    """
+    batch_limit = int(NEARBY_GEO_BACKFILL_STARTUP_LIMIT if limit is None else limit)
+    if batch_limit <= 0:
+        return {"examined": 0, "updated": 0, "unparseable": 0}
+    cursor.execute(
+        "SELECT id, location_coords FROM posts "
+        "WHERE (location_lat IS NULL OR location_lon IS NULL) "
+        "  AND location_coords IS NOT NULL AND location_coords != '' "
+        "  AND (location_geo_status IS NULL OR location_geo_status != 'unparseable') "
+        "ORDER BY id ASC LIMIT ?",
+        (batch_limit,),
+    )
+    rows = cursor.fetchall()
+    updates = []
+    invalid_ids = []
+    for row in rows:
+        parsed = nearby_geo.coords_from_text(row[1])
+        if parsed:
+            updates.append((parsed[0], parsed[1], row[0]))
+        else:
+            invalid_ids.append((row[0],))
+    if updates:
+        cursor.executemany(
+            "UPDATE posts SET location_lat = ?, location_lon = ?, location_geo_status = 'backfilled' "
+            "WHERE id = ? AND (location_lat IS NULL OR location_lon IS NULL)",
+            updates,
+        )
+    if invalid_ids:
+        cursor.executemany(
+            "UPDATE posts SET location_geo_status = 'unparseable' "
+            "WHERE id = ? AND (location_lat IS NULL OR location_lon IS NULL)",
+            invalid_ids,
+        )
+    return {"examined": len(rows), "updated": len(updates), "unparseable": len(invalid_ids)}
+
+
+def _backfill_posts_geo_pg(dsn, limit=None, chunk_size=None, per_chunk_hook=None):
+    """Post-commit, bounded, chunked SKIP LOCKED geo backfill for PostgreSQL.
+
+    Runs outside init_db()'s NOTIFICATION_MIGRATION_LOCK_KEY transaction, locks at
+    most ``chunk_size`` rows per commit via keyset ``FOR UPDATE SKIP LOCKED`` so
+    concurrent app workers neither block nor duplicate work, and bounds total
+    work per invocation to ``limit`` examined rows. Works identically with both
+    existing ``REAL`` and new ``DOUBLE PRECISION`` columns.
+
+    Malformed ``location_coords`` rows retain their original ``location_coords``
+    value and NULL numeric coordinates while receiving
+    ``location_geo_status = 'unparseable'`` inside their chunk commit, preventing
+    repeated re-selection and starvation of later valid rows while preserving
+    atomic rollback/retry if a chunk fails before commit.
+    """
+    remaining_budget = int(NEARBY_GEO_BACKFILL_STARTUP_LIMIT if limit is None else limit)
+    if remaining_budget <= 0:
+        return {"examined": 0, "updated": 0, "unparseable": 0, "chunks": 0}
+    step_size = max(1, int(NEARBY_GEO_BACKFILL_CHUNK_SIZE if chunk_size is None else chunk_size))
+    secure_dsn = _ensure_secure_sslmode(dsn)
+    raw_conn = _create_raw_postgres_connection(secure_dsn)
+    examined = 0
+    updated = 0
+    unparseable = 0
+    chunks = 0
+    last_id = ""
+    try:
+        raw_conn.autocommit = False
+        while remaining_budget > 0:
+            batch_take = min(step_size, remaining_budget)
+            cur = raw_conn.cursor()
+            try:
+                cur.execute(
+                    "SELECT id, location_coords "
+                    "FROM posts "
+                    "WHERE (location_lat IS NULL OR location_lon IS NULL) "
+                    "  AND location_coords IS NOT NULL AND location_coords != '' "
+                    "  AND COALESCE(location_geo_status, '') != 'unparseable' "
+                    "  AND id > %s "
+                    "ORDER BY id ASC "
+                    "LIMIT %s "
+                    "FOR UPDATE SKIP LOCKED",
+                    (last_id, batch_take),
+                )
+                rows = cur.fetchall()
+                if not rows:
+                    raw_conn.rollback()
+                    break
+                last_id = rows[-1][0]
+                examined += len(rows)
+                remaining_budget -= len(rows)
+                updates = []
+                invalid_ids = []
+                for row in rows:
+                    parsed = nearby_geo.coords_from_text(row[1])
+                    if parsed:
+                        updates.append((parsed[0], parsed[1], row[0]))
+                    else:
+                        invalid_ids.append((row[0],))
+                if updates:
+                    cur.executemany(
+                        "UPDATE posts SET location_lat = %s, location_lon = %s, location_geo_status = 'backfilled' "
+                        "WHERE id = %s AND (location_lat IS NULL OR location_lon IS NULL)",
+                        updates,
+                    )
+                    updated += len(updates)
+                if invalid_ids:
+                    cur.executemany(
+                        "UPDATE posts SET location_geo_status = 'unparseable' "
+                        "WHERE id = %s AND (location_lat IS NULL OR location_lon IS NULL)",
+                        invalid_ids,
+                    )
+                    unparseable += len(invalid_ids)
+                if per_chunk_hook is not None:
+                    per_chunk_hook(chunks + 1, rows, updates, raw_conn)
+                raw_conn.commit()
+                chunks += 1
+            except BaseException:
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            if len(rows) < batch_take:
+                break
+    finally:
+        try:
+            raw_conn.close()
+        except Exception:
+            pass
+    return {"examined": examined, "updated": updated, "unparseable": unparseable, "chunks": chunks}
+
+
 def init_db():
     """Initialise the schema inside one guarded transaction.
 
@@ -3804,8 +4004,12 @@ def init_db():
     also releases it, and the exception is re-raised so the process never
     serves on a half-initialised schema.
 
-    On SQLite nothing PostgreSQL-specific is executed and the original
-    behaviour is preserved (executescript + a single init transaction).
+    Bounded PostgreSQL legacy geo coordinate backfill runs post-commit after the
+    advisory lock is released. It is optional maintenance: a failure is logged
+    and startup continues, because the mandatory schema transaction has already
+    committed and the next startup retries the uncommitted rows. On SQLite
+    nothing PostgreSQL-specific is executed and the single init transaction
+    behaviour is preserved.
     """
     conn = get_db()
     cursor = conn.cursor()
@@ -3829,6 +4033,17 @@ def init_db():
             pass
         raise
     conn.close()
+
+    if is_pg and DATABASE_URL:
+        # Optional data upkeep only: the schema transaction above has already
+        # committed, and the backfill is bounded, idempotent and committed per
+        # chunk, so a failure here must never decide whether the process
+        # starts. Rows that were not committed stay eligible and are retried on
+        # the next startup or by an explicit rerun.
+        try:
+            _backfill_posts_geo_pg(DATABASE_URL)
+        except Exception as exc:
+            _log_optional_backfill_failure(exc)
 
     # Start automated Drop lifecycle processor daemon
     try:
@@ -4104,8 +4319,12 @@ def _init_db_schema(conn, cursor, is_pg):
     if "motion_url" not in columns:
         cursor.execute("ALTER TABLE posts ADD COLUMN motion_url TEXT DEFAULT ''")
 
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_posts_search ON posts(is_private, created_at)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_posts_feed_cursor ON posts(created_at, id)")
+    for idx_name, idx_cols in (
+        ("idx_posts_search", "(is_private, created_at)"),
+        ("idx_posts_feed_cursor", "(created_at, id)"),
+    ):
+        if not is_pg or _pg_index_validity(cursor, "posts", idx_name) is not True:
+            cursor.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON posts{idx_cols}")
 
     cursor.execute("PRAGMA table_info(users)")
     users_columns = [row[1] for row in cursor.fetchall()]
@@ -4333,6 +4552,52 @@ def _init_db_schema(conn, cursor, is_pg):
         ("drop_id", "TEXT DEFAULT ''")
     ]:
         _ensure_column(cursor, is_pg, posts_cols, "posts", col, col_def, catch=BaseException)
+
+    # Nearby geographic eligibility (additive, idempotent, backward compatible).
+    # posts.location_coords stays the canonical private text form; the numeric
+    # columns are the queryable projection used for distance work. New PG
+    # columns use DOUBLE PRECISION (64-bit parity with SQLite REAL); existing
+    # REAL columns are preserved without type-conversion table rewrites.
+    # On PostgreSQL, idx_posts_geo is managed via scripts/migrate_posts_geo_index.py
+    # (CREATE INDEX CONCURRENTLY); startup skips CREATE INDEX when already valid,
+    # creates it synchronously only on an empty table (e.g. fresh bootstrap/test),
+    # and never issues blocking index builds or silent-invalid-index skips on a
+    # populated table. Bounded geo backfill runs post-commit outside DDL locks.
+    geo_col_def = "DOUBLE PRECISION DEFAULT NULL" if is_pg else "REAL DEFAULT NULL"
+    for col in ("location_lat", "location_lon", "location_accuracy"):
+        _ensure_column(cursor, is_pg, posts_cols, "posts", col, geo_col_def, catch=BaseException)
+    _ensure_column(cursor, is_pg, posts_cols, "posts", "location_geo_status", "TEXT DEFAULT ''", catch=BaseException)
+    if is_pg:
+        geo_idx_valid = _pg_index_validity(cursor, "posts", "idx_posts_geo")
+        if geo_idx_valid is False:
+            print(
+                "[DB] WARNING: idx_posts_geo exists on PostgreSQL but is INVALID "
+                "(indisvalid=false); run scripts/migrate_posts_geo_index.py --apply to rebuild CONCURRENTLY."
+            )
+        elif geo_idx_valid is None:
+            cursor.execute("SELECT 1 FROM posts LIMIT 1")
+            if cursor.fetchone() is None:
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_posts_geo "
+                    "ON posts (location_lat, location_lon)"
+                )
+            else:
+                print(
+                    "[DB] WARNING: posts already contains rows and idx_posts_geo is missing; "
+                    "run scripts/migrate_posts_geo_index.py --apply CONCURRENTLY instead of blocking writes at startup."
+                )
+    else:
+        try:
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_posts_geo "
+                "ON posts (location_lat, location_lon)"
+            )
+        except BaseException:
+            pass
+        try:
+            _backfill_posts_geo_sqlite(cursor)
+        except BaseException:
+            pass
 
     # Auto-migrations for communities table (status, location_context)
     cursor.execute("PRAGMA table_info(communities)")
@@ -6258,6 +6523,453 @@ def build_non_community_post_where_clauses(alias=""):
     ]
 
 
+# Precise coordinates are private server-side state. Anything that will be
+# serialised to a client (feed, moment retrieval, capture echo, global window)
+# has these fields removed first; a coarse city label is the only location
+# information a response may carry.
+PRIVATE_LOCATION_FIELDS = (
+    "location_coords",
+    "location_lat",
+    "location_lon",
+    "location_accuracy",
+)
+
+
+def _strip_private_location(payload):
+    if isinstance(payload, dict):
+        for field in PRIVATE_LOCATION_FIELDS:
+            payload.pop(field, None)
+    return payload
+
+
+# The same-city fallback treats the viewer's city as evidence, so it is only
+# used when the request provably arrived through a proxy we control. The
+# allowlist is configuration (comma-separated CIDRs); empty means "no trusted
+# proxy", which disables the fallback rather than trusting an unverified header.
+NEARBY_TRUSTED_PROXY_ENV = "KANDID_TRUSTED_PROXY_CIDRS"
+
+
+def _trusted_proxy_networks():
+    raw = (os.environ.get(NEARBY_TRUSTED_PROXY_ENV) or "").strip()
+    if not raw:
+        return ()
+    networks = []
+    for part in raw.split(","):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(candidate, strict=False))
+        except ValueError:
+            # A malformed entry never grants trust.
+            continue
+    return tuple(networks)
+
+
+def _request_peer_ip(handler):
+    try:
+        return str(handler.client_address[0])
+    except Exception:
+        return ""
+
+
+def _request_came_through_trusted_proxy(handler):
+    """True only when the socket peer is inside the configured proxy allowlist.
+
+    Headers such as CF-IPCity are set by the edge and can also be set by any
+    client that reaches the origin directly, so a header alone is never proof.
+    """
+    networks = _trusted_proxy_networks()
+    if not networks:
+        return False
+    peer = _request_peer_ip(handler)
+    if not peer:
+        return False
+    try:
+        address = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return any(address in network for network in networks)
+
+
+def _verified_viewer_city(headers, handler):
+    """Viewer city for the same-city fallback, or "" when unverifiable."""
+    if not _request_came_through_trusted_proxy(handler):
+        return ""
+    return nearby_geo.normalize_city_label(headers.get("CF-IPCity") or "")
+
+
+# Nearby is location-dependent, so requests are bounded per identity and per
+# client. The window is shared with the existing RateLimiter sweep, which only
+# expires buckets whose newest sample is older than the window.
+NEARBY_RATE_WINDOW_SECONDS = 60
+NEARBY_RATE_LIMIT_PER_USER = 90
+NEARBY_RATE_LIMIT_PER_CLIENT = 60
+# Backstop keyed on the socket peer, which a client cannot forge. Behind the CDN
+# every request shares an edge address, so this only bites a spoofing flood; it
+# exists so a forged forwarding header cannot buy unlimited probes.
+NEARBY_RATE_LIMIT_PER_PEER = 300
+
+
+def _client_ip_for_rate_limit(handler):
+    """Client IP for a rate-limit bucket, gated on trusted proxy provenance.
+
+    Forwarding headers (``CF-Connecting-IP``, ``X-Forwarded-For``) are only
+    trusted when the socket peer is inside ``KANDID_TRUSTED_PROXY_CIDRS``.
+    Direct untrusted peers are keyed on their socket IP directly so header
+    rotation cannot buy a 5x rate-limit bypass.
+    """
+    peer_ip = _request_peer_ip(handler)
+    headers = getattr(handler, "headers", None)
+    ip = ""
+    if headers is not None and _request_came_through_trusted_proxy(handler):
+        ip = (headers.get("CF-Connecting-IP") or "").strip()
+        if not ip:
+            ip = (headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return ip or peer_ip
+
+
+_EPHEMERAL_NEARBY_CURSOR_SECRET = os.urandom(32)
+
+
+def _nearby_cursor_secret():
+    return SESSION_SECRET if SESSION_SECRET else _EPHEMERAL_NEARBY_CURSOR_SECRET
+
+
+def _hashed_rate_limit_key(scope, value):
+    return scope + ":" + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+
+
+def _nearby_rate_limit_keys(user_id, handler):
+    """Rate-limit buckets for one Nearby request.
+
+    Keys carry an account id or a hashed client address only. A coordinate, a
+    city or a distance must never appear here, so the limiter itself cannot
+    become a location store. An authenticated request is bounded twice: per
+    account and per client, so rotating accounts cannot bypass the client cap.
+    """
+    keys = []
+    if user_id:
+        keys.append(("nearby:user:" + str(user_id), NEARBY_RATE_LIMIT_PER_USER))
+    keys.append((_hashed_rate_limit_key("nearby:ip", _client_ip_for_rate_limit(handler)), NEARBY_RATE_LIMIT_PER_CLIENT))
+    try:
+        peer = handler.client_address[0]
+    except Exception:
+        peer = ""
+    if peer:
+        keys.append((_hashed_rate_limit_key("nearby:peer", peer), NEARBY_RATE_LIMIT_PER_PEER))
+    return keys
+
+
+def _nearby_radius_rows(cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km):
+    """Eligible posts inside ``radius_km`` of the viewer, distance-annotated.
+
+    A bounding box narrows the candidate set in SQL (indexed on
+    ``(location_lat, location_lon)``) across one or two longitude bands (supporting
+    antimeridian wrapping) and orders candidates by distance from the snapped
+    cell centre before applying the bounded scan cap, so close posts are never
+    evicted by newer edge-of-box posts.
+    """
+    min_lat, max_lat, _min_lon, _max_lon = nearby_geo.bounding_box(viewer_lat, viewer_lon, radius_km)
+    bands = nearby_geo.longitude_bands(viewer_lat, viewer_lon, radius_km)
+    if len(bands) == 1:
+        lon_sql = "posts.location_lon BETWEEN ? AND ?"
+        lon_params = [bands[0][0], bands[0][1]]
+        cos2 = max(0.01, math.cos(math.radians(max(-89.9, min(89.9, float(viewer_lat))))) ** 2)
+        order_sql = (
+            "ORDER BY ((posts.location_lat - ?) * (posts.location_lat - ?) "
+            "+ ? * (posts.location_lon - ?) * (posts.location_lon - ?)) ASC, "
+            "posts.created_at DESC, posts.id DESC LIMIT ?"
+        )
+        order_params = [viewer_lat, viewer_lat, cos2, viewer_lon, viewer_lon, nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
+    else:
+        lon_clauses = " OR ".join("posts.location_lon BETWEEN ? AND ?" for _ in bands)
+        lon_sql = f"({lon_clauses})"
+        lon_params = [val for band in bands for val in band]
+        order_sql = "ORDER BY ABS(posts.location_lat - ?) ASC, posts.created_at DESC, posts.id DESC LIMIT ?"
+        order_params = [viewer_lat, nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
+    sql = (
+        "SELECT * FROM posts WHERE " + where_sql
+        + " AND posts.location_lat IS NOT NULL AND posts.location_lon IS NOT NULL"
+        " AND posts.location_lat BETWEEN ? AND ? AND " + lon_sql + " " + order_sql
+    )
+    params = list(base_params) + [min_lat, max_lat] + lon_params + order_params
+    cursor.execute(sql, tuple(params))
+    rows = []
+    for raw in cursor.fetchall():
+        row = dict(raw)
+        try:
+            lat = float(row.get("location_lat"))
+            lon = float(row.get("location_lon"))
+        except (TypeError, ValueError):
+            continue
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            continue
+        distance = nearby_geo.haversine_km((viewer_lat, viewer_lon), (lat, lon))
+        if distance is None or distance > radius_km + 1e-9:
+            continue
+        row["_distance_km"] = distance
+        rows.append(row)
+    return nearby_geo.sort_radius_rows(rows)
+
+
+def _nearby_city_rows(cursor, where_sql, base_params, viewer_city):
+    """Same-city fallback candidates: city-level only, never a distance.
+
+    Restricted to posts without usable coordinates, so the fallback set is
+    disjoint from distance results by construction and can never duplicate a
+    primary-radius row. Pre-filters by city substring in SQL before the scan
+    cap so activity in larger cities cannot starve smaller cities, then checks
+    exact normalized city equality in Python.
+    """
+    target_city = nearby_geo.normalize_city_label(viewer_city).lower()
+    if not target_city:
+        return []
+    escaped_city = target_city.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    sql = (
+        "SELECT * FROM posts WHERE " + where_sql
+        + " AND (posts.location_lat IS NULL OR posts.location_lon IS NULL)"
+        " AND posts.location_city IS NOT NULL AND posts.location_city != ''"
+        " AND LOWER(posts.location_city) LIKE ? ESCAPE '!'"
+        " ORDER BY posts.created_at DESC, posts.id DESC LIMIT ?"
+    )
+    params = list(base_params) + [f"%{escaped_city}%", nearby_geo.NEARBY_MAX_SCAN_PER_TIER]
+    cursor.execute(sql, tuple(params))
+    rows = []
+    for raw in cursor.fetchall():
+        row = dict(raw)
+        if nearby_geo.normalize_city_label(row.get("location_city")).lower() != target_city:
+            continue
+        rows.append(row)
+    return nearby_geo.sort_city_rows(rows)
+
+
+def _nearby_tier_rows(cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km, uncertainty_km):
+    """Eligible non-community rows conservatively inside one radius tier.
+
+    The caller's full eligibility predicate is passed through unchanged, so the
+    community exclusion is re-applied for every tier (including expansion
+    tiers) exactly as it is for the tightest ring.
+    """
+    return [
+        row for row in _nearby_radius_rows(
+            cursor, where_sql, base_params, viewer_lat, viewer_lon, radius_km
+        )
+        if nearby_geo.conservative_distance_km(row["_distance_km"], uncertainty_km) <= radius_km + 1e-9
+    ]
+
+
+def _nearby_radius_fence(row):
+    """Cursor-shaped position of one returned row inside the radius ordering."""
+    return {
+        "m": nearby_geo.RADIUS_SCOPE,
+        "d": float(row["_distance_km"]),
+        "ts": str(row.get("created_at") or ""),
+        "id": str(row.get("id") or ""),
+    }
+
+
+def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_param, limit_val, viewer_city):
+    """Geographic Nearby page assembly with progressive radius expansion.
+
+    Every page re-applies the complete eligibility predicate supplied by the
+    caller (visibility, blocks, moderation and the authoritative
+    non-community rule), uses encrypted HMAC-authenticated cursors bound to the
+    viewer's grid cell so distances cannot be decoded or replayed across cells,
+    and walks the 1 km -> 5 km -> 25 km rings: a page is filled from the
+    tightest ring first, the walk only widens once the current ring has nothing
+    left after the cursor, and same-city fallback starts only after the 25 km
+    ring is exhausted.
+    """
+    viewer_lat = viewer_location["lat"]
+    viewer_lon = viewer_location["lon"]
+    uncertainty_km = nearby_geo.viewer_uncertainty_km(viewer_location.get("accuracy"))
+    min_radius_km = uncertainty_km
+    last_index = len(nearby_geo.NEARBY_RADIUS_TIERS_KM) - 1
+    city_hash = nearby_geo.city_scope_hash(viewer_city)
+    viewer_cell = nearby_geo.viewer_cell_hash(viewer_lat, viewer_lon)
+    cursor_secret = _nearby_cursor_secret()
+
+    tier_cache = {}
+
+    def _tier_rows(tier_index):
+        """Eligible rows of one ring, scanned at most once per page assembly."""
+        if tier_index not in tier_cache:
+            tier_cache[tier_index] = _nearby_tier_rows(
+                cursor, where_sql, base_params, viewer_lat, viewer_lon,
+                nearby_geo.NEARBY_RADIUS_TIERS_KM[tier_index], uncertainty_km,
+            )
+        return tier_cache[tier_index]
+
+    cursor_page = nearby_geo.decode_nearby_cursor(cursor_param, secret=cursor_secret)
+    if cursor_page and cursor_page["m"] == nearby_geo.CITY_SCOPE and cursor_page.get("ch") != city_hash:
+        # The viewer's city changed mid-walk: restart rather than mixing scopes.
+        cursor_page = None
+    if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
+        if cursor_page.get("vh") and cursor_page["vh"] != viewer_cell:
+            cursor_page = None
+        elif nearby_geo.NEARBY_RADIUS_TIERS_KM[cursor_page["t"]] < min_radius_km:
+            cursor_page = None
+
+    if cursor_page and cursor_page["m"] == nearby_geo.CITY_SCOPE:
+        candidates = [
+            row for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
+            if nearby_geo.after_city_cursor(row.get("created_at"), row.get("id"), cursor_page)
+        ]
+        page = candidates[:limit_val]
+        has_more = len(candidates) > len(page)
+        next_cursor = ""
+        if has_more and page:
+            next_cursor = nearby_geo.encode_nearby_cursor({
+                "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                "m": nearby_geo.CITY_SCOPE,
+                "ts": str(page[-1].get("created_at") or ""),
+                "id": str(page[-1].get("id") or ""),
+                "ch": city_hash,
+            }, secret=cursor_secret)
+        return {
+            "posts": page,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+            "nearby_scope": nearby_geo.CITY_SCOPE,
+            "radius_km": None,
+        }
+
+    start_index = 0
+    fence = None
+    if cursor_page and cursor_page["m"] == nearby_geo.RADIUS_SCOPE:
+        # ``t`` records the tier to resume scanning and ``d``/``ts``/``id`` the
+        # exact position of the last returned row. Both survive tier expansion,
+        # so a cursor issued before expansion existed still resumes correctly:
+        # it continues at its own ring and widens when that ring is exhausted.
+        start_index = cursor_page["t"]
+        fence = {
+            "m": nearby_geo.RADIUS_SCOPE,
+            "d": cursor_page["d"],
+            "ts": cursor_page["ts"],
+            "id": cursor_page["id"],
+        }
+    else:
+        probe_idx = 0
+        while probe_idx < last_index and nearby_geo.NEARBY_RADIUS_TIERS_KM[probe_idx] < min_radius_km:
+            probe_idx += 1
+        start_index = probe_idx
+        # First page only: keep the existing smallest-tier-first behaviour by
+        # starting at the tightest ring that can fill one page, so a dense 1 km
+        # ring is not padded with 25 km content on page one.
+        while start_index < last_index:
+            if len(_tier_rows(start_index)) >= limit_val + 1:
+                break
+            start_index += 1
+
+    page = []
+    page_tier = start_index
+    scanned_tier = start_index
+    more_in_current_tier = False
+    while scanned_tier <= last_index and len(page) < limit_val:
+        candidates = _tier_rows(scanned_tier)
+        if fence is not None:
+            candidates = [
+                row for row in candidates
+                if nearby_geo.after_radius_cursor(
+                    row["_distance_km"], row.get("created_at"), row.get("id"), fence
+                )
+            ]
+        take = candidates[:limit_val - len(page)]
+        if take:
+            page.extend(take)
+            page_tier = scanned_tier
+            fence = _nearby_radius_fence(take[-1])
+        if len(page) >= limit_val:
+            more_in_current_tier = len(candidates) > len(take)
+            break
+        # This ring has nothing left after the cursor: widen instead of ending
+        # the walk (1 km -> 5 km -> 25 km).
+        scanned_tier += 1
+
+    next_cursor = ""
+    has_more = False
+    if len(page) < limit_val:
+        # Every radius ring is exhausted; only same-city fallback can still add
+        # rows, and only under its existing trusted-proxy condition.
+        if viewer_city:
+            seen = set(row.get("id") for row in page)
+            city_candidates = [
+                row for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
+                if row.get("id") not in seen
+            ]
+            fill = city_candidates[:max(0, limit_val - len(page))]
+            page.extend(fill)
+            remaining_city = city_candidates[len(fill):]
+            if remaining_city and fill:
+                has_more = True
+                next_cursor = nearby_geo.encode_nearby_cursor({
+                    "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                    "m": nearby_geo.CITY_SCOPE,
+                    "ts": str(fill[-1].get("created_at") or ""),
+                    "id": str(fill[-1].get("id") or ""),
+                    "ch": city_hash,
+                }, secret=cursor_secret)
+    else:
+        # Page is full: resume strictly after the last returned row. The active
+        # ring keeps priority; look ahead only so has_more is accurate and an
+        # empty ring is skipped instead of handed to the client as a dead page.
+        resume_tier = scanned_tier
+        if more_in_current_tier:
+            has_more = True
+        else:
+            for look in range(scanned_tier + 1, last_index + 1):
+                look_rows = [
+                    row for row in _tier_rows(look)
+                    if nearby_geo.after_radius_cursor(
+                        row["_distance_km"], row.get("created_at"), row.get("id"), fence
+                    )
+                ]
+                if look_rows:
+                    has_more = True
+                    resume_tier = look
+                    break
+            if not has_more and scanned_tier >= last_index and viewer_city:
+                seen = set(row.get("id") for row in page)
+                if any(
+                    row.get("id") not in seen
+                    for row in _nearby_city_rows(cursor, where_sql, base_params, viewer_city)
+                ):
+                    has_more = True
+                    next_cursor = nearby_geo.encode_nearby_cursor({
+                        "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                        "m": nearby_geo.CITY_SCOPE,
+                        "ts": str(page[-1].get("created_at") or ""),
+                        "id": str(page[-1].get("id") or ""),
+                        "ch": city_hash,
+                        "s": 1,
+                    }, secret=cursor_secret)
+        if has_more and not next_cursor:
+            # Encrypted cursor preserves the full-precision ordering tie-breaker
+            # without exposing any distance to clients.
+            next_cursor = nearby_geo.encode_nearby_cursor({
+                "v": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                "m": nearby_geo.RADIUS_SCOPE,
+                "t": resume_tier,
+                "d": float(page[-1]["_distance_km"]),
+                "ts": str(page[-1].get("created_at") or ""),
+                "id": str(page[-1].get("id") or ""),
+                "vh": viewer_cell,
+            }, secret=cursor_secret)
+    page_scope = nearby_geo.RADIUS_SCOPE
+    if page and all(row.get("_distance_km") is None for row in page):
+        # A page made only of fallback rows is a city-scoped page; a mixed page
+        # keeps the radius scope and marks each fallback row individually.
+        page_scope = nearby_geo.CITY_SCOPE
+    return {
+        "posts": page,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "nearby_scope": page_scope,
+        "radius_km": nearby_geo.NEARBY_RADIUS_TIERS_KM[page_tier],
+    }
+
+
 def get_current_user(headers, body=None, query=None, require_session=False):
     auth = headers.get("Authorization", "")
     token = None
@@ -6912,6 +7624,27 @@ class KandidHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=STATIC_DIR, **kwargs)
 
+    # A coordinate must never reach a log line, not even for a request that is
+    # refused for putting one in the URL. Access logging goes through
+    # ``requestline``, so it is redacted for the duration of one log call.
+    _COORD_QUERY_RE = re.compile(r"[?&](?:lat|lon|accuracy)=", re.IGNORECASE)
+
+    def log_request(self, code="-", size="-"):
+        original = getattr(self, "requestline", "")
+        try:
+            decoded = urllib.parse.unquote(original) if "%" in original else original
+            if self._COORD_QUERY_RE.search(original) or self._COORD_QUERY_RE.search(decoded):
+                parts = original.split(" ")
+                if len(parts) == 3:
+                    parts[1] = parts[1].split("?")[0] + "?[redacted]"
+                    self.requestline = " ".join(parts)
+        except Exception:
+            self.requestline = original
+        try:
+            super().log_request(code, size)
+        finally:
+            self.requestline = original
+
     def send_response(self, code, message=None):
         # Remember the status code so end_headers() can pick the right cache policy.
         self._response_status = code
@@ -6948,6 +7681,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     except Exception:
                         pass
         finally:
+            # Request boundary: nothing request-scoped may survive into the next
+            # request served by this handler instance.
+            self._nearby_location_body = None
             # B1: deterministic release of any pooled connection left open by
             # this request thread. Guarded so a release error can never mask
             # the response already sent above.
@@ -6955,6 +7691,24 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 _release_checked_out_pooled_connections()
             except Exception:
                 pass
+
+    def _serve_nearby_feed_post(self, body):
+        """Answer a POSTed Nearby request through the /api/feed pipeline.
+
+        The body is bound to this call only: it is installed immediately before
+        the pipeline runs and cleared in a ``finally`` block, so an early
+        return, a raised exception or a keep-alive connection handling another
+        request can never inherit the previous request's coordinates, cursor or
+        limit. ``self.path`` is restored for the same reason.
+        """
+        original_path = self.path
+        self._nearby_location_body = body if isinstance(body, dict) else {}
+        try:
+            self.path = "/api/feed?circle=nearby"
+            return self.do_GET()
+        finally:
+            self._nearby_location_body = None
+            self.path = original_path
 
     @staticmethod
     def _static_asset_etag(fs_path):
@@ -7747,6 +8501,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(404, {"error": "Moment not found", "success": False})
 
             post_dict = dict(row)
+            _strip_private_location(post_dict)
             post_dict["moderation_status"] = post_dict.get("moderation_status") or "active"
             post_dict["is_private"] = bool(post_dict.get("is_private"))
 
@@ -8225,8 +8980,78 @@ class KandidHandler(SimpleHTTPRequestHandler):
             except (ValueError, TypeError):
                 limit_val = 20
 
+            # Nearby location input travels in a JSON body, never in a URL:
+            # query strings reach access logs, proxies, monitoring and
+            # diagnostics. A GET that carries coordinates is refused rather
+            # than quietly accepted, so no client can leak a fix into a log.
+            nearby_location_body = getattr(self, "_nearby_location_body", None)
+            if circle == "nearby" and nearby_location_body is not None:
+                cursor_param = str(nearby_location_body.get("cursor") or "").strip()
+                if len(cursor_param) > nearby_geo.NEARBY_CURSOR_MAX_LEN:
+                    cursor_param = ""
+                try:
+                    limit_val = int(nearby_location_body.get("limit", limit_val))
+                except (TypeError, ValueError):
+                    pass
+                limit_val = max(1, min(50, limit_val))
+
             user = get_current_user(self.headers)
             user_id = user["id"] if user else ""
+
+            # Nearby is geographic and location-dependent. Requests are bounded
+            # per account and per client *before* any coordinate is parsed, so a
+            # flood of probes -- valid or malformed -- cannot be used to map a
+            # post's position. The limiter key never contains a coordinate.
+            viewer_location = None
+            if circle == "nearby":
+                for _rl_key, _rl_limit in _nearby_rate_limit_keys(user_id, self):
+                    if not rate_limiter.check_rate_limit(
+                        _rl_key, max_requests=_rl_limit, window_seconds=NEARBY_RATE_WINDOW_SECONDS
+                    ):
+                        return self.send_json(
+                            429,
+                            {
+                                "success": False,
+                                "error": "Too many nearby requests. Please slow down.",
+                                "code": "NEARBY_RATE_LIMITED",
+                            },
+                            headers={
+                                "Cache-Control": "private, no-store",
+                                "Retry-After": str(NEARBY_RATE_WINDOW_SECONDS),
+                            },
+                        )
+                if nearby_location_body is None and any(
+                    (query.get(name) or [""])[0].strip() for name in ("lat", "lon", "accuracy")
+                ):
+                    return self.send_json(
+                        400,
+                        {
+                            "success": False,
+                            "error": "Nearby location must be sent in the JSON request body",
+                            "code": "LOCATION_IN_BODY_REQUIRED",
+                        },
+                        headers={"Cache-Control": "private, no-store"},
+                    )
+                if nearby_location_body is None:
+                    _raw_location = None
+                else:
+                    try:
+                        _raw_location = nearby_geo.parse_viewer_location(
+                            nearby_location_body.get("lat"),
+                            nearby_location_body.get("lon"),
+                            nearby_location_body.get("accuracy"),
+                        )
+                    except nearby_geo.InvalidLocation as exc:
+                        return self.send_json(
+                            400,
+                            {"success": False, "error": "Invalid location", "code": "INVALID_LOCATION", "detail": str(exc)},
+                            headers={"Cache-Control": "private, no-store"},
+                        )
+                # Query from a snapped grid cell: the exact fix is never used,
+                # stored or echoed, and positions inside one cell are
+                # indistinguishable to the server.
+                if _raw_location is not None:
+                    viewer_location = nearby_geo.snap_viewer_location(_raw_location)
 
             conn = get_db()
             cursor = conn.cursor()
@@ -8247,7 +9072,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
             where_clauses.extend(build_non_community_post_where_clauses())
 
             if circle == "nearby":
-                where_clauses.append("LOWER(TRIM(COALESCE(posts.circle, ''))) IN ('nearby', 'campus')")
+                # No circle-label predicate: 'nearby'/'campus' is never proof of
+                # proximity. Eligibility is distance-based below.
+                pass
             elif circle in ["campus", "global"]:
                 where_clauses.append("LOWER(TRIM(COALESCE(posts.circle, ''))) = ?")
                 params.append(circle)
@@ -8264,33 +9091,75 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 params.append(user_id)
                 params.append(user_id)
 
-            if cursor_param:
-                cursor_page = decode_feed_cursor(cursor_param)
-                if cursor_page and cursor_page.get("circle") and cursor_page["circle"] != circle:
-                    cursor_page = None
-                if cursor_page:
-                    if cursor_page.get("id"):
-                        where_clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
-                        params.append(cursor_page["created_at"])
-                        params.append(cursor_page["created_at"])
-                        params.append(cursor_page["id"])
-                    else:
-                        # Legacy timestamp-only cursors have no tie-breaker.
-                        where_clauses.append("created_at < ?")
-                        params.append(cursor_page["created_at"])
+            nearby_meta = {}
+            if circle == "nearby":
+                if viewer_location is None:
+                    # No viewer fix means no geographic evidence. Answering with
+                    # the circle label would be fabricated proximity, so the
+                    # client is asked for a location instead.
+                    conn.close()
+                    return self.send_json(200, {
+                        "success": True,
+                        "feed": [],
+                        "next_cursor": "",
+                        "has_more": False,
+                        "nearby_scope": nearby_geo.LOCATION_REQUIRED_SCOPE,
+                        "location_required": True,
+                        "radius_km": None,
+                        "eligibility_version": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                    }, headers={"Cache-Control": "private, no-store"})
 
-            sql = "SELECT * FROM posts WHERE " + " AND ".join(where_clauses) + " ORDER BY created_at DESC, id DESC LIMIT ?"
-            params.append(limit_val + 1)
+                # City comes from the edge, never from a client-supplied name,
+                # and only when the request provably came through the proxy
+                # allowlist. Otherwise the fallback is disabled rather than
+                # trusting a header an arbitrary caller can set.
+                viewer_city = _verified_viewer_city(self.headers, self)
+                nearby_result = _query_nearby_feed(
+                    cursor,
+                    " AND ".join(where_clauses),
+                    params,
+                    viewer_location,
+                    cursor_param,
+                    limit_val,
+                    viewer_city,
+                )
+                posts = nearby_result["posts"]
+                has_more = nearby_result["has_more"]
+                next_cursor = nearby_result["next_cursor"]
+                nearby_meta = {
+                    "nearby_scope": nearby_result["nearby_scope"],
+                    "radius_km": nearby_result["radius_km"],
+                    "location_required": False,
+                    "eligibility_version": nearby_geo.NEARBY_ELIGIBILITY_VERSION,
+                }
+            else:
+                if cursor_param:
+                    cursor_page = decode_feed_cursor(cursor_param)
+                    if cursor_page and cursor_page.get("circle") and cursor_page["circle"] != circle:
+                        cursor_page = None
+                    if cursor_page:
+                        if cursor_page.get("id"):
+                            where_clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+                            params.append(cursor_page["created_at"])
+                            params.append(cursor_page["created_at"])
+                            params.append(cursor_page["id"])
+                        else:
+                            # Legacy timestamp-only cursors have no tie-breaker.
+                            where_clauses.append("created_at < ?")
+                            params.append(cursor_page["created_at"])
 
-            cursor.execute(sql, tuple(params))
-            raw_posts = [dict(r) for r in cursor.fetchall()]
+                sql = "SELECT * FROM posts WHERE " + " AND ".join(where_clauses) + " ORDER BY created_at DESC, id DESC LIMIT ?"
+                params.append(limit_val + 1)
 
-            has_more = len(raw_posts) > limit_val
-            posts = raw_posts[:limit_val]
+                cursor.execute(sql, tuple(params))
+                raw_posts = [dict(r) for r in cursor.fetchall()]
 
-            next_cursor = ""
-            if has_more and posts:
-                next_cursor = encode_feed_cursor(posts[-1].get("created_at", ""), posts[-1].get("id", ""), circle)
+                has_more = len(raw_posts) > limit_val
+                posts = raw_posts[:limit_val]
+
+                next_cursor = ""
+                if has_more and posts:
+                    next_cursor = encode_feed_cursor(posts[-1].get("created_at", ""), posts[-1].get("id", ""), circle)
 
             # One grouped reaction query (constant statement count). Skipped
             # entirely for an empty page: `IN ()` is invalid SQL.
@@ -8327,13 +9196,39 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 p["primary_community_name"] = ""
                 p["context_community_id"] = ""
                 p["drop_id"] = ""
+
+                # Precise coordinates are private: they are removed here and
+                # never reach a response, a cache or a log line. Only a coarse
+                # city-level label and a distance bucket may be exposed.
+                distance_km = p.pop("_distance_km", None)
+                _strip_private_location(p)
+                if circle == "nearby":
+                    scope = nearby_geo.RADIUS_SCOPE if distance_km is not None else nearby_geo.CITY_SCOPE
+                    # The label includes the fix uncertainty, so an imprecise
+                    # fix never advertises a tighter bucket than it can support.
+                    labelled_km = distance_km
+                    if labelled_km is not None:
+                        # GPS accuracy plus the worst-case grid displacement.
+                        labelled_km = labelled_km + nearby_geo.viewer_uncertainty_km(
+                            viewer_location.get("accuracy")
+                        )
+                    p["location_scope"] = scope
+                    p["distance_bucket"] = nearby_geo.distance_bucket(labelled_km)
+                    p["location_label"] = nearby_geo.public_location_label(
+                        p.get("location_city"), scope, labelled_km
+                    )
             conn.close()
-            return self.send_json(200, {
+            payload = {
                 "success": True,
                 "feed": posts,
                 "next_cursor": next_cursor,
                 "has_more": has_more
-            })
+            }
+            payload.update(nearby_meta)
+            if circle == "nearby":
+                # Location-scoped and viewer-specific: never shareable cacheable.
+                return self.send_json(200, payload, headers={"Cache-Control": "private, no-store"})
+            return self.send_json(200, payload)
 
         # Single-moment retrieval for notification deep links.
         # Visibility mirrors /api/feed (moderation, drops, private moments,
@@ -9343,6 +10238,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             live_pulse_moments = []
             for p in pulse_candidates:
+                _strip_private_location(p)
                 age_sec = _calc_feed_age((p.get("created_at") or "").strip())
                 if -60 <= age_sec <= 7200:
                     cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
@@ -9401,6 +10297,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 next_cursor = feed_moments[-1].get("created_at", "")
 
             for m in feed_moments:
+                _strip_private_location(m)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
                 m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                 m["timeAgo"] = format_time_ago(m.get("created_at", ""))
@@ -9483,6 +10380,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             pulse_posts = [dict(r) for r in cursor.fetchall()]
             for p in pulse_posts:
+                _strip_private_location(p)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
                 p["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                 p["timeAgo"] = format_time_ago(p.get("created_at", ""))
@@ -9737,7 +10635,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             moment_rows = cursor.fetchall()
             moments_list = []
             for r in moment_rows:
-                m_dict = dict(r)
+                m_dict = _strip_private_location(dict(r))
                 m_dict["timeAgo"] = format_time_ago(m_dict.get("created_at", ""))
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m_dict["id"],))
                 m_dict["realmojis"] = {rx["emoji"]: rx["cnt"] for rx in cursor.fetchall()}
@@ -9757,7 +10655,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     p_rows = cursor.fetchall()
                     perspectives = []
                     for pr in p_rows:
-                        p_dict = dict(pr)
+                        p_dict = _strip_private_location(dict(pr))
                         p_dict["timeAgo"] = format_time_ago(p_dict.get("created_at", ""))
                         cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p_dict["id"],))
                         p_dict["realmojis"] = {rx["emoji"]: rx["cnt"] for rx in cursor.fetchall()}
@@ -10141,6 +11039,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             pulse_posts = [dict(r) for r in cursor.fetchall()]
             for p in pulse_posts:
+                _strip_private_location(p)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
                 p["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                 p["timeAgo"] = format_time_ago(p.get("created_at", ""))
@@ -10534,6 +11433,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
 
             for m in moments:
+                _strip_private_location(m)
                 m["realmojis"] = realmoji_map.get(m["id"], {})
                 if not m.get("timeAgo"):
                     m["timeAgo"] = "18 MIN AGO"
@@ -10649,7 +11549,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             today_row = cursor.fetchone()
             today_moment_obj = None
             if today_row:
-                today_moment_obj = dict(today_row)
+                today_moment_obj = _strip_private_location(dict(today_row))
                 today_moment_obj["timeAgo"] = format_time_ago(today_row["created_at"])
                 today_moment_obj["time_str"] = today_row["created_at"][11:16] if len(today_row["created_at"]) >= 16 else "Today"
 
@@ -10815,6 +11715,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             places = set()
             communities = set()
             for m in memories_rows:
+                _strip_private_location(m)
                 m["timeAgo"] = format_time_ago(m.get("created_at", ""))
                 m["mediaUrl"] = m.get("main_img") or m.get("media_url")
                 loc = m.get("campus") or m.get("location_city")
@@ -11027,6 +11928,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 """, (target_user["id"],))
                 moments = [dict(r) for r in cursor.fetchall()]
                 for m in moments:
+                    _strip_private_location(m)
                     cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
                     m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                     m["timeAgo"] = format_time_ago(m.get("created_at", ""))
@@ -11683,6 +12585,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 next_cursor = moments[-1]["created_at"]
 
             for m in moments:
+                _strip_private_location(m)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
                 m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                 m["timeAgo"] = format_time_ago(m.get("created_at", ""))
@@ -11991,6 +12894,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if user_id and blocked_ids:
                     moments_results = [m for m in moments_results if m.get("user_id") not in blocked_ids]
                 for m in moments_results:
+                    _strip_private_location(m)
                     cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
                     m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
                     m["timeAgo"] = format_time_ago(m.get("created_at", ""))
@@ -12524,7 +13428,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     is_blocked = bool(cursor.fetchone())
 
                 if not is_mod and not is_priv and not is_blocked:
-                    p_dict.pop("location_coords", None)
+                    _strip_private_location(p_dict)
                     p_dict.pop("raw_audio", None)
                     safe_primary = p_dict
 
@@ -13185,6 +14089,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
         body = self.read_json_body()
         if body is None:
             return
+
+        # Nearby location input travels in the JSON body. Coordinates must never
+        # appear in a URL, where access logs, proxies and diagnostics record
+        # them, so this is the only transport that carries a viewer fix. The
+        # request is answered by the same /api/feed pipeline, with the location
+        # read from the body instead of the query string.
+        if path == "/api/nearby/feed":
+            return self._serve_nearby_feed_post(body)
 
         # Phase Admin Security Hardening: Dedicated Admin Authentication APIs
         if path == "/api/admin/auth/login":
@@ -16386,7 +17298,26 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             location_city = body.get("location_city") or body.get("locationCity") or cf_city or user.get("campus", "Central Campus")
             region = body.get("region") or cf_region or ""
-            location_coords = body.get("locationCoords", "")
+            # Nearby coordinates are validated before anything is written. A
+            # malformed or out-of-range pair is rejected outright rather than
+            # stored and later trusted. Absent coordinates are allowed: the
+            # post simply stays out of distance-based Nearby.
+            raw_location_coords = body.get("locationCoords", body.get("location_coords", ""))
+            try:
+                published_location = nearby_geo.parse_publish_coordinates(
+                    raw_location_coords,
+                    body.get("locationAccuracy", body.get("location_accuracy")),
+                )
+            except nearby_geo.InvalidLocation:
+                return self.send_json(400, {"success": False, "error": "Invalid location coordinates"})
+            location_coords = ""
+            location_lat = None
+            location_lon = None
+            location_accuracy = None
+            if published_location:
+                location_lat, location_lon, location_accuracy = published_location
+                # Private canonical form; never returned by any public endpoint.
+                location_coords = nearby_geo.coords_to_text(location_lat, location_lon)
             iso = body.get("iso", "ISO 400")
             aperture = body.get("aperture", "f/2.8")
             shutter = body.get("shutter", "1/250s")
@@ -16525,9 +17456,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 circle = "community"
 
             conn.execute("""
-                INSERT INTO posts (id, user_id, author_name, author_handle, avatar_letter, avatar_url, campus, main_img, pip_img, caption, circle, region, location_city, location_coords, exif_iso, exif_aperture, exif_shutter, is_private, event_id, audio_url, audio_duration, motion_url, primary_community_id, context_community_id, context_location, drop_id, cluster_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (post_id, user["id"], user.get("name", "Student"), user.get("handle", "user"), user.get("avatar_letter") or (user.get("name", "K")[0]).upper(), user.get("avatar_url", ""), location_city, main_img, pip_img, caption, circle, region, location_city, location_coords, iso, aperture, shutter, event_id, audio_url, audio_duration, motion_url, primary_comm, context_comm, context_loc, drop_id, cluster_id))
+                INSERT INTO posts (id, user_id, author_name, author_handle, avatar_letter, avatar_url, campus, main_img, pip_img, caption, circle, region, location_city, location_coords, location_lat, location_lon, location_accuracy, exif_iso, exif_aperture, exif_shutter, is_private, event_id, audio_url, audio_duration, motion_url, primary_community_id, context_community_id, context_location, drop_id, cluster_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (post_id, user["id"], user.get("name", "Student"), user.get("handle", "user"), user.get("avatar_letter") or (user.get("name", "K")[0]).upper(), user.get("avatar_url", ""), location_city, main_img, pip_img, caption, circle, region, location_city, location_coords, location_lat, location_lon, location_accuracy, iso, aperture, shutter, event_id, audio_url, audio_duration, motion_url, primary_comm, context_comm, context_loc, drop_id, cluster_id))
             
             if cluster_id:
                 cursor_cls = conn.cursor()
@@ -16575,6 +17506,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             cursor.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
             new_post = dict(cursor.fetchone())
+            # Even the author does not receive raw coordinates back: they are
+            # not needed client-side and must never enter a client cache.
+            _strip_private_location(new_post)
             new_post["realmojis"] = {}
             new_post["timeAgo"] = "JUST NOW"
             conn.close()
