@@ -15271,6 +15271,38 @@ state.chatPendingSends = state.chatPendingSends || {};
 state.chatReadInFlight = null;
 state.chatLastReadReceipt = null;
 state.chatLoadToken = 0;
+state.chatInboxLoadToken = 0;
+state.chatOlderError = false;
+state.chatOlderAttempts = 0;
+state.chatOlderRetryAt = 0;
+state.chatOlderRetryTimer = null;
+
+// Phase 1 chat lifecycle bookkeeping (client-only, no API change).
+// One flag per Chat resource stops overlapping polls for the same data;
+// the cadence helper lets the badge slow down when Chat is off-screen.
+var _chatPollState = {
+  unreadInFlight: false,
+  unreadLastAt: 0,
+  inboxInFlight: false,
+  threadInFlight: false,
+  foregroundAt: 0
+};
+
+function _chatScreenName() {
+  return String(state.activeScreen || '');
+}
+
+function _chatOnChatScreen() {
+  return _chatScreenName().indexOf('chat-') === 0;
+}
+
+// 2.5s badge sync while Chat is on screen, 10s elsewhere. Returns false
+// while a badge request is still in flight so ticks never stack up.
+function _chatBadgePollDue() {
+  if (_chatPollState.unreadInFlight) return false;
+  var intervalMs = _chatOnChatScreen() ? 2500 : 10000;
+  return (Date.now() - (_chatPollState.unreadLastAt || 0)) >= intervalMs;
+}
 
 var CHAT_CACHE_PREFIX = 'kandid_chat_cache_v1_';
 var CHAT_CACHE_LIMIT = 50;
@@ -15367,9 +15399,19 @@ function chatMessageVisualSignature(m) {
   ].join('|');
 }
 
+// Content-only signature. Receipt timestamps are excluded on purpose: a
+// receipt-only poll is not a content change and must not force a repaint.
 function chatMessagesSignature(messages) {
   return JSON.stringify((messages || []).map(function(m) {
-    return [String(m.id || ''), m.read_at ? '1' : '0', (m.reactions || []).length].join('_');
+    return [String(m.id || ''), (m.reactions || []).length].join('_');
+  }));
+}
+
+// Receipt-only signature, compared separately so seen-state can be patched
+// in place without touching order, scroll position or bubble content.
+function chatReceiptSignature(messages) {
+  return JSON.stringify((messages || []).map(function(m) {
+    return [String(m.id || ''), m.read_at ? '1' : '0'].join('_');
   }));
 }
 
@@ -15425,9 +15467,36 @@ function pruneEmptyChatDateDividers(container) {
   });
 }
 
+// Same overlap contract as chatCacheOverlapLength, but a receipt timestamp is
+// not part of message identity for append reconciliation.
+function _chatReceiptNeutralSignature(m) {
+  if (!m) return '';
+  var copy = Object.assign({}, m);
+  copy.read_at = null;
+  return chatMessageVisualSignature(copy);
+}
+
+function _chatAppendOverlapLength(cached, fresh) {
+  if (!Array.isArray(cached) || !Array.isArray(fresh) || !cached.length || !fresh.length) return -1;
+  for (var start = 0; start < cached.length; start++) {
+    var count = cached.length - start;
+    if (count > fresh.length) continue;
+    var ok = true;
+    for (var j = 0; j < count; j++) {
+      if (String(cached[start + j].id || '') !== String(fresh[j].id || '') ||
+          _chatReceiptNeutralSignature(cached[start + j]) !== _chatReceiptNeutralSignature(fresh[j])) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return start;
+  }
+  return -1;
+}
+
 function appendFreshChatMessages(container, cached, fresh) {
   if (!container || !Array.isArray(cached) || !cached.length || !Array.isArray(fresh) || !fresh.length) return false;
-  var dropped = chatCacheOverlapLength(cached, fresh);
+  var dropped = _chatAppendOverlapLength(cached, fresh);
   if (dropped < 0) return false;
 
   cached.slice(0, dropped).forEach(function(m) {
@@ -15547,6 +15616,10 @@ window.setChatHomeState = setChatHomeState;
 
 async function checkChatUnreadBadge() {
   if (!state.currentUser) return;
+  // Never let a slow tick stack a second badge request on top of this one.
+  if (_chatPollState.unreadInFlight) return;
+  _chatPollState.unreadInFlight = true;
+  _chatPollState.unreadLastAt = Date.now();
   try {
     var data = await apiRequest('/api/chat/unread-count');
     var badge = document.getElementById('chatUnreadBadge');
@@ -15611,13 +15684,20 @@ async function checkChatUnreadBadge() {
                           chatNotifBtn.classList.add('no-notifications');
                       }
                   }
-  } catch(e){}
+  } catch(e){} finally {
+    _chatPollState.unreadInFlight = false;
+  }
 }
 window.checkChatUnreadBadge = checkChatUnreadBadge;
 
 async function loadChatConversations(isSilent = false) {
   var listContainer = document.getElementById('chatConversationsList');
   if (!listContainer) return;
+  // One inbox request at a time: a poll tick must never stack on top of an
+  // in-progress fetch or the post-send refresh.
+  if (_chatPollState.inboxInFlight) return;
+  var loadToken = (state.chatInboxLoadToken || 0) + 1;
+  state.chatInboxLoadToken = loadToken;
 
   var searchInput = document.getElementById('chatSearchInput');
   var query = searchInput ? searchInput.value.trim().toLowerCase() : '';
@@ -15631,10 +15711,26 @@ async function loadChatConversations(isSilent = false) {
   } else if (!isSilent) {
     // 2. Skeleton Shimmer fallback if no cache available
     listContainer.innerHTML = getChatSkeletonHTML();
+    // The skeleton replaces the DOM, so the reconciliation map must not keep
+    // claiming rows that are no longer attached.
+    listContainer._chatRows = {};
+    listContainer._chatOrderKey = null;
   }
 
   // 3. Sync fresh data from API
-  var data = await apiRequest('/api/chat/conversations');
+  // (the guard is taken here, after the synchronous cache paint, so a paint
+  // exception can never strand the flag and silently stop inbox polling)
+  _chatPollState.inboxInFlight = true;
+  var data = null;
+  try {
+    data = await apiRequest('/api/chat/conversations');
+  } catch (e) {
+    data = null;
+  } finally {
+    _chatPollState.inboxInFlight = false;
+  }
+  // A newer inbox load already owns the list; drop this stale response.
+  if (state.chatInboxLoadToken !== loadToken) return;
   if (data && data.success && Array.isArray(data.conversations)) {
     var convos = data.conversations;
     cachedChatConversations = convos;
@@ -15654,6 +15750,85 @@ async function loadChatConversations(isSilent = false) {
 }
 window.loadChatConversations = loadChatConversations;
 
+function _chatConversationView(c) {
+  var p = (c && c.participant) || {};
+  var partnerId = p.id || c.id;
+  var rawName = p.name || c.name || 'Student';
+  var rawHandle = (p.handle || c.handle || 'user').replace('@', '');
+  var rawCampus = p.campus || c.campus || '';
+  var isOnline = (p.is_online !== undefined) ? p.is_online : (c.is_online || false);
+  var avatarSrc = p.avatar_url || c.avatar_url || '';
+  if (avatarSrc.includes('unsplash.com') || avatarSrc.includes('api.dicebear.com')) {
+    avatarSrc = '';
+  }
+  var lastMsgObj = c.last_message || {};
+  var lastMsgText = lastMsgObj.preview || c.lastMessage || 'Tap to chat';
+  var isMoment = lastMsgObj.type === 'moment' || lastMsgObj.moment_id || lastMsgText.includes('Shared a Moment');
+  var timeFormatted = formatChatTime(lastMsgObj.created_at || c.lastTimestamp || '');
+  var unreadCnt = (c.unread_count !== undefined) ? c.unread_count : (c.unreadCount || 0);
+  var hasUnread = (c.unread === true) || (unreadCnt > 0);
+
+  var view = {
+    partnerId: partnerId,
+    rawName: rawName,
+    rawHandle: rawHandle,
+    rawCampus: rawCampus,
+    isOnline: isOnline,
+    avatarSrc: avatarSrc,
+    name: escapeHtml(rawName),
+    campus: escapeHtml(rawCampus),
+    initialLetter: escapeHtml((rawName || rawHandle || 'U').charAt(0).toUpperCase()),
+    lastMsgText: escapeHtml(lastMsgText),
+    isMoment: isMoment,
+    timeFormatted: timeFormatted,
+    hasUnread: hasUnread
+  };
+  // Everything that can change what a row looks like. Unchanged rows are not
+  // touched at all, so avatars are never re-created by a poll.
+  view.sig = [
+    view.partnerId, view.name, view.campus, view.initialLetter, view.avatarSrc,
+    String(view.isOnline), view.lastMsgText, String(view.isMoment),
+    view.timeFormatted, String(view.hasUnread)
+  ].join('|');
+  return view;
+}
+
+function _chatConversationRowHTML(v) {
+  var avatarHtml = v.avatarSrc
+    ? '<img src="' + escapeHtml(v.avatarSrc) + '" alt="' + escapeHtml(v.name) + '" class="w-full h-full object-cover" onerror="this.style.display=\'none\';">'
+    : '<div class="w-full h-full flex items-center justify-center bg-neutral-900 text-amber-500 font-bold text-sm font-mono-tag">' + v.initialLetter + '</div>';
+
+  var messagePreviewHtml = '';
+  if (v.isMoment) {
+    messagePreviewHtml =
+      '<div class="text-[11px] text-gray-300 truncate mt-0.5 flex items-center space-x-1.5">' +
+        '<span class="inline-block w-3.5 h-3.5 rounded overflow-hidden flex-shrink-0 border border-neutral-700 bg-neutral-800 text-[9px] flex items-center justify-center">📸</span>' +
+        '<span class="truncate">' + v.lastMsgText + '</span>' +
+      '</div>';
+  } else {
+    messagePreviewHtml =
+      '<p class="text-[11px] ' + (v.hasUnread ? 'text-gray-200 font-medium' : 'text-gray-400') + ' truncate mt-0.5">' + v.lastMsgText + '</p>';
+  }
+
+  return '<div class="flex items-center space-x-3.5 min-w-0 flex-1">' +
+      '<div class="relative w-11 h-11 rounded-full flex-shrink-0">' +
+        '<div class="w-full h-full rounded-full overflow-hidden border border-neutral-800 bg-neutral-800">' +
+          avatarHtml +
+        '</div>' +
+        (v.isOnline ? '<div class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-amber-500 border-2 border-[#0b0b0c] rounded-full z-10"></div>' : '') +
+      '</div>' +
+      '<div class="min-w-0 flex-1 pr-2">' +
+      '<h4 class="text-xs font-bold text-white truncate">' + v.name + '</h4>' +
+        messagePreviewHtml +
+        (v.campus ? '<p class="text-[10px] text-gray-500 truncate mt-0.5 font-mono-meta">' + v.campus + '</p>' : '') +
+      '</div>' +
+    '</div>' +
+    '<div class="flex flex-col items-end flex-shrink-0 pl-2">' +
+      '<span class="text-[10px] font-mono-meta ' + (v.hasUnread ? 'text-amber-400 font-bold' : 'text-gray-500') + '">' + v.timeFormatted + '</span>' +
+      (v.hasUnread ? '<span class="w-1.5 h-1.5 bg-amber-500 rounded-full mt-1.5" aria-label="Unread message"></span>' : '') +
+    '</div>';
+}
+
 function renderChatConversations(convos, filterQuery = '') {
   var listContainer = document.getElementById('chatConversationsList');
   if (!listContainer) return;
@@ -15669,88 +15844,83 @@ function renderChatConversations(convos, filterQuery = '') {
     });
   }
 
-  listContainer.innerHTML = '';
+  if (!Array.isArray(convos)) convos = [];
 
   if (filtered.length === 0) {
     if (filterQuery) {
       listContainer.innerHTML = '<div class="text-center py-10 text-xs text-gray-500 font-mono-meta">No conversations found matching "' + escapeHtml(filterQuery) + '"</div>';
     } else {
       setChatHomeState('empty');
+      listContainer.innerHTML = '';
     }
+    listContainer._chatRows = {};
+    listContainer._chatOrderKey = null;
     return;
   }
 
-  filtered.forEach(function(c) {
-    var p = c.participant || {};
-    var partnerId = p.id || c.id;
-    var rawName = p.name || c.name || 'Student';
-    var rawHandle = (p.handle || c.handle || 'user').replace('@', '');
-    var rawCampus = p.campus || c.campus || '';
-    var isOnline = (p.is_online !== undefined) ? p.is_online : (c.is_online || false);
+  var rows = listContainer._chatRows;
+  if (!rows) rows = listContainer._chatRows = {};
+  if (Object.keys(rows).length === 0) listContainer.innerHTML = '';
 
-    var name = escapeHtml(rawName);
-    var handle = escapeHtml(rawHandle);
-    var campus = escapeHtml(rawCampus);
-
-    var avatarSrc = p.avatar_url || c.avatar_url || '';
-    if (avatarSrc.includes('unsplash.com') || avatarSrc.includes('api.dicebear.com')) {
-      avatarSrc = '';
-    }
-
-    var initialLetter = escapeHtml((rawName || rawHandle || 'U').charAt(0).toUpperCase());
-    var avatarHtml = avatarSrc
-      ? '<img src="' + escapeHtml(avatarSrc) + '" alt="' + escapeHtml(name) + '" class="w-full h-full object-cover" onerror="this.style.display=\'none\';">'
-      : '<div class="w-full h-full flex items-center justify-center bg-neutral-900 text-amber-500 font-bold text-sm font-mono-tag">' + initialLetter + '</div>';
-
-    var lastMsgObj = c.last_message || {};
-    var lastMsgText = escapeHtml(lastMsgObj.preview || c.lastMessage || 'Tap to chat');
-    var isMoment = lastMsgObj.type === 'moment' || lastMsgObj.moment_id || lastMsgText.includes('Shared a Moment');
-    var timeFormatted = formatChatTime(lastMsgObj.created_at || c.lastTimestamp || '');
-
-    var unreadCnt = (c.unread_count !== undefined) ? c.unread_count : (c.unreadCount || 0);
-    var hasUnread = (c.unread === true) || (unreadCnt > 0);
-
-    var article = document.createElement('article');
-    article.className = 'py-3.5 flex items-center justify-between group cursor-pointer hover:bg-neutral-900/30 px-2 -mx-2 rounded-xl transition';
-    article.setAttribute('data-user-id', partnerId);
-
-    var messagePreviewHtml = '';
-    if (isMoment) {
-      messagePreviewHtml =
-        '<div class="text-[11px] text-gray-300 truncate mt-0.5 flex items-center space-x-1.5">' +
-          '<span class="inline-block w-3.5 h-3.5 rounded overflow-hidden flex-shrink-0 border border-neutral-700 bg-neutral-800 text-[9px] flex items-center justify-center">📸</span>' +
-          '<span class="truncate">' + lastMsgText + '</span>' +
-        '</div>';
-    } else {
-      messagePreviewHtml =
-        '<p class="text-[11px] ' + (hasUnread ? 'text-gray-200 font-medium' : 'text-gray-400') + ' truncate mt-0.5">' + lastMsgText + '</p>';
-    }
-
-    article.innerHTML =
-      '<div class="flex items-center space-x-3.5 min-w-0 flex-1">' +
-        '<div class="relative w-11 h-11 rounded-full flex-shrink-0">' +
-          '<div class="w-full h-full rounded-full overflow-hidden border border-neutral-800 bg-neutral-800">' +
-            avatarHtml +
-          '</div>' +
-          (isOnline ? '<div class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-amber-500 border-2 border-[#0b0b0c] rounded-full z-10"></div>' : '') +
-        '</div>' +
-        '<div class="min-w-0 flex-1 pr-2">' +
-        '<h4 class="text-xs font-bold text-white truncate">' + name + '</h4>' +
-          messagePreviewHtml +
-          (campus ? '<p class="text-[10px] text-gray-500 truncate mt-0.5 font-mono-meta">' + campus + '</p>' : '') +
-        '</div>' +
-      '</div>' +
-      '<div class="flex flex-col items-end flex-shrink-0 pl-2">' +
-        '<span class="text-[10px] font-mono-meta ' + (hasUnread ? 'text-amber-400 font-bold' : 'text-gray-500') + '">' + timeFormatted + '</span>' +
-        (hasUnread ? '<span class="w-1.5 h-1.5 bg-amber-500 rounded-full mt-1.5" aria-label="Unread message"></span>' : '') +
-      '</div>';
-
-    article.addEventListener('click', function() {
-      openChatThread(partnerId, rawName, '@' + rawHandle, avatarSrc, isOnline, rawCampus);
-    });
-
-    listContainer.appendChild(article);
+  // Drop rows the server no longer returns (a real removal, not a filter hit).
+  var present = {};
+  convos.forEach(function(c) {
+    var id = (c.participant && c.participant.id) || c.id;
+    if (id) present[String(id)] = true;
   });
+  Object.keys(rows).forEach(function(id) {
+    if (!present[id]) {
+      var stale = rows[id];
+      if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+      delete rows[id];
+    }
+  });
+
+  var order = [];
+  var inOrder = {};
+  filtered.forEach(function(c) {
+    var view = _chatConversationView(c);
+    var key = String(view.partnerId);
+    order.push(key);
+    inOrder[key] = true;
+
+    var article = rows[key];
+    if (!article) {
+      article = document.createElement('article');
+      article.className = 'py-3.5 flex items-center justify-between group cursor-pointer hover:bg-neutral-900/30 px-2 -mx-2 rounded-xl transition';
+      article.setAttribute('data-user-id', view.partnerId);
+      article._chatViewForClick = view;
+      article._chatSig = null;
+      // Bound exactly once. It reads the latest view so a reconciled row can
+      // never navigate with a stale name/avatar.
+      article.addEventListener('click', function() {
+        var v = article._chatViewForClick || view;
+        openChatThread(v.partnerId, v.rawName, '@' + v.rawHandle, v.avatarSrc, v.isOnline, v.rawCampus);
+      });
+      rows[key] = article;
+    }
+    if (article._chatSig !== view.sig) {
+      article.innerHTML = _chatConversationRowHTML(view);
+      article._chatSig = view.sig;
+    }
+    article._chatViewForClick = view;
+  });
+
+  // Rows filtered out stay cached in the map but leave the DOM.
+  Object.keys(rows).forEach(function(id) {
+    if (!inOrder[id]) {
+      var hidden = rows[id];
+      if (hidden && hidden.parentNode) hidden.parentNode.removeChild(hidden);
+    }
+  });
+
+  var orderKey = order.join('|');
+  if (listContainer._chatOrderKey !== orderKey) {
+    listContainer._chatOrderKey = orderKey;
+    for (var i = 0; i < order.length; i++) {
+      listContainer.appendChild(rows[order[i]]);
+    }
+  }
 }
 
 async function startNewChatFromConnections() {
@@ -16556,6 +16726,12 @@ window.shareMomentToActiveChat = shareMomentToActiveChat;
 async function loadChatMessages(userId, isSilent = false) {
   var container = document.getElementById('chatMessageHistoryV2');
   if (!container) return;
+  // Only the poll is gated. An explicit load (open / send / read) must always
+  // run and supersedes any in-flight poll through chatLoadToken.
+  if (isSilent) {
+    if (_chatPollState.threadInFlight) return;
+    _chatPollState.threadInFlight = true;
+  }
 
   var loadToken = (state.chatLoadToken || 0) + 1;
   state.chatLoadToken = loadToken;
@@ -16572,7 +16748,15 @@ async function loadChatMessages(userId, isSilent = false) {
     state.chatOldestId = null;
     state.chatOlderLoading = false;
     state.chatLastReadReceipt = null;
+    state.chatOlderError = false;
+    state.chatOlderAttempts = 0;
+    state.chatOlderRetryAt = 0;
+    if (state.chatOlderRetryTimer) {
+      clearTimeout(state.chatOlderRetryTimer);
+      state.chatOlderRetryTimer = null;
+    }
     delete container.dataset.msgSig;
+    delete container.dataset.receiptSig;
 
     cachedMessages = readChatCache(userId);
     state.chatLoadedMessages = cachedMessages.length ? cachedMessages : [];
@@ -16588,6 +16772,7 @@ async function loadChatMessages(userId, isSilent = false) {
         container.innerHTML = '';
         renderChatMessages(container, cachedMessages);
         container.dataset.msgSig = chatMessagesSignature(cachedMessages);
+        container.dataset.receiptSig = chatReceiptSignature(cachedMessages);
         scrollChatToBottom(container);
       } else {
         container.innerHTML = '<div class="text-center py-8 text-[10px] text-zinc-500 font-mono-tag tracking-wider animate-pulse flex items-center justify-center gap-2"><span>🔒 PRIVATE CONVERSATION</span><span>•</span><span>LOADING...</span></div>';
@@ -16599,7 +16784,14 @@ async function loadChatMessages(userId, isSilent = false) {
 
   var priorMessages = state.chatLoadedMessages || [];
   var myUid = getActiveUserId();
-  var data = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(userId) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50');
+  var data = null;
+  try {
+    data = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(userId) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50');
+  } catch (e) {
+    data = null;
+  } finally {
+    if (isSilent) _chatPollState.threadInFlight = false;
+  }
 
   // Guard against race conditions when switching conversations or when a newer
   // load (for example the 2.5s silent refresh) has already superseded this one.
@@ -16614,12 +16806,19 @@ async function loadChatMessages(userId, isSilent = false) {
     state.chatLoadedMessages = data.messages;
 
     var msgSignature = chatMessagesSignature(data.messages);
+    var receiptSignature = chatReceiptSignature(data.messages);
     if (isSilent && container.dataset.msgSig === msgSignature) {
+        // Receipt-only change: patch seen state in place, never repaint.
+        if (container.dataset.receiptSig !== receiptSignature) {
+          updateChatReceiptStates(container, data.messages);
+          container.dataset.receiptSig = receiptSignature;
+        }
         restorePendingChatBubbles(container);
         markActiveChatRead(userId, data.messages);
         return;
     }
     container.dataset.msgSig = msgSignature;
+    container.dataset.receiptSig = receiptSignature;
 
     if (data.messages.length === 0 && !state.chatOlderMessages.length) {
       container.innerHTML =
@@ -16797,9 +16996,9 @@ function renderChatMessages(container, messages) {
       var statusIcon = '';
       if (isMe) {
         if (m.read_at) {
-          statusIcon = '<span class="text-[9px] text-amber-950 font-bold ml-1 font-mono-tag" title="Seen">✓✓</span>';
+          statusIcon = '<span data-chat-receipt="1" data-chat-read="1" class="text-[9px] text-amber-950 font-bold ml-1 font-mono-tag" title="Seen">✓✓</span>';
         } else {
-          statusIcon = '<span class="text-[9px] text-black/60 font-bold ml-1 font-mono-tag" title="Delivered">✓</span>';
+          statusIcon = '<span data-chat-receipt="1" data-chat-read="0" class="text-[9px] text-black/60 font-bold ml-1 font-mono-tag" title="Delivered">✓</span>';
         }
       }
 
@@ -16941,27 +17140,109 @@ function renderChatMessages(container, messages) {
 }
 window.renderChatMessages = renderChatMessages;
 
+// Patches seen-state on existing bubbles only. No re-render, no reorder, no
+// scroll change and no attachment re-hydration for a receipt-only update.
+function updateChatReceiptStates(container, messages) {
+  if (!container || !Array.isArray(messages)) return false;
+  var myId = String(state.chatMyId || '').toLowerCase();
+  var partnerId = String(state.chatPartnerId || '').toLowerCase();
+  var changed = false;
+  messages.forEach(function(m) {
+    if (!m || !m.id) return;
+    // Same "is this my bubble" test renderChatMessages uses, so a patched
+    // bubble can never disagree with a painted one.
+    var senderId = String(m.sender_id || '').toLowerCase();
+    if (!(senderId === myId || senderId !== partnerId)) return;
+    var wrap = container.querySelector('[data-msg-id="' + String(m.id).replace(/"/g, '\\"') + '"]');
+    if (!wrap) return;
+    var el = wrap.querySelector('[data-chat-receipt="1"]');
+    if (!el) return;
+    var want = m.read_at ? '1' : '0';
+    if (el.dataset.chatRead === want) return;
+    el.dataset.chatRead = want;
+    if (want === '1') {
+      el.textContent = '✓✓';
+      el.title = 'Seen';
+      el.className = 'text-[9px] text-amber-950 font-bold ml-1 font-mono-tag';
+    } else {
+      el.textContent = '✓';
+      el.title = 'Delivered';
+      el.className = 'text-[9px] text-black/60 font-bold ml-1 font-mono-tag';
+    }
+    changed = true;
+  });
+  return changed;
+}
+window.updateChatReceiptStates = updateChatReceiptStates;
+
 // ---------------------------------------------------------------------
 // Chat history pagination: load older messages when the user reaches the top
 // ---------------------------------------------------------------------
+function _chatScheduleOlderRetry(userId) {
+  if (state.chatOlderRetryTimer) clearTimeout(state.chatOlderRetryTimer);
+  state.chatOlderRetryTimer = setTimeout(function() {
+    state.chatOlderRetryTimer = null;
+    if (state.activeScreen !== 'chat-conversation') return;
+    if (!state.activeChatUser || String(state.activeChatUser) !== String(userId)) return;
+    var container = document.getElementById('chatMessageHistoryV2');
+    if (!container) return;
+    if (container.scrollTop > 40) return;
+    loadOlderChatMessages();
+  }, 2000);
+}
+
 async function loadOlderChatMessages() {
   if (state.chatOlderLoading || !state.chatHasMore) return;
   if (state.activeScreen !== 'chat-conversation' || !state.activeChatUser) return;
+  // Recoverable-failure backoff. Pagination availability is never sacrificed.
+  if (state.chatOlderError && Date.now() < (state.chatOlderRetryAt || 0)) return;
   var container = document.getElementById('chatMessageHistoryV2');
   if (!container) return;
   var oldestId = state.chatOldestId;
   if (!oldestId) return;
 
+  var requestUser = state.activeChatUser;
   state.chatOlderLoading = true;
   try {
     var myUid = getActiveUserId();
-    var data = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(state.activeChatUser) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50&before_id=' + encodeURIComponent(oldestId));
-    if (data && data.success && Array.isArray(data.messages) && data.messages.length) {
+    var data = null;
+    try {
+      data = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(state.activeChatUser) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50&before_id=' + encodeURIComponent(oldestId));
+    } catch (err) {
+      data = null;
+    }
+    // The conversation may have changed while this page was in flight.
+    if (state.activeScreen !== 'chat-conversation' || String(state.activeChatUser) !== String(requestUser)) {
+      return;
+    }
+    if (data && data.success && Array.isArray(data.messages)) {
+      // A retry must never mount a message that is already on screen.
+      var knownIds = {};
+      (state.chatOlderMessages || []).forEach(function(m) {
+        if (m && m.id) knownIds[String(m.id)] = true;
+      });
+      (state.chatLoadedMessages || []).forEach(function(m) {
+        if (m && m.id) knownIds[String(m.id)] = true;
+      });
+      data.messages = data.messages.filter(function(m) {
+        return m && m.id && !knownIds[String(m.id)];
+      });
+
+      if (!data.messages.length) {
+        // A successful empty page is genuine exhaustion.
+        state.chatHasMore = (data.has_more === true);
+        state.chatOlderError = false;
+        state.chatOlderAttempts = 0;
+        return;
+      }
+
       var oldScrollHeight = container.scrollHeight;
       var oldScrollTop = container.scrollTop;
 
       state.chatOlderMessages = data.messages.concat(state.chatOlderMessages);
       state.chatHasMore = (data.has_more === true);
+      state.chatOlderError = false;
+      state.chatOlderAttempts = 0;
       var allMessages = state.chatOlderMessages.concat(state.chatLoadedMessages || []);
       state.chatOldestId = allMessages.length ? allMessages[0].id : null;
 
@@ -16970,14 +17251,23 @@ async function loadOlderChatMessages() {
       // Keep the user's viewport anchored on the same message after the prepend.
       container.scrollTop = oldScrollTop + (container.scrollHeight - oldScrollHeight);
     } else {
-      state.chatHasMore = false;
+      // Transient failure: chatHasMore and chatOldestId stay exactly as they
+      // were, so the next attempt asks for the same page and can still retry.
+      state.chatOlderError = true;
+      state.chatOlderAttempts = (state.chatOlderAttempts || 0) + 1;
+      state.chatOlderRetryAt = Date.now() + Math.min(8000, 2000 * state.chatOlderAttempts);
+      if (state.chatOlderAttempts <= 3) {
+        _chatScheduleOlderRetry(requestUser);
+      }
     }
   } catch (err) {
     console.error('Load older messages error:', err);
+    state.chatOlderError = true;
   } finally {
     state.chatOlderLoading = false;
   }
 }
+
 window.loadOlderChatMessages = loadOlderChatMessages;
 
 // Bind a single guarded scroll listener that loads older messages at the top.
@@ -17439,7 +17729,10 @@ if (window.chatSyncGlobalInterval) clearInterval(window.chatSyncGlobalInterval);
 window.chatSyncGlobalInterval = setInterval(function() {
   // D3-3: skip network polling while the tab/document is hidden
   if (document.hidden) return;
-  checkChatUnreadBadge();
+  // Badge/notification sync is throttled while Chat is off-screen; the open
+  // thread or inbox keeps its 2.5s cadence. Each resource also refuses to
+  // overlap with itself, so a slow request cannot stack ticks.
+  if (_chatBadgePollDue()) checkChatUnreadBadge();
   if (state.activeScreen === 'chat-conversation' && state.activeChatUser) {
     loadChatMessages(state.activeChatUser, true);
   } else if (state.activeScreen === 'chat-home') {
@@ -17456,6 +17749,26 @@ window.chatHeartbeatInterval = setInterval(function() {
     apiRequest('/api/auth/ping').catch(function(){});
   }
 }, 45000);
+
+// Foreground resync: returning to the tab must not wait for the next tick.
+// visibilitychange and focus fire together, so the pair is coalesced.
+function _chatForegroundRefresh() {
+  var now = Date.now();
+  if (now - (_chatPollState.foregroundAt || 0) < 1000) return;
+  _chatPollState.foregroundAt = now;
+  if (!state.currentUser) return;
+  checkChatUnreadBadge();
+  if (state.activeScreen === 'chat-conversation' && state.activeChatUser) {
+    loadChatMessages(state.activeChatUser, true);
+  } else if (_chatScreenName() === 'chat-home') {
+    loadChatConversations(true);
+  }
+}
+document.addEventListener('visibilitychange', function() {
+  if (document.hidden) return;
+  _chatForegroundRefresh();
+});
+window.addEventListener('focus', _chatForegroundRefresh);
 
 // =====================================================================
 // EDIT PROFILE & USER UPDATE SYSTEM
