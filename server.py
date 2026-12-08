@@ -7505,6 +7505,46 @@ def _is_expired_message_timestamp(value, now_utc):
     return parsed is not None and parsed <= now_utc
 
 
+def _chat_sync_timestamp_ok(value):
+    """True when `value` is a timestamp the server could have produced.
+
+    Used only to reject malformed `boundary` parameters; the comparison itself
+    always uses the cursor row's own `created_at`, never a client-supplied one.
+    """
+    if not value or len(value) > 64:
+        return False
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1]
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            datetime.strptime(text, fmt)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _mask_chat_message_row(m):
+    """Apply delete-for-everyone masking and strip internal state fields.
+
+    Shared by the history page and the `tombstones` reconciliation list so a
+    message's representation can never depend on which list carried it.
+    """
+    if m.get("is_deleted_for_everyone") == 1:
+        m["content"] = "Message deleted"
+        m["media_url"] = None
+        m["moment_id"] = None
+        m["reply_to_id"] = None
+        m["message_type"] = "deleted"
+    m.pop("is_deleted_for_everyone", None)
+    # Per-user deletion state must never leave the server.
+    m.pop("sender_state", None)
+    m.pop("receiver_state", None)
+    return m
+
+
 def _run_chat_expiration_cycle(conn):
     """One chat-expiration pass on an open connection.
 
@@ -12257,6 +12297,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
             limit_val = max(1, min(limit_val, 100))
 
             before_id = query.get("before_id", [""])[0].strip()
+            after_id = query.get("after_id", [""])[0].strip()
+            boundary = query.get("boundary", [""])[0].strip()
+            if before_id and after_id:
+                conn.close()
+                return self.send_json(400, {
+                    "success": False,
+                    "error": "before_id and after_id are mutually exclusive",
+                    "messages": []
+                })
             cursor_created_at = None
             if before_id:
                 # Resolve the cursor strictly inside this authorized conversation so a
@@ -12271,16 +12320,52 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(400, {"success": False, "error": "Invalid before_id cursor", "messages": []})
                 cursor_created_at = cursor_row["created_at"]
+            after_created_at = None
+            if after_id:
+                if len(after_id) > 128:
+                    conn.close()
+                    return self.send_json(400, {"success": False, "error": "sync_cursor_invalid", "messages": []})
+                if boundary and not _chat_sync_timestamp_ok(boundary):
+                    conn.close()
+                    return self.send_json(400, {"success": False, "error": "sync_cursor_invalid", "messages": []})
+                # Resolve the forward cursor inside the same authorized
+                # conversation. A cursor from another chat, or one whose row was
+                # purged by retention, cannot anchor a delta: the client must
+                # fall back to a full page instead of paging blind.
+                cursor.execute("""
+                    SELECT created_at, id FROM messages
+                    WHERE id = ?
+                      AND ((sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?))
+                """, (after_id, user_id, resolved_partner_id, resolved_partner_id, user_id))
+                after_row = cursor.fetchone()
+                if not after_row:
+                    conn.close()
+                    return self.send_json(400, {"success": False, "error": "sync_cursor_invalid", "messages": []})
+                after_created_at = after_row["created_at"]
 
             msg_params = [user_id, resolved_partner_id, resolved_partner_id, user_id, user_id, user_id]
             cursor_clause = ""
-            if before_id:
+            forward = bool(after_id)
+            if forward and boundary:
+                # Equal-timestamp boundary re-scan. Message ids are random, so a
+                # later insert sharing the cursor's microsecond can carry a
+                # smaller id and would be skipped by `id > after_id` alone. This
+                # re-reads that whole timestamp group; the client dedupes by id.
+                cursor_clause = "\n                  AND (created_at > ? OR (created_at = ? AND id != ?))"
+                msg_params.extend([after_created_at, after_created_at, after_id])
+            elif forward:
+                # Strict keyset for follow-up pages: monotonic, so a page loop
+                # always makes progress and cannot repeat its own boundary.
+                cursor_clause = "\n                  AND (created_at > ? OR (created_at = ? AND id > ?))"
+                msg_params.extend([after_created_at, after_created_at, after_id])
+            elif before_id:
                 # Strictly older than the cursor, tie-broken by id to match
                 # `ORDER BY created_at DESC, id DESC` without skips/duplicates.
                 cursor_clause = "\n                  AND (created_at < ? OR (created_at = ? AND id < ?))"
                 msg_params.extend([cursor_created_at, cursor_created_at, before_id])
-            # Fetch one extra row to detect whether an older page still exists.
+            # Fetch one extra row to detect whether another page still exists.
             msg_params.append(limit_val + 1)
+            order_dir = "ASC" if forward else "DESC"
 
             cursor.execute("""
                 SELECT id, sender_id, receiver_id, content, created_at, read_at, message_type, moment_id, media_url, reply_to_id, is_deleted_for_everyone, sender_state, receiver_state
@@ -12290,29 +12375,69 @@ class KandidHandler(SimpleHTTPRequestHandler):
                       (sender_id = ? AND sender_state = 'active') OR
                       (receiver_id = ? AND receiver_state = 'active')
                   )""" + cursor_clause + """
-                ORDER BY created_at DESC, id DESC
+                ORDER BY created_at """ + order_dir + """, id """ + order_dir + """
                 LIMIT ?
             """, msg_params)
-            # Newest `limit` persisted messages (older than before_id when supplied); reversed to chronological order.
+            # Newest `limit` persisted messages (or the oldest unread delta when
+            # paging forward); normalised to chronological order.
             page_rows = [dict(r) for r in cursor.fetchall()]
             has_more = len(page_rows) > limit_val
             raw_msgs = page_rows[:limit_val]
-            raw_msgs.reverse()
-            
-            msgs = []
-            for m in raw_msgs:
-                if m.get("is_deleted_for_everyone") == 1:
-                    m["content"] = "Message deleted"
-                    m["media_url"] = None
-                    m["moment_id"] = None
-                    m["reply_to_id"] = None
-                    m["message_type"] = "deleted"
-                m.pop("is_deleted_for_everyone", None)
-                m.pop("sender_state", None)
-                m.pop("receiver_state", None)
-                msgs.append(m)
+            if not forward:
+                raw_msgs.reverse()
 
-            msg_ids = [m["id"] for m in msgs]
+            msgs = [_mask_chat_message_row(m) for m in raw_msgs]
+
+            # ── Known-id reconciliation: only ids this user can no longer see,
+            # plus tombstone rewrites for ids that changed to delete-for-everyone.
+            deleted_ids = []
+            tombstone_rows = []
+            known_ids_raw = query.get("known_ids", [""])[0].strip()
+            if known_ids_raw:
+                known_parts = [p.strip() for p in known_ids_raw.split(",") if p.strip()]
+                if not known_parts or len(known_parts) > 100 or any(len(p) > 128 for p in known_parts):
+                    conn.close()
+                    return self.send_json(400, {"success": False, "error": "invalid_known_ids", "messages": []})
+                known_ids = []
+                seen_known = set()
+                for pid in known_parts:
+                    if pid not in seen_known:
+                        seen_known.add(pid)
+                        known_ids.append(pid)
+                placeholders = ",".join(["?"] * len(known_ids))
+                cursor.execute(f"""
+                    SELECT id, sender_id, receiver_id, content, created_at, read_at, message_type,
+                           moment_id, media_url, reply_to_id, is_deleted_for_everyone,
+                           sender_state, receiver_state
+                    FROM messages
+                    WHERE id IN ({placeholders})
+                """, known_ids)
+                existing_ids = set()
+                for row in cursor.fetchall():
+                    d = dict(row)
+                    existing_ids.add(d["id"])
+                    in_conversation = (
+                        (d["sender_id"] == user_id and d["receiver_id"] == resolved_partner_id) or
+                        (d["sender_id"] == resolved_partner_id and d["receiver_id"] == user_id)
+                    )
+                    # A row from another conversation is never echoed in either
+                    # list, so this cannot probe a stranger's threads.
+                    if not in_conversation:
+                        continue
+                    my_state = d["sender_state"] if d["sender_id"] == user_id else d["receiver_state"]
+                    if my_state != "active":
+                        deleted_ids.append(d["id"])
+                    elif d.get("is_deleted_for_everyone") == 1:
+                        tombstone_rows.append(d)
+                # Ids that exist nowhere were purged (retention or permanent
+                # delete). Foreign ids are in existing_ids, so a row in someone
+                # else's conversation is never reported as deleted here.
+                for pid in known_ids:
+                    if pid not in existing_ids:
+                        deleted_ids.append(pid)
+
+            tombstones = []
+            msg_ids = [m["id"] for m in msgs] + [r["id"] for r in tombstone_rows]
             reactions_map = {m_id: [] for m_id in msg_ids}
             moment_ids = list(set([m["moment_id"] for m in msgs if m.get("moment_id")]))
             moments_map = {}
@@ -12376,12 +12501,31 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 m["moment"] = moments_map.get(m.get("moment_id")) if m.get("moment_id") else None
                 m["reactions"] = reactions_map.get(m["id"], [])
 
+            for d in tombstone_rows:
+                d["reply_to"] = None
+                d["moment"] = None
+                d["reactions"] = reactions_map.get(d["id"], [])
+                tombstones.append(_mask_chat_message_row(d))
+
             conn.close()
             return self.send_json(200, {
                 "success": True,
                 "messages": msgs,
                 "resolved_chat_id": resolved_partner_id,
-                "has_more": has_more
+                "has_more": has_more,
+                # Additive capability advertisement: existing clients ignore it,
+                # the new client only uses after_id/boundary/known_ids after it
+                # sees protocol >= 1 here.
+                "sync": {
+                    "protocol": 1,
+                    "after_id": True,
+                    "boundary": True,
+                    "known_ids": True,
+                    "max_known_ids": 100,
+                    "max_page": 100
+                },
+                "deleted_ids": deleted_ids,
+                "tombstones": tombstones
             })
 
         if path.startswith("/api/chat/attachments/"):

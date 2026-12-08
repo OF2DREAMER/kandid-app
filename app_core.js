@@ -15271,9 +15271,42 @@ state.chatPendingSends = state.chatPendingSends || {};
 state.chatReadInFlight = null;
 state.chatLastReadReceipt = null;
 state.chatLoadToken = 0;
+state.chatInboxLoadToken = 0;
+state.chatOlderError = false;
+state.chatOlderAttempts = 0;
+state.chatOlderRetryAt = 0;
+state.chatOlderRetryTimer = null;
+
+// Phase 1 chat lifecycle bookkeeping (client-only, no API change).
+// One flag per Chat resource stops overlapping polls for the same data;
+// the cadence helper lets the badge slow down when Chat is off-screen.
+var _chatPollState = {
+  unreadInFlight: false,
+  unreadLastAt: 0,
+  inboxInFlight: false,
+  threadInFlight: false,
+  foregroundAt: 0
+};
+
+function _chatScreenName() {
+  return String(state.activeScreen || '');
+}
+
+function _chatOnChatScreen() {
+  return _chatScreenName().indexOf('chat-') === 0;
+}
+
+// 2.5s badge sync while Chat is on screen, 10s elsewhere. Returns false
+// while a badge request is still in flight so ticks never stack up.
+function _chatBadgePollDue() {
+  if (_chatPollState.unreadInFlight) return false;
+  var intervalMs = _chatOnChatScreen() ? 2500 : 10000;
+  return (Date.now() - (_chatPollState.unreadLastAt || 0)) >= intervalMs;
+}
 
 var CHAT_CACHE_PREFIX = 'kandid_chat_cache_v1_';
 var CHAT_CACHE_LIMIT = 50;
+var CHAT_CACHE_VERSION = 2;
 
 function chatCacheKeyFor(myUid, partnerId) {
   return CHAT_CACHE_PREFIX + encodeURIComponent(String(myUid || '').toLowerCase()) + '_' + encodeURIComponent(String(partnerId || '').toLowerCase());
@@ -15283,31 +15316,85 @@ function chatCacheStorageKey(partnerId) {
   return chatCacheKeyFor(getActiveUserId(), partnerId);
 }
 
+// Deduplicated list of message ids this user has deleted for themselves.
+// Order is insertion order; ids are always compared as strings.
+function _chatNormalizeHiddenIds(list) {
+  if (!Array.isArray(list)) return [];
+  var out = [];
+  var seen = {};
+  list.forEach(function(id) {
+    var key = String(id || '');
+    if (!key || seen[key]) return;
+    seen[key] = true;
+    out.push(key);
+  });
+  return out;
+}
+
+// The hidden ledger of a cached conversation (v2 only; a v1 entry has none).
+function readChatCacheHidden(partnerId) {
+  try {
+    var raw = localStorage.getItem(chatCacheStorageKey(partnerId));
+    if (!raw) return [];
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return [];
+    if (parsed.v !== CHAT_CACHE_VERSION) return [];
+    return _chatNormalizeHiddenIds(parsed.hidden);
+  } catch(e) {
+    return [];
+  }
+}
+
 function readChatCache(partnerId) {
   try {
     var raw = localStorage.getItem(chatCacheStorageKey(partnerId));
     if (!raw) return [];
     var parsed = JSON.parse(raw);
-    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.messages)) return [];
+    if (!parsed || (parsed.v !== 1 && parsed.v !== CHAT_CACHE_VERSION) || !Array.isArray(parsed.messages)) return [];
+    // A delete-for-me must survive a close/reopen: the cached page is filtered
+    // through the ledger written alongside it.
+    var hidden = {};
+    (parsed.v === CHAT_CACHE_VERSION ? _chatNormalizeHiddenIds(parsed.hidden) : []).forEach(function(id) {
+      hidden[id] = true;
+    });
     return parsed.messages.filter(function(m) {
-      return m && typeof m === 'object' && m.id;
+      return m && typeof m === 'object' && m.id && !hidden[String(m.id)];
     }).slice(-CHAT_CACHE_LIMIT);
   } catch(e) {
     return [];
   }
 }
 
-function writeChatCache(partnerId, messages) {
+function writeChatCache(partnerId, messages, hiddenIds) {
   try {
     var key = chatCacheStorageKey(partnerId);
+    var hidden = _chatNormalizeHiddenIds(
+      hiddenIds !== undefined ? hiddenIds : (state.chatHiddenIds || [])
+    );
     if (!Array.isArray(messages) || !messages.length) {
-      localStorage.removeItem(key);
+      // Keep the ledger even for an empty thread: a message deleted for me must
+      // not be resurrected by a stale cache when the conversation reopens.
+      if (!hidden.length) {
+        localStorage.removeItem(key);
+        return;
+      }
+      localStorage.setItem(key, JSON.stringify({
+        v: CHAT_CACHE_VERSION,
+        saved_at: new Date().toISOString(),
+        hidden: hidden,
+        messages: []
+      }));
       return;
     }
+    var hiddenSet = {};
+    hidden.forEach(function(id) { hiddenSet[id] = true; });
     localStorage.setItem(key, JSON.stringify({
-      v: 1,
+      v: CHAT_CACHE_VERSION,
       saved_at: new Date().toISOString(),
-      messages: messages.slice(-CHAT_CACHE_LIMIT)
+      hidden: hidden,
+      messages: messages.filter(function(m) {
+        return !(m && m.id && hiddenSet[String(m.id)]);
+      }).slice(-CHAT_CACHE_LIMIT)
     }));
   } catch(e) {}
 }
@@ -15367,9 +15454,45 @@ function chatMessageVisualSignature(m) {
   ].join('|');
 }
 
+// Everything a bubble actually shows. `read_at` is deliberately absent: a
+// receipt-only poll is not a content change and must stay on the in-place
+// patch path, while a tombstone, media, reply-target or reaction change must
+// force a repaint. The old [id, reactions.length] pair missed all of those.
+function _chatContentFingerprint(m) {
+  if (!m) return '';
+  var reactions = (m.reactions || []).map(function(r) {
+    return String(r.emoji || '') + ':' + String(r.user_id || '');
+  }).join(',');
+  var reply = m.reply_to
+    ? String(m.reply_to.id || '') + ':' + String(m.reply_to.content || '') + ':' + String(m.reply_to.sender_handle || '')
+    : '';
+  var moment = m.moment ? String(m.moment.id || '') + ':' + String(m.moment.image_url || '') : '';
+  return [
+    String(m.id || ''),
+    String(m.message_type || ''),
+    String(m.content || ''),
+    String(m.media_url || ''),
+    String(m.moment_id || ''),
+    moment,
+    String(m.reply_to_id || ''),
+    reply,
+    m.is_deleted_for_everyone ? '1' : '',
+    reactions
+  ].join('|');
+}
+
+// Receipt-neutral content signature used as the repaint gate.
 function chatMessagesSignature(messages) {
   return JSON.stringify((messages || []).map(function(m) {
-    return [String(m.id || ''), m.read_at ? '1' : '0', (m.reactions || []).length].join('_');
+    return _chatContentFingerprint(m);
+  }));
+}
+
+// Receipt-only signature, compared separately so seen-state can be patched
+// in place without touching order, scroll position or bubble content.
+function chatReceiptSignature(messages) {
+  return JSON.stringify((messages || []).map(function(m) {
+    return [String(m.id || ''), m.read_at ? '1' : '0'].join('_');
   }));
 }
 
@@ -15425,9 +15548,82 @@ function pruneEmptyChatDateDividers(container) {
   });
 }
 
+// Same overlap contract as chatCacheOverlapLength, but a receipt timestamp is
+// not part of message identity for append reconciliation.
+function _chatReceiptNeutralSignature(m) {
+  if (!m) return '';
+  var copy = Object.assign({}, m);
+  copy.read_at = null;
+  return chatMessageVisualSignature(copy);
+}
+
+function _chatAppendOverlapLength(cached, fresh) {
+  if (!Array.isArray(cached) || !Array.isArray(fresh) || !cached.length || !fresh.length) return -1;
+  for (var start = 0; start < cached.length; start++) {
+    var count = cached.length - start;
+    if (count > fresh.length) continue;
+    var ok = true;
+    for (var j = 0; j < count; j++) {
+      if (String(cached[start + j].id || '') !== String(fresh[j].id || '') ||
+          _chatReceiptNeutralSignature(cached[start + j]) !== _chatReceiptNeutralSignature(fresh[j])) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return start;
+  }
+  return -1;
+}
+
+// A live insert slides the server's newest-N window forward, so the oldest
+// message(s) of the previous window drop out of it. With older pages already
+// loaded, those messages are newer than everything in chatOlderMessages and
+// older than the new window, so without this they fall into the gap between
+// the two stores and vanish from the thread. Returns that contiguous prefix of
+// the previous window (chronological) so it can be kept as older history.
+function _chatSeamOrphans(priorLoaded, fresh, hiddenIds) {
+  if (!Array.isArray(priorLoaded) || !priorLoaded.length) return [];
+  if (!Array.isArray(fresh) || !fresh.length) return [];
+  var i;
+  var freshIds = {};
+  for (i = 0; i < fresh.length; i++) {
+    if (fresh[i] && fresh[i].id) freshIds[String(fresh[i].id)] = true;
+  }
+  // Ids deleted for me are never carried, whatever the overlap says.
+  var hidden = {};
+  var ledger = Array.isArray(hiddenIds) ? hiddenIds
+    : (typeof state !== 'undefined' && Array.isArray(state.chatHiddenIds) ? state.chatHiddenIds : []);
+  ledger.forEach(function(id) { hidden[String(id)] = true; });
+  // Never carry anything newer than the fresh page's oldest message: such a
+  // row is not a slid-window orphan, it is a different window entirely.
+  var freshOldestAt = '';
+  for (i = 0; i < fresh.length; i++) {
+    if (fresh[i] && fresh[i].created_at) { freshOldestAt = String(fresh[i].created_at); break; }
+  }
+  // The window only slides forward, so the dropped messages are the prefix of
+  // the previous window that ends where the new window begins.
+  var cut = -1;
+  for (i = 0; i < priorLoaded.length; i++) {
+    var probe = priorLoaded[i];
+    if (probe && probe.id && freshIds[String(probe.id)]) { cut = i; break; }
+  }
+  // No overlap at all: not a slid window, so never guess across threads.
+  if (cut <= 0) return [];
+  var out = [];
+  for (i = 0; i < cut; i++) {
+    var orphan = priorLoaded[i];
+    if (!orphan || !orphan.id) continue;
+    var key = String(orphan.id);
+    if (freshIds[key] || hidden[key]) continue;
+    if (freshOldestAt && orphan.created_at && String(orphan.created_at) > freshOldestAt) continue;
+    out.push(orphan);
+  }
+  return out;
+}
+
 function appendFreshChatMessages(container, cached, fresh) {
   if (!container || !Array.isArray(cached) || !cached.length || !Array.isArray(fresh) || !fresh.length) return false;
-  var dropped = chatCacheOverlapLength(cached, fresh);
+  var dropped = _chatAppendOverlapLength(cached, fresh);
   if (dropped < 0) return false;
 
   cached.slice(0, dropped).forEach(function(m) {
@@ -15547,6 +15743,10 @@ window.setChatHomeState = setChatHomeState;
 
 async function checkChatUnreadBadge() {
   if (!state.currentUser) return;
+  // Never let a slow tick stack a second badge request on top of this one.
+  if (_chatPollState.unreadInFlight) return;
+  _chatPollState.unreadInFlight = true;
+  _chatPollState.unreadLastAt = Date.now();
   try {
     var data = await apiRequest('/api/chat/unread-count');
     var badge = document.getElementById('chatUnreadBadge');
@@ -15611,13 +15811,20 @@ async function checkChatUnreadBadge() {
                           chatNotifBtn.classList.add('no-notifications');
                       }
                   }
-  } catch(e){}
+  } catch(e){} finally {
+    _chatPollState.unreadInFlight = false;
+  }
 }
 window.checkChatUnreadBadge = checkChatUnreadBadge;
 
 async function loadChatConversations(isSilent = false) {
   var listContainer = document.getElementById('chatConversationsList');
   if (!listContainer) return;
+  // One inbox request at a time: a poll tick must never stack on top of an
+  // in-progress fetch or the post-send refresh.
+  if (_chatPollState.inboxInFlight) return;
+  var loadToken = (state.chatInboxLoadToken || 0) + 1;
+  state.chatInboxLoadToken = loadToken;
 
   var searchInput = document.getElementById('chatSearchInput');
   var query = searchInput ? searchInput.value.trim().toLowerCase() : '';
@@ -15631,10 +15838,26 @@ async function loadChatConversations(isSilent = false) {
   } else if (!isSilent) {
     // 2. Skeleton Shimmer fallback if no cache available
     listContainer.innerHTML = getChatSkeletonHTML();
+    // The skeleton replaces the DOM, so the reconciliation map must not keep
+    // claiming rows that are no longer attached.
+    listContainer._chatRows = {};
+    listContainer._chatOrderKey = null;
   }
 
   // 3. Sync fresh data from API
-  var data = await apiRequest('/api/chat/conversations');
+  // (the guard is taken here, after the synchronous cache paint, so a paint
+  // exception can never strand the flag and silently stop inbox polling)
+  _chatPollState.inboxInFlight = true;
+  var data = null;
+  try {
+    data = await apiRequest('/api/chat/conversations');
+  } catch (e) {
+    data = null;
+  } finally {
+    _chatPollState.inboxInFlight = false;
+  }
+  // A newer inbox load already owns the list; drop this stale response.
+  if (state.chatInboxLoadToken !== loadToken) return;
   if (data && data.success && Array.isArray(data.conversations)) {
     var convos = data.conversations;
     cachedChatConversations = convos;
@@ -15654,6 +15877,85 @@ async function loadChatConversations(isSilent = false) {
 }
 window.loadChatConversations = loadChatConversations;
 
+function _chatConversationView(c) {
+  var p = (c && c.participant) || {};
+  var partnerId = p.id || c.id;
+  var rawName = p.name || c.name || 'Student';
+  var rawHandle = (p.handle || c.handle || 'user').replace('@', '');
+  var rawCampus = p.campus || c.campus || '';
+  var isOnline = (p.is_online !== undefined) ? p.is_online : (c.is_online || false);
+  var avatarSrc = p.avatar_url || c.avatar_url || '';
+  if (avatarSrc.includes('unsplash.com') || avatarSrc.includes('api.dicebear.com')) {
+    avatarSrc = '';
+  }
+  var lastMsgObj = c.last_message || {};
+  var lastMsgText = lastMsgObj.preview || c.lastMessage || 'Tap to chat';
+  var isMoment = lastMsgObj.type === 'moment' || lastMsgObj.moment_id || lastMsgText.includes('Shared a Moment');
+  var timeFormatted = formatChatTime(lastMsgObj.created_at || c.lastTimestamp || '');
+  var unreadCnt = (c.unread_count !== undefined) ? c.unread_count : (c.unreadCount || 0);
+  var hasUnread = (c.unread === true) || (unreadCnt > 0);
+
+  var view = {
+    partnerId: partnerId,
+    rawName: rawName,
+    rawHandle: rawHandle,
+    rawCampus: rawCampus,
+    isOnline: isOnline,
+    avatarSrc: avatarSrc,
+    name: escapeHtml(rawName),
+    campus: escapeHtml(rawCampus),
+    initialLetter: escapeHtml((rawName || rawHandle || 'U').charAt(0).toUpperCase()),
+    lastMsgText: escapeHtml(lastMsgText),
+    isMoment: isMoment,
+    timeFormatted: timeFormatted,
+    hasUnread: hasUnread
+  };
+  // Everything that can change what a row looks like. Unchanged rows are not
+  // touched at all, so avatars are never re-created by a poll.
+  view.sig = [
+    view.partnerId, view.name, view.campus, view.initialLetter, view.avatarSrc,
+    String(view.isOnline), view.lastMsgText, String(view.isMoment),
+    view.timeFormatted, String(view.hasUnread)
+  ].join('|');
+  return view;
+}
+
+function _chatConversationRowHTML(v) {
+  var avatarHtml = v.avatarSrc
+    ? '<img src="' + escapeHtml(v.avatarSrc) + '" alt="' + escapeHtml(v.name) + '" class="w-full h-full object-cover" onerror="this.style.display=\'none\';">'
+    : '<div class="w-full h-full flex items-center justify-center bg-neutral-900 text-amber-500 font-bold text-sm font-mono-tag">' + v.initialLetter + '</div>';
+
+  var messagePreviewHtml = '';
+  if (v.isMoment) {
+    messagePreviewHtml =
+      '<div class="text-[11px] text-gray-300 truncate mt-0.5 flex items-center space-x-1.5">' +
+        '<span class="inline-block w-3.5 h-3.5 rounded overflow-hidden flex-shrink-0 border border-neutral-700 bg-neutral-800 text-[9px] flex items-center justify-center">📸</span>' +
+        '<span class="truncate">' + v.lastMsgText + '</span>' +
+      '</div>';
+  } else {
+    messagePreviewHtml =
+      '<p class="text-[11px] ' + (v.hasUnread ? 'text-gray-200 font-medium' : 'text-gray-400') + ' truncate mt-0.5">' + v.lastMsgText + '</p>';
+  }
+
+  return '<div class="flex items-center space-x-3.5 min-w-0 flex-1">' +
+      '<div class="relative w-11 h-11 rounded-full flex-shrink-0">' +
+        '<div class="w-full h-full rounded-full overflow-hidden border border-neutral-800 bg-neutral-800">' +
+          avatarHtml +
+        '</div>' +
+        (v.isOnline ? '<div class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-amber-500 border-2 border-[#0b0b0c] rounded-full z-10"></div>' : '') +
+      '</div>' +
+      '<div class="min-w-0 flex-1 pr-2">' +
+      '<h4 class="text-xs font-bold text-white truncate">' + v.name + '</h4>' +
+        messagePreviewHtml +
+        (v.campus ? '<p class="text-[10px] text-gray-500 truncate mt-0.5 font-mono-meta">' + v.campus + '</p>' : '') +
+      '</div>' +
+    '</div>' +
+    '<div class="flex flex-col items-end flex-shrink-0 pl-2">' +
+      '<span class="text-[10px] font-mono-meta ' + (v.hasUnread ? 'text-amber-400 font-bold' : 'text-gray-500') + '">' + v.timeFormatted + '</span>' +
+      (v.hasUnread ? '<span class="w-1.5 h-1.5 bg-amber-500 rounded-full mt-1.5" aria-label="Unread message"></span>' : '') +
+    '</div>';
+}
+
 function renderChatConversations(convos, filterQuery = '') {
   var listContainer = document.getElementById('chatConversationsList');
   if (!listContainer) return;
@@ -15669,88 +15971,83 @@ function renderChatConversations(convos, filterQuery = '') {
     });
   }
 
-  listContainer.innerHTML = '';
+  if (!Array.isArray(convos)) convos = [];
 
   if (filtered.length === 0) {
     if (filterQuery) {
       listContainer.innerHTML = '<div class="text-center py-10 text-xs text-gray-500 font-mono-meta">No conversations found matching "' + escapeHtml(filterQuery) + '"</div>';
     } else {
       setChatHomeState('empty');
+      listContainer.innerHTML = '';
     }
+    listContainer._chatRows = {};
+    listContainer._chatOrderKey = null;
     return;
   }
 
-  filtered.forEach(function(c) {
-    var p = c.participant || {};
-    var partnerId = p.id || c.id;
-    var rawName = p.name || c.name || 'Student';
-    var rawHandle = (p.handle || c.handle || 'user').replace('@', '');
-    var rawCampus = p.campus || c.campus || '';
-    var isOnline = (p.is_online !== undefined) ? p.is_online : (c.is_online || false);
+  var rows = listContainer._chatRows;
+  if (!rows) rows = listContainer._chatRows = {};
+  if (Object.keys(rows).length === 0) listContainer.innerHTML = '';
 
-    var name = escapeHtml(rawName);
-    var handle = escapeHtml(rawHandle);
-    var campus = escapeHtml(rawCampus);
-
-    var avatarSrc = p.avatar_url || c.avatar_url || '';
-    if (avatarSrc.includes('unsplash.com') || avatarSrc.includes('api.dicebear.com')) {
-      avatarSrc = '';
-    }
-
-    var initialLetter = escapeHtml((rawName || rawHandle || 'U').charAt(0).toUpperCase());
-    var avatarHtml = avatarSrc
-      ? '<img src="' + escapeHtml(avatarSrc) + '" alt="' + escapeHtml(name) + '" class="w-full h-full object-cover" onerror="this.style.display=\'none\';">'
-      : '<div class="w-full h-full flex items-center justify-center bg-neutral-900 text-amber-500 font-bold text-sm font-mono-tag">' + initialLetter + '</div>';
-
-    var lastMsgObj = c.last_message || {};
-    var lastMsgText = escapeHtml(lastMsgObj.preview || c.lastMessage || 'Tap to chat');
-    var isMoment = lastMsgObj.type === 'moment' || lastMsgObj.moment_id || lastMsgText.includes('Shared a Moment');
-    var timeFormatted = formatChatTime(lastMsgObj.created_at || c.lastTimestamp || '');
-
-    var unreadCnt = (c.unread_count !== undefined) ? c.unread_count : (c.unreadCount || 0);
-    var hasUnread = (c.unread === true) || (unreadCnt > 0);
-
-    var article = document.createElement('article');
-    article.className = 'py-3.5 flex items-center justify-between group cursor-pointer hover:bg-neutral-900/30 px-2 -mx-2 rounded-xl transition';
-    article.setAttribute('data-user-id', partnerId);
-
-    var messagePreviewHtml = '';
-    if (isMoment) {
-      messagePreviewHtml =
-        '<div class="text-[11px] text-gray-300 truncate mt-0.5 flex items-center space-x-1.5">' +
-          '<span class="inline-block w-3.5 h-3.5 rounded overflow-hidden flex-shrink-0 border border-neutral-700 bg-neutral-800 text-[9px] flex items-center justify-center">📸</span>' +
-          '<span class="truncate">' + lastMsgText + '</span>' +
-        '</div>';
-    } else {
-      messagePreviewHtml =
-        '<p class="text-[11px] ' + (hasUnread ? 'text-gray-200 font-medium' : 'text-gray-400') + ' truncate mt-0.5">' + lastMsgText + '</p>';
-    }
-
-    article.innerHTML =
-      '<div class="flex items-center space-x-3.5 min-w-0 flex-1">' +
-        '<div class="relative w-11 h-11 rounded-full flex-shrink-0">' +
-          '<div class="w-full h-full rounded-full overflow-hidden border border-neutral-800 bg-neutral-800">' +
-            avatarHtml +
-          '</div>' +
-          (isOnline ? '<div class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-amber-500 border-2 border-[#0b0b0c] rounded-full z-10"></div>' : '') +
-        '</div>' +
-        '<div class="min-w-0 flex-1 pr-2">' +
-        '<h4 class="text-xs font-bold text-white truncate">' + name + '</h4>' +
-          messagePreviewHtml +
-          (campus ? '<p class="text-[10px] text-gray-500 truncate mt-0.5 font-mono-meta">' + campus + '</p>' : '') +
-        '</div>' +
-      '</div>' +
-      '<div class="flex flex-col items-end flex-shrink-0 pl-2">' +
-        '<span class="text-[10px] font-mono-meta ' + (hasUnread ? 'text-amber-400 font-bold' : 'text-gray-500') + '">' + timeFormatted + '</span>' +
-        (hasUnread ? '<span class="w-1.5 h-1.5 bg-amber-500 rounded-full mt-1.5" aria-label="Unread message"></span>' : '') +
-      '</div>';
-
-    article.addEventListener('click', function() {
-      openChatThread(partnerId, rawName, '@' + rawHandle, avatarSrc, isOnline, rawCampus);
-    });
-
-    listContainer.appendChild(article);
+  // Drop rows the server no longer returns (a real removal, not a filter hit).
+  var present = {};
+  convos.forEach(function(c) {
+    var id = (c.participant && c.participant.id) || c.id;
+    if (id) present[String(id)] = true;
   });
+  Object.keys(rows).forEach(function(id) {
+    if (!present[id]) {
+      var stale = rows[id];
+      if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+      delete rows[id];
+    }
+  });
+
+  var order = [];
+  var inOrder = {};
+  filtered.forEach(function(c) {
+    var view = _chatConversationView(c);
+    var key = String(view.partnerId);
+    order.push(key);
+    inOrder[key] = true;
+
+    var article = rows[key];
+    if (!article) {
+      article = document.createElement('article');
+      article.className = 'py-3.5 flex items-center justify-between group cursor-pointer hover:bg-neutral-900/30 px-2 -mx-2 rounded-xl transition';
+      article.setAttribute('data-user-id', view.partnerId);
+      article._chatViewForClick = view;
+      article._chatSig = null;
+      // Bound exactly once. It reads the latest view so a reconciled row can
+      // never navigate with a stale name/avatar.
+      article.addEventListener('click', function() {
+        var v = article._chatViewForClick || view;
+        openChatThread(v.partnerId, v.rawName, '@' + v.rawHandle, v.avatarSrc, v.isOnline, v.rawCampus);
+      });
+      rows[key] = article;
+    }
+    if (article._chatSig !== view.sig) {
+      article.innerHTML = _chatConversationRowHTML(view);
+      article._chatSig = view.sig;
+    }
+    article._chatViewForClick = view;
+  });
+
+  // Rows filtered out stay cached in the map but leave the DOM.
+  Object.keys(rows).forEach(function(id) {
+    if (!inOrder[id]) {
+      var hidden = rows[id];
+      if (hidden && hidden.parentNode) hidden.parentNode.removeChild(hidden);
+    }
+  });
+
+  var orderKey = order.join('|');
+  if (listContainer._chatOrderKey !== orderKey) {
+    listContainer._chatOrderKey = orderKey;
+    for (var i = 0; i < order.length; i++) {
+      listContainer.appendChild(rows[order[i]]);
+    }
+  }
 }
 
 async function startNewChatFromConnections() {
@@ -16556,9 +16853,170 @@ window.shareMomentToActiveChat = shareMomentToActiveChat;
 async function loadChatMessages(userId, isSilent = false) {
   var container = document.getElementById('chatMessageHistoryV2');
   if (!container) return;
+  // Only the poll is gated. An explicit load (open / send / read) must always
+  // run and supersedes any in-flight poll through chatLoadToken.
+  if (isSilent) {
+    if (_chatPollState.threadInFlight) return;
+    _chatPollState.threadInFlight = true;
+  }
 
   var loadToken = (state.chatLoadToken || 0) + 1;
   state.chatLoadToken = loadToken;
+
+  // Local limits. Declared here so this function stays self-contained.
+  var CHAT_FULL_SYNC_MS = 15000;   // a full page this often keeps receipts fresh
+  var CHAT_SYNC_MAX_PAGES = 8;     // bounded work per poll; the cursor resumes
+  var CHAT_LOADED_MAX = 400;       // overflow moves into history, never dropped
+
+  // ── local helpers ────────────────────────────────────────────────────
+  function chatSortKeyOf(m) {
+    return String((m && m.created_at) || '') + '\u0000' + String((m && m.id) || '');
+  }
+  function sortChatMessages(list) {
+    return (list || []).slice().sort(function(a, b) {
+      var ka = chatSortKeyOf(a);
+      var kb = chatSortKeyOf(b);
+      return ka < kb ? -1 : (ka > kb ? 1 : 0);
+    });
+  }
+  function indexById(list) {
+    var map = {};
+    (list || []).forEach(function(m) {
+      if (m && m.id) map[String(m.id)] = m;
+    });
+    return map;
+  }
+  function valuesOf(map) {
+    return Object.keys(map).map(function(k) { return map[k]; });
+  }
+  function newestOf(list) {
+    var newest = null;
+    (list || []).forEach(function(m) {
+      if (!m || !m.id) return;
+      if (!newest || chatSortKeyOf(m) > chatSortKeyOf(newest)) newest = m;
+    });
+    return newest;
+  }
+  function hiddenLedger() {
+    if (!Array.isArray(state.chatHiddenIds)) state.chatHiddenIds = [];
+    return state.chatHiddenIds;
+  }
+  function isHiddenId(id) {
+    return hiddenLedger().indexOf(String(id)) !== -1;
+  }
+  function rememberHidden(id) {
+    var key = String(id || '');
+    if (!key) return;
+    var ledger = hiddenLedger();
+    if (ledger.indexOf(key) === -1) ledger.push(key);
+  }
+  function forgetHidden(id) {
+    var key = String(id || '');
+    var ledger = hiddenLedger();
+    var at = ledger.indexOf(key);
+    if (at !== -1) ledger.splice(at, 1);
+  }
+  function messageNode(id) {
+    if (!container || typeof container.querySelector !== 'function') return null;
+    return container.querySelector('[data-msg-id="' + String(id).replace(/"/g, '\\"') + '"]');
+  }
+  function removeMessageNode(id) {
+    var node = messageNode(id);
+    if (node && typeof node.remove === 'function') node.remove();
+  }
+  // Deletions the server reported for ids we asked about. Both stores and the
+  // DOM lose the message; the id enters the cache ledger so a later hydration
+  // cannot bring it back.
+  function applyDeletedIds(deleted) {
+    if (!Array.isArray(deleted) || !deleted.length) return 0;
+    var drop = {};
+    deleted.forEach(function(id) {
+      var key = String(id || '');
+      if (!key) return;
+      drop[key] = true;
+      rememberHidden(key);
+      removeMessageNode(key);
+    });
+    var beforeLoaded = (state.chatLoadedMessages || []).length;
+    var beforeOlder = (state.chatOlderMessages || []).length;
+    state.chatLoadedMessages = (state.chatLoadedMessages || []).filter(function(m) {
+      return !(m && m.id && drop[String(m.id)]);
+    });
+    state.chatOlderMessages = (state.chatOlderMessages || []).filter(function(m) {
+      return !(m && m.id && drop[String(m.id)]);
+    });
+    return (beforeLoaded - state.chatLoadedMessages.length) +
+           (beforeOlder - state.chatOlderMessages.length);
+  }
+  // Delete-for-everyone rewrites. The stores take the server's representation
+  // and only the affected bubbles are re-rendered in place.
+  function applyTombstones(list) {
+    if (!Array.isArray(list) || !list.length) return 0;
+    var patches = {};
+    list.forEach(function(m) {
+      if (m && m.id) patches[String(m.id)] = m;
+    });
+    var applied = 0;
+    function patchStore(store) {
+      return (store || []).map(function(m) {
+        if (!m || !m.id) return m;
+        var update = patches[String(m.id)];
+        if (!update) return m;
+        applied++;
+        return update;
+      });
+    }
+    var loaded = patchStore(state.chatLoadedMessages);
+    var older = patchStore(state.chatOlderMessages);
+    if (!applied) return 0;
+    state.chatLoadedMessages = loaded;
+    state.chatOlderMessages = older;
+    list.forEach(function(m) {
+      if (!m || !m.id) return;
+      var old = messageNode(m.id);
+      if (!old || typeof renderChatMessages !== 'function') return;
+      if (typeof document.createElement !== 'function') { tombPatchFailed = true; return; }
+      var scratch = document.createElement('div');
+      renderChatMessages(scratch, [m], { append: true, lastDateGroup: null });
+      var fresh = scratch.querySelector && scratch.querySelector('[data-msg-id="' + String(m.id).replace(/"/g, '\\"') + '"]');
+      if (fresh && old.parentNode && typeof old.replaceWith === 'function') old.replaceWith(fresh);
+      else tombPatchFailed = true;
+    });
+    return applied;
+  }
+  // One place decides the scroll target, so the delta and full paths cannot
+  // disagree and neither yanks a reader who is up in older history.
+  function applyChatScrollTarget() {
+    if (wasNearBottom) {
+      container.scrollTop = container.scrollHeight;
+    } else {
+      container.scrollTop = prevScrollTop;
+    }
+  }
+  // Ids sent for reconciliation: newest first from both stores, capped at the
+  // server contract, with a rotating window so a long thread is covered over
+  // successive polls instead of only its newest slice.
+  function knownIdsForPoll() {
+    var ids = [];
+    var seen = {};
+    function push(m) {
+      if (!m || !m.id) return;
+      var key = String(m.id);
+      if (seen[key] || isHiddenId(key)) return;
+      seen[key] = true;
+      ids.push(key);
+    }
+    sortChatMessages(state.chatLoadedMessages || []).reverse().forEach(push);
+    sortChatMessages(state.chatOlderMessages || []).reverse().forEach(push);
+    if (ids.length <= 100) return ids;
+    var offset = (state.chatKnownRotation || 0) % ids.length;
+    state.chatKnownRotation = offset + 100;
+    var windowIds = [];
+    for (var i = 0; i < 100; i++) windowIds.push(ids[(offset + i) % ids.length]);
+    return windowIds;
+  }
+
+  var tombPatchFailed = false;
 
   // Reset the older-history cache when opening a different conversation, or
   // when the thread container was cleared before a re-open.
@@ -16572,7 +17030,27 @@ async function loadChatMessages(userId, isSilent = false) {
     state.chatOldestId = null;
     state.chatOlderLoading = false;
     state.chatLastReadReceipt = null;
+    state.chatOlderError = false;
+    state.chatOlderAttempts = 0;
+    state.chatOlderRetryAt = 0;
+    // A new conversation renegotiates the sync capability and starts without a
+    // committed cursor. The ledger comes from this conversation's own cache.
+    state.chatSyncProtocol = 0;
+    state.chatNewestId = null;
+    state.chatNewestCreatedAt = '';
+    state.chatKnownRotation = 0;
+    state.chatLastFullSyncAt = 0;
+    if (typeof readChatCacheHidden === 'function') {
+      state.chatHiddenIds = readChatCacheHidden(userId);
+    } else {
+      state.chatHiddenIds = Array.isArray(state.chatHiddenIds) ? state.chatHiddenIds.slice() : [];
+    }
+    if (state.chatOlderRetryTimer) {
+      clearTimeout(state.chatOlderRetryTimer);
+      state.chatOlderRetryTimer = null;
+    }
     delete container.dataset.msgSig;
+    delete container.dataset.receiptSig;
 
     cachedMessages = readChatCache(userId);
     state.chatLoadedMessages = cachedMessages.length ? cachedMessages : [];
@@ -16588,6 +17066,7 @@ async function loadChatMessages(userId, isSilent = false) {
         container.innerHTML = '';
         renderChatMessages(container, cachedMessages);
         container.dataset.msgSig = chatMessagesSignature(cachedMessages);
+        container.dataset.receiptSig = chatReceiptSignature(cachedMessages);
         scrollChatToBottom(container);
       } else {
         container.innerHTML = '<div class="text-center py-8 text-[10px] text-zinc-500 font-mono-tag tracking-wider animate-pulse flex items-center justify-center gap-2"><span>🔒 PRIVATE CONVERSATION</span><span>•</span><span>LOADING...</span></div>';
@@ -16598,12 +17077,103 @@ async function loadChatMessages(userId, isSilent = false) {
   }
 
   var priorMessages = state.chatLoadedMessages || [];
+
+  // A delta poll needs a negotiated capability, a committed cursor that is
+  // still in this conversation, and a recent full page so read receipts on
+  // older messages keep flowing.
+  var deltaCursor = null;
+  var fullRefreshDue = (Date.now() - (state.chatLastFullSyncAt || 0)) >= CHAT_FULL_SYNC_MS;
+  if (isSilent && !isNewConversation && !fullRefreshDue &&
+      (state.chatSyncProtocol || 0) >= 1 && state.chatNewestId) {
+    var cursorKnown = (state.chatLoadedMessages || []).some(function(m) {
+      return m && String(m.id) === String(state.chatNewestId);
+    });
+    if (cursorKnown) {
+      deltaCursor = { id: String(state.chatNewestId), created_at: String(state.chatNewestCreatedAt || '') };
+    }
+  }
+
   var myUid = getActiveUserId();
-  var data = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(userId) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50');
+  var requestSuffix = '';
+  if (deltaCursor) {
+    var knownIds = knownIdsForPoll();
+    requestSuffix = '&after_id=' + encodeURIComponent(deltaCursor.id);
+    if (deltaCursor.created_at) {
+      requestSuffix += '&boundary=' + encodeURIComponent(deltaCursor.created_at);
+    }
+    if (knownIds.length) {
+      requestSuffix += '&known_ids=' + encodeURIComponent(knownIds.join(','));
+    }
+  }
+
+  var data = null;
+  var collected = [];
+  var collectedIds = {};
+  var sawSync = false;
+  var deletedFromServer = [];
+  var tombstonesFromServer = [];
+  var pages = 0;
+  try {
+    while (true) {
+      var pageData = null;
+      try {
+        pageData = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(userId) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50' + requestSuffix);
+      } catch (e) {
+        pageData = null;
+      }
+      pages++;
+      if (!pageData || pageData.success !== true || !Array.isArray(pageData.messages)) {
+        if (!data) data = pageData;
+        break;
+      }
+      if (!data) data = pageData;
+      if (pageData.sync && pageData.sync.protocol >= 1) sawSync = true;
+      if (pages === 1) {
+        if (Array.isArray(pageData.deleted_ids)) deletedFromServer = pageData.deleted_ids;
+        if (Array.isArray(pageData.tombstones)) tombstonesFromServer = pageData.tombstones;
+      }
+      pageData.messages.forEach(function(m) {
+        if (!m || !m.id) return;
+        var key = String(m.id);
+        if (collectedIds[key]) return;
+        collectedIds[key] = true;
+        collected.push(m);
+      });
+      if (!deltaCursor || pageData.has_more !== true) break;
+      if (pages >= CHAT_SYNC_MAX_PAGES) {
+        // Bounded work per poll. The committed cursor is the newest message we
+        // actually hold, so the next tick resumes exactly here: no message is
+        // discarded, only deferred.
+        console.warn('[Chat] sync page limit reached; resuming from the committed cursor next poll');
+        break;
+      }
+      var pageTail = newestOf(collected);
+      if (!pageTail) break;
+      // Follow-up pages use the strict keyset (no boundary re-scan) so paging
+      // always advances.
+      requestSuffix = '&after_id=' + encodeURIComponent(pageTail.id);
+    }
+  } finally {
+    if (isSilent) _chatPollState.threadInFlight = false;
+  }
 
   // Guard against race conditions when switching conversations or when a newer
   // load (for example the 2.5s silent refresh) has already superseded this one.
+  // The cursor is only committed below, after this check.
   if (state.activeChatUser !== userId || state.chatLoadToken !== loadToken) {
+    return;
+  }
+
+  // A rejected cursor (purged row, foreign conversation) must never stall the
+  // poll: drop it and redo this load as a full page. A plain network failure
+  // keeps the committed cursor, because nothing is known to be wrong with it.
+  if (deltaCursor && data && data.success !== true) {
+    if (String(data.error || '') === 'sync_cursor_invalid') {
+      state.chatSyncProtocol = 0;
+      state.chatNewestId = null;
+      state.chatNewestCreatedAt = '';
+      return loadChatMessages(userId, isSilent);
+    }
     return;
   }
 
@@ -16611,15 +17181,176 @@ async function loadChatMessages(userId, isSilent = false) {
     if (state.currentUser && state.currentUser.id) {
       localStorage.setItem('kandid_active_uid', state.currentUser.id);
     }
+
+    // A delta response that does not advertise sync means the server rolled
+    // back: refuse the partial page and redo this load on the legacy path.
+    if (deltaCursor && !sawSync) {
+      state.chatSyncProtocol = 0;
+      state.chatNewestId = null;
+      state.chatNewestCreatedAt = '';
+      return loadChatMessages(userId, isSilent);
+    }
+    state.chatSyncProtocol = sawSync ? 1 : 0;
+
+    var priorNewest = newestOf(priorMessages);
+    // Only jump to the bottom on open or when already near the bottom; never yank
+    // a user who is reading older messages back down.
+    var wasNearBottom = isNewConversation || ((container.scrollHeight - container.scrollTop - container.clientHeight) < 80);
+    var prevScrollTop = container.scrollTop;
+
+    // Reconcile deletions before merging so a stale page can never re-add an id
+    // the server has just told us this user cannot see.
+    var removedCount = applyDeletedIds(deletedFromServer);
+    var tombstoneCount = tombstonesFromServer.length ? applyTombstones(tombstonesFromServer) : 0;
+
+    state.chatMyId = String(data.resolved_user_id || myUid || '').toLowerCase();
+    state.chatPartnerId = String(data.resolved_chat_id || userId || '').toLowerCase();
+
+    if (deltaCursor) {
+      // ── Forward delta: merge into the stores, never replace them. ─────
+      var loadedById = indexById(state.chatLoadedMessages);
+      var olderById = indexById(state.chatOlderMessages);
+      var added = [];
+      sortChatMessages(collected).forEach(function(m) {
+        if (!m || !m.id) return;
+        var key = String(m.id);
+        // The server only returns rows this user can see, so an id we thought
+        // was hidden has been restored: the ledger yields to the server.
+        forgetHidden(key);
+        if (olderById[key]) { olderById[key] = m; return; }
+        if (loadedById[key]) { loadedById[key] = m; return; }
+        loadedById[key] = m;
+        added.push(m);
+      });
+      state.chatLoadedMessages = sortChatMessages(valuesOf(loadedById));
+      state.chatOlderMessages = sortChatMessages(valuesOf(olderById));
+
+      // Bound the live window: the overflow is older than everything retained,
+      // so it becomes history instead of being dropped on the floor.
+      if (state.chatLoadedMessages.length > CHAT_LOADED_MAX) {
+        var overflow = state.chatLoadedMessages.slice(0, state.chatLoadedMessages.length - CHAT_LOADED_MAX);
+        state.chatLoadedMessages = state.chatLoadedMessages.slice(-CHAT_LOADED_MAX);
+        state.chatOlderMessages = sortChatMessages(overflow.concat(state.chatOlderMessages));
+      }
+
+      var tailMessage = newestOf(state.chatLoadedMessages);
+      if (tailMessage) {
+        state.chatNewestId = tailMessage.id;
+        state.chatNewestCreatedAt = tailMessage.created_at || '';
+      }
+      var oldestStore = state.chatOlderMessages.length ? state.chatOlderMessages : state.chatLoadedMessages;
+      state.chatOldestId = oldestStore.length ? oldestStore[0].id : state.chatOldestId;
+
+      if (added.length) {
+        var lastLabel = priorNewest
+          ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
+          : null;
+        renderChatMessages(container, sortChatMessages(added), { append: true, lastDateGroup: lastLabel });
+      }
+
+      var deltaSig = chatMessagesSignature(state.chatLoadedMessages);
+      var deltaReceiptSig = chatReceiptSignature(state.chatLoadedMessages);
+      var structural = removedCount > 0 || tombstoneCount > 0 || tombPatchFailed;
+
+      if (!added.length && !structural && container.dataset.msgSig === deltaSig) {
+        // Receipt-only change: patch seen state in place, never repaint.
+        if (container.dataset.receiptSig !== deltaReceiptSig) {
+          updateChatReceiptStates(container, state.chatLoadedMessages);
+          container.dataset.receiptSig = deltaReceiptSig;
+        }
+        restorePendingChatBubbles(container);
+        markActiveChatRead(userId, state.chatLoadedMessages);
+        return;
+      }
+      container.dataset.msgSig = deltaSig;
+      container.dataset.receiptSig = deltaReceiptSig;
+      if ((removedCount > 0 || tombstoneCount > 0) && typeof pruneEmptyChatDateDividers === 'function') {
+        pruneEmptyChatDateDividers(container);
+      }
+      if (tombPatchFailed && !added.length) {
+        renderChatMessages(container, state.chatOlderMessages.concat(state.chatLoadedMessages));
+      }
+      restorePendingChatBubbles(container);
+
+      applyChatScrollTarget();
+
+      writeChatCache(userId, state.chatLoadedMessages, state.chatHiddenIds);
+      markActiveChatRead(userId, state.chatLoadedMessages);
+      return;
+    }
+
+    // ── Full page (also the periodic receipt refresh). ─────────────────
+    state.chatLastFullSyncAt = Date.now();
+
+    // On a sync-capable server the accumulated thread is authoritative. The
+    // full page refreshes receipts and catches anything missed, but it must
+    // never shrink the thread back to the server's newest-N window.
+    if (sawSync && !isNewConversation && priorMessages.length && data.messages.length) {
+      var fpLoaded = indexById(state.chatLoadedMessages);
+      var fpOlder = indexById(state.chatOlderMessages);
+      var fpAdded = [];
+      data.messages.forEach(function(m) {
+        if (!m || !m.id) return;
+        var key = String(m.id);
+        forgetHidden(key);
+        if (fpOlder[key]) { fpOlder[key] = m; return; }
+        if (fpLoaded[key]) { fpLoaded[key] = m; return; }
+        fpLoaded[key] = m;
+        fpAdded.push(m);
+      });
+      state.chatLoadedMessages = sortChatMessages(valuesOf(fpLoaded));
+      state.chatOlderMessages = sortChatMessages(valuesOf(fpOlder));
+      if (state.chatLoadedMessages.length > CHAT_LOADED_MAX) {
+        var fpOverflow = state.chatLoadedMessages.slice(0, state.chatLoadedMessages.length - CHAT_LOADED_MAX);
+        state.chatLoadedMessages = state.chatLoadedMessages.slice(-CHAT_LOADED_MAX);
+        state.chatOlderMessages = sortChatMessages(fpOverflow.concat(state.chatOlderMessages));
+      }
+      var fpTail = newestOf(state.chatLoadedMessages);
+      if (fpTail) {
+        state.chatNewestId = fpTail.id;
+        state.chatNewestCreatedAt = fpTail.created_at || '';
+      }
+      var fpOldestStore = state.chatOlderMessages.length ? state.chatOlderMessages : state.chatLoadedMessages;
+      if (fpOldestStore.length) state.chatOldestId = fpOldestStore[0].id;
+
+      if (fpAdded.length) {
+        var fpLabel = priorNewest
+          ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
+          : null;
+        renderChatMessages(container, sortChatMessages(fpAdded), { append: true, lastDateGroup: fpLabel });
+      }
+      // Receipts for the page arrive with the page: patch them in place.
+      updateChatReceiptStates(container, data.messages);
+      container.dataset.msgSig = chatMessagesSignature(state.chatLoadedMessages);
+      container.dataset.receiptSig = chatReceiptSignature(state.chatLoadedMessages);
+      restorePendingChatBubbles(container);
+      applyChatScrollTarget();
+      writeChatCache(userId, state.chatLoadedMessages, state.chatHiddenIds);
+      markActiveChatRead(userId, state.chatLoadedMessages);
+      return;
+    }
+
+    // Legacy server (no sync protocol): the page is the window, as before.
     state.chatLoadedMessages = data.messages;
 
     var msgSignature = chatMessagesSignature(data.messages);
+    var receiptSignature = chatReceiptSignature(data.messages);
     if (isSilent && container.dataset.msgSig === msgSignature) {
+        // Receipt-only change: patch seen state in place, never repaint.
+        if (container.dataset.receiptSig !== receiptSignature) {
+          updateChatReceiptStates(container, data.messages);
+          container.dataset.receiptSig = receiptSignature;
+        }
         restorePendingChatBubbles(container);
         markActiveChatRead(userId, data.messages);
         return;
     }
     container.dataset.msgSig = msgSignature;
+    container.dataset.receiptSig = receiptSignature;
+
+    var fullPageNewest = newestOf(data.messages);
+    state.chatNewestId = fullPageNewest ? fullPageNewest.id : null;
+    state.chatNewestCreatedAt = fullPageNewest ? (fullPageNewest.created_at || '') : '';
 
     if (data.messages.length === 0 && !state.chatOlderMessages.length) {
       container.innerHTML =
@@ -16634,21 +17365,42 @@ async function loadChatMessages(userId, isSilent = false) {
       return;
     }
 
-    state.chatMyId = String(data.resolved_user_id || myUid || '').toLowerCase();
-    state.chatPartnerId = String(data.resolved_chat_id || userId || '').toLowerCase();
-
     // Once older pages are loaded they own the has_more flag; only the initial page sets it.
     if (!state.chatOlderMessages.length) {
       state.chatHasMore = (data.has_more === true);
     }
 
-    var allMessages = state.chatOlderMessages.concat(data.messages);
-    state.chatOldestId = allMessages.length ? allMessages[0].id : null;
+    // Keep any message that slid off the back of the window instead of dropping
+    // it. They are newer than the existing older history, so they append to it;
+    // this keeps chatOldestId (and therefore the pagination cursor) at the real
+    // oldest loaded message. Only used when the server has no sync protocol.
+    if (!isNewConversation && state.chatOlderMessages.length && priorMessages.length) {
+      var seamOrphans = _chatSeamOrphans(priorMessages, data.messages);
+      if (seamOrphans.length) {
+        var seamKnown = {};
+        state.chatOlderMessages.forEach(function(m) {
+          if (m && m.id) seamKnown[String(m.id)] = true;
+        });
+        seamOrphans = seamOrphans.filter(function(m) {
+          return m && m.id && !seamKnown[String(m.id)];
+        });
+        if (seamOrphans.length) state.chatOlderMessages = state.chatOlderMessages.concat(seamOrphans);
+      }
+    }
 
-    // Only jump to the bottom on open or when already near the bottom; never yank
-    // a user who is reading older messages back down.
-    var wasNearBottom = isNewConversation || ((container.scrollHeight - container.scrollTop - container.clientHeight) < 80);
-    var prevScrollTop = container.scrollTop;
+    // One id, one bubble: overlapping live/history responses can repeat ids.
+    var seamSeen = {};
+    var seamMerged = [];
+    state.chatOlderMessages.concat(data.messages).forEach(function(m) {
+      if (!m || !m.id) return;
+      var key = String(m.id);
+      if (seamSeen[key]) return;
+      seamSeen[key] = true;
+      seamMerged.push(m);
+    });
+
+    var allMessages = seamMerged;
+    state.chatOldestId = allMessages.length ? allMessages[0].id : null;
 
     var appended = false;
     if (priorMessages.length && container.children.length && !state.chatOlderMessages.length) {
@@ -16659,11 +17411,7 @@ async function loadChatMessages(userId, isSilent = false) {
     }
     restorePendingChatBubbles(container);
 
-    if (wasNearBottom) {
-      container.scrollTop = container.scrollHeight;
-    } else {
-      container.scrollTop = prevScrollTop;
-    }
+    applyChatScrollTarget();
 
     writeChatCache(userId, data.messages);
     markActiveChatRead(userId, data.messages);
@@ -16797,9 +17545,9 @@ function renderChatMessages(container, messages) {
       var statusIcon = '';
       if (isMe) {
         if (m.read_at) {
-          statusIcon = '<span class="text-[9px] text-amber-950 font-bold ml-1 font-mono-tag" title="Seen">✓✓</span>';
+          statusIcon = '<span data-chat-receipt="1" data-chat-read="1" class="text-[9px] text-amber-950 font-bold ml-1 font-mono-tag" title="Seen">✓✓</span>';
         } else {
-          statusIcon = '<span class="text-[9px] text-black/60 font-bold ml-1 font-mono-tag" title="Delivered">✓</span>';
+          statusIcon = '<span data-chat-receipt="1" data-chat-read="0" class="text-[9px] text-black/60 font-bold ml-1 font-mono-tag" title="Delivered">✓</span>';
         }
       }
 
@@ -16941,27 +17689,125 @@ function renderChatMessages(container, messages) {
 }
 window.renderChatMessages = renderChatMessages;
 
+// Patches seen-state on existing bubbles only. No re-render, no reorder, no
+// scroll change and no attachment re-hydration for a receipt-only update.
+function updateChatReceiptStates(container, messages) {
+  if (!container || !Array.isArray(messages)) return false;
+  var myId = String(state.chatMyId || '').toLowerCase();
+  var partnerId = String(state.chatPartnerId || '').toLowerCase();
+  var changed = false;
+  messages.forEach(function(m) {
+    if (!m || !m.id) return;
+    // Same "is this my bubble" test renderChatMessages uses, so a patched
+    // bubble can never disagree with a painted one.
+    var senderId = String(m.sender_id || '').toLowerCase();
+    if (!(senderId === myId || senderId !== partnerId)) return;
+    var wrap = container.querySelector('[data-msg-id="' + String(m.id).replace(/"/g, '\\"') + '"]');
+    if (!wrap) return;
+    var el = wrap.querySelector('[data-chat-receipt="1"]');
+    if (!el) return;
+    var want = m.read_at ? '1' : '0';
+    if (el.dataset.chatRead === want) return;
+    el.dataset.chatRead = want;
+    if (want === '1') {
+      el.textContent = '✓✓';
+      el.title = 'Seen';
+      el.className = 'text-[9px] text-amber-950 font-bold ml-1 font-mono-tag';
+    } else {
+      el.textContent = '✓';
+      el.title = 'Delivered';
+      el.className = 'text-[9px] text-black/60 font-bold ml-1 font-mono-tag';
+    }
+    changed = true;
+  });
+  return changed;
+}
+window.updateChatReceiptStates = updateChatReceiptStates;
+
 // ---------------------------------------------------------------------
 // Chat history pagination: load older messages when the user reaches the top
 // ---------------------------------------------------------------------
+function _chatScheduleOlderRetry(userId) {
+  if (state.chatOlderRetryTimer) clearTimeout(state.chatOlderRetryTimer);
+  state.chatOlderRetryTimer = setTimeout(function() {
+    state.chatOlderRetryTimer = null;
+    if (state.activeScreen !== 'chat-conversation') return;
+    if (!state.activeChatUser || String(state.activeChatUser) !== String(userId)) return;
+    var container = document.getElementById('chatMessageHistoryV2');
+    if (!container) return;
+    if (container.scrollTop > 40) return;
+    loadOlderChatMessages();
+  }, 2000);
+}
+
 async function loadOlderChatMessages() {
   if (state.chatOlderLoading || !state.chatHasMore) return;
   if (state.activeScreen !== 'chat-conversation' || !state.activeChatUser) return;
+  // Recoverable-failure backoff. Pagination availability is never sacrificed.
+  if (state.chatOlderError && Date.now() < (state.chatOlderRetryAt || 0)) return;
   var container = document.getElementById('chatMessageHistoryV2');
   if (!container) return;
   var oldestId = state.chatOldestId;
   if (!oldestId) return;
 
+  var requestUser = state.activeChatUser;
   state.chatOlderLoading = true;
   try {
     var myUid = getActiveUserId();
-    var data = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(state.activeChatUser) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50&before_id=' + encodeURIComponent(oldestId));
-    if (data && data.success && Array.isArray(data.messages) && data.messages.length) {
+    var data = null;
+    try {
+      data = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(state.activeChatUser) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50&before_id=' + encodeURIComponent(oldestId));
+    } catch (err) {
+      data = null;
+    }
+    // The conversation may have changed while this page was in flight.
+    if (state.activeScreen !== 'chat-conversation' || String(state.activeChatUser) !== String(requestUser)) {
+      return;
+    }
+    if (data && data.success && Array.isArray(data.messages)) {
+      // A retry must never mount a message that is already on screen.
+      var knownIds = {};
+      (state.chatOlderMessages || []).forEach(function(m) {
+        if (m && m.id) knownIds[String(m.id)] = true;
+      });
+      (state.chatLoadedMessages || []).forEach(function(m) {
+        if (m && m.id) knownIds[String(m.id)] = true;
+      });
+      // Stable-id dedupe: drop ids already shown and ids repeated in this page.
+      var pageSeen = {};
+      data.messages = data.messages.filter(function(m) {
+        if (!m || !m.id) return false;
+        var key = String(m.id);
+        if (knownIds[key] || pageSeen[key]) return false;
+        pageSeen[key] = true;
+        return true;
+      });
+
+      // A page the server returned is authoritative: an id the local hidden
+      // ledger still carried is visible again, so release it rather than hiding
+      // a message the user can legitimately see.
+      var ledger = Array.isArray(state.chatHiddenIds) ? state.chatHiddenIds : [];
+      data.messages.forEach(function(m) {
+        if (!m || !m.id) return;
+        var at = ledger.indexOf(String(m.id));
+        if (at !== -1) ledger.splice(at, 1);
+      });
+
+      if (!data.messages.length) {
+        // A successful empty page is genuine exhaustion.
+        state.chatHasMore = (data.has_more === true);
+        state.chatOlderError = false;
+        state.chatOlderAttempts = 0;
+        return;
+      }
+
       var oldScrollHeight = container.scrollHeight;
       var oldScrollTop = container.scrollTop;
 
       state.chatOlderMessages = data.messages.concat(state.chatOlderMessages);
       state.chatHasMore = (data.has_more === true);
+      state.chatOlderError = false;
+      state.chatOlderAttempts = 0;
       var allMessages = state.chatOlderMessages.concat(state.chatLoadedMessages || []);
       state.chatOldestId = allMessages.length ? allMessages[0].id : null;
 
@@ -16970,14 +17816,23 @@ async function loadOlderChatMessages() {
       // Keep the user's viewport anchored on the same message after the prepend.
       container.scrollTop = oldScrollTop + (container.scrollHeight - oldScrollHeight);
     } else {
-      state.chatHasMore = false;
+      // Transient failure: chatHasMore and chatOldestId stay exactly as they
+      // were, so the next attempt asks for the same page and can still retry.
+      state.chatOlderError = true;
+      state.chatOlderAttempts = (state.chatOlderAttempts || 0) + 1;
+      state.chatOlderRetryAt = Date.now() + Math.min(8000, 2000 * state.chatOlderAttempts);
+      if (state.chatOlderAttempts <= 3) {
+        _chatScheduleOlderRetry(requestUser);
+      }
     }
   } catch (err) {
     console.error('Load older messages error:', err);
+    state.chatOlderError = true;
   } finally {
     state.chatOlderLoading = false;
   }
 }
+
 window.loadOlderChatMessages = loadOlderChatMessages;
 
 // Bind a single guarded scroll listener that loads older messages at the top.
@@ -17056,9 +17911,31 @@ async function executeDeleteMessageForMe() {
     });
 
     if (res && res.success) {
-      state.chatLoadedMessages = (state.chatLoadedMessages || []).filter(function(m) { return m.id !== msgId; });
+      var removedId = String(msgId);
+      // Delete-for-me must leave BOTH stores: a copy kept as older history would
+      // come straight back on the next prepend.
+      state.chatLoadedMessages = (state.chatLoadedMessages || []).filter(function(m) { return String(m.id) !== removedId; });
+      state.chatOlderMessages = (state.chatOlderMessages || []).filter(function(m) { return String(m.id) !== removedId; });
+      if (!Array.isArray(state.chatHiddenIds)) state.chatHiddenIds = [];
+      if (state.chatHiddenIds.indexOf(removedId) === -1) state.chatHiddenIds.push(removedId);
+      // The pagination cursor may have been the message that just left.
+      var remainingOlder = state.chatOlderMessages || [];
+      var remainingLoaded = state.chatLoadedMessages || [];
+      if (remainingOlder.length) state.chatOldestId = remainingOlder[0].id;
+      else if (remainingLoaded.length) state.chatOldestId = remainingLoaded[0].id;
+      else state.chatOldestId = null;
+
       var el = document.querySelector('[data-msg-id="' + msgId + '"]');
       if (el) el.remove();
+      var threadContainer = document.getElementById('chatMessageHistoryV2');
+      if (threadContainer) {
+        pruneEmptyChatDateDividers(threadContainer);
+        threadContainer.dataset.msgSig = chatMessagesSignature(remainingOlder.concat(remainingLoaded));
+        threadContainer.dataset.receiptSig = chatReceiptSignature(remainingOlder.concat(remainingLoaded));
+      }
+      // Persist the reconciled page with its ledger so reopening cannot restore
+      // the message from cache.
+      writeChatCache(state.activeChatUser || state.chatOlderForUser, remainingLoaded, state.chatHiddenIds);
       showToast('Message deleted for me');
       if (typeof loadChatConversations === 'function') loadChatConversations(true);
     } else {
@@ -17090,17 +17967,24 @@ async function executeDeleteMessageForEveryone() {
     });
 
     if (res && res.success) {
-      if (state.chatLoadedMessages) {
-        var target = state.chatLoadedMessages.find(function(m) { return m.id === msgId; });
-        if (target) {
-          target.message_type = 'deleted';
-          target.content = 'Message deleted';
-          target.media_url = null;
-          target.moment = null;
-          target.reply_to = null;
-          target.is_deleted_for_everyone = 1;
-        }
+      // Rewrite the tombstone in both stores; the follow-up load reconciles with
+      // the server's masked representation.
+      var tombstone = {
+        message_type: 'deleted',
+        content: 'Message deleted',
+        media_url: null,
+        moment: null,
+        reply_to: null,
+        is_deleted_for_everyone: 1
+      };
+      function patchTombstone(store) {
+        return (store || []).map(function(m) {
+          if (!m || String(m.id) !== String(msgId)) return m;
+          return Object.assign({}, m, tombstone);
+        });
       }
+      state.chatLoadedMessages = patchTombstone(state.chatLoadedMessages);
+      state.chatOlderMessages = patchTombstone(state.chatOlderMessages);
       showToast('Message deleted for everyone');
       if (state.activeChatUser && typeof loadChatMessages === 'function') {
         await loadChatMessages(state.activeChatUser, false);
@@ -17439,7 +18323,10 @@ if (window.chatSyncGlobalInterval) clearInterval(window.chatSyncGlobalInterval);
 window.chatSyncGlobalInterval = setInterval(function() {
   // D3-3: skip network polling while the tab/document is hidden
   if (document.hidden) return;
-  checkChatUnreadBadge();
+  // Badge/notification sync is throttled while Chat is off-screen; the open
+  // thread or inbox keeps its 2.5s cadence. Each resource also refuses to
+  // overlap with itself, so a slow request cannot stack ticks.
+  if (_chatBadgePollDue()) checkChatUnreadBadge();
   if (state.activeScreen === 'chat-conversation' && state.activeChatUser) {
     loadChatMessages(state.activeChatUser, true);
   } else if (state.activeScreen === 'chat-home') {
@@ -17456,6 +18343,26 @@ window.chatHeartbeatInterval = setInterval(function() {
     apiRequest('/api/auth/ping').catch(function(){});
   }
 }, 45000);
+
+// Foreground resync: returning to the tab must not wait for the next tick.
+// visibilitychange and focus fire together, so the pair is coalesced.
+function _chatForegroundRefresh() {
+  var now = Date.now();
+  if (now - (_chatPollState.foregroundAt || 0) < 1000) return;
+  _chatPollState.foregroundAt = now;
+  if (!state.currentUser) return;
+  checkChatUnreadBadge();
+  if (state.activeScreen === 'chat-conversation' && state.activeChatUser) {
+    loadChatMessages(state.activeChatUser, true);
+  } else if (_chatScreenName() === 'chat-home') {
+    loadChatConversations(true);
+  }
+}
+document.addEventListener('visibilitychange', function() {
+  if (document.hidden) return;
+  _chatForegroundRefresh();
+});
+window.addEventListener('focus', _chatForegroundRefresh);
 
 // =====================================================================
 // EDIT PROFILE & USER UPDATE SYSTEM
