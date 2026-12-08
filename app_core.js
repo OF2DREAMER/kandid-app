@@ -15306,6 +15306,7 @@ function _chatBadgePollDue() {
 
 var CHAT_CACHE_PREFIX = 'kandid_chat_cache_v1_';
 var CHAT_CACHE_LIMIT = 50;
+var CHAT_CACHE_VERSION = 2;
 
 function chatCacheKeyFor(myUid, partnerId) {
   return CHAT_CACHE_PREFIX + encodeURIComponent(String(myUid || '').toLowerCase()) + '_' + encodeURIComponent(String(partnerId || '').toLowerCase());
@@ -15315,31 +15316,85 @@ function chatCacheStorageKey(partnerId) {
   return chatCacheKeyFor(getActiveUserId(), partnerId);
 }
 
+// Deduplicated list of message ids this user has deleted for themselves.
+// Order is insertion order; ids are always compared as strings.
+function _chatNormalizeHiddenIds(list) {
+  if (!Array.isArray(list)) return [];
+  var out = [];
+  var seen = {};
+  list.forEach(function(id) {
+    var key = String(id || '');
+    if (!key || seen[key]) return;
+    seen[key] = true;
+    out.push(key);
+  });
+  return out;
+}
+
+// The hidden ledger of a cached conversation (v2 only; a v1 entry has none).
+function readChatCacheHidden(partnerId) {
+  try {
+    var raw = localStorage.getItem(chatCacheStorageKey(partnerId));
+    if (!raw) return [];
+    var parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return [];
+    if (parsed.v !== CHAT_CACHE_VERSION) return [];
+    return _chatNormalizeHiddenIds(parsed.hidden);
+  } catch(e) {
+    return [];
+  }
+}
+
 function readChatCache(partnerId) {
   try {
     var raw = localStorage.getItem(chatCacheStorageKey(partnerId));
     if (!raw) return [];
     var parsed = JSON.parse(raw);
-    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.messages)) return [];
+    if (!parsed || (parsed.v !== 1 && parsed.v !== CHAT_CACHE_VERSION) || !Array.isArray(parsed.messages)) return [];
+    // A delete-for-me must survive a close/reopen: the cached page is filtered
+    // through the ledger written alongside it.
+    var hidden = {};
+    (parsed.v === CHAT_CACHE_VERSION ? _chatNormalizeHiddenIds(parsed.hidden) : []).forEach(function(id) {
+      hidden[id] = true;
+    });
     return parsed.messages.filter(function(m) {
-      return m && typeof m === 'object' && m.id;
+      return m && typeof m === 'object' && m.id && !hidden[String(m.id)];
     }).slice(-CHAT_CACHE_LIMIT);
   } catch(e) {
     return [];
   }
 }
 
-function writeChatCache(partnerId, messages) {
+function writeChatCache(partnerId, messages, hiddenIds) {
   try {
     var key = chatCacheStorageKey(partnerId);
+    var hidden = _chatNormalizeHiddenIds(
+      hiddenIds !== undefined ? hiddenIds : (state.chatHiddenIds || [])
+    );
     if (!Array.isArray(messages) || !messages.length) {
-      localStorage.removeItem(key);
+      // Keep the ledger even for an empty thread: a message deleted for me must
+      // not be resurrected by a stale cache when the conversation reopens.
+      if (!hidden.length) {
+        localStorage.removeItem(key);
+        return;
+      }
+      localStorage.setItem(key, JSON.stringify({
+        v: CHAT_CACHE_VERSION,
+        saved_at: new Date().toISOString(),
+        hidden: hidden,
+        messages: []
+      }));
       return;
     }
+    var hiddenSet = {};
+    hidden.forEach(function(id) { hiddenSet[id] = true; });
     localStorage.setItem(key, JSON.stringify({
-      v: 1,
+      v: CHAT_CACHE_VERSION,
       saved_at: new Date().toISOString(),
-      messages: messages.slice(-CHAT_CACHE_LIMIT)
+      hidden: hidden,
+      messages: messages.filter(function(m) {
+        return !(m && m.id && hiddenSet[String(m.id)]);
+      }).slice(-CHAT_CACHE_LIMIT)
     }));
   } catch(e) {}
 }
@@ -15399,11 +15454,37 @@ function chatMessageVisualSignature(m) {
   ].join('|');
 }
 
-// Content-only signature. Receipt timestamps are excluded on purpose: a
-// receipt-only poll is not a content change and must not force a repaint.
+// Everything a bubble actually shows. `read_at` is deliberately absent: a
+// receipt-only poll is not a content change and must stay on the in-place
+// patch path, while a tombstone, media, reply-target or reaction change must
+// force a repaint. The old [id, reactions.length] pair missed all of those.
+function _chatContentFingerprint(m) {
+  if (!m) return '';
+  var reactions = (m.reactions || []).map(function(r) {
+    return String(r.emoji || '') + ':' + String(r.user_id || '');
+  }).join(',');
+  var reply = m.reply_to
+    ? String(m.reply_to.id || '') + ':' + String(m.reply_to.content || '') + ':' + String(m.reply_to.sender_handle || '')
+    : '';
+  var moment = m.moment ? String(m.moment.id || '') + ':' + String(m.moment.image_url || '') : '';
+  return [
+    String(m.id || ''),
+    String(m.message_type || ''),
+    String(m.content || ''),
+    String(m.media_url || ''),
+    String(m.moment_id || ''),
+    moment,
+    String(m.reply_to_id || ''),
+    reply,
+    m.is_deleted_for_everyone ? '1' : '',
+    reactions
+  ].join('|');
+}
+
+// Receipt-neutral content signature used as the repaint gate.
 function chatMessagesSignature(messages) {
   return JSON.stringify((messages || []).map(function(m) {
-    return [String(m.id || ''), (m.reactions || []).length].join('_');
+    return _chatContentFingerprint(m);
   }));
 }
 
@@ -15500,13 +15581,24 @@ function _chatAppendOverlapLength(cached, fresh) {
 // older than the new window, so without this they fall into the gap between
 // the two stores and vanish from the thread. Returns that contiguous prefix of
 // the previous window (chronological) so it can be kept as older history.
-function _chatSeamOrphans(priorLoaded, fresh) {
+function _chatSeamOrphans(priorLoaded, fresh, hiddenIds) {
   if (!Array.isArray(priorLoaded) || !priorLoaded.length) return [];
   if (!Array.isArray(fresh) || !fresh.length) return [];
   var i;
   var freshIds = {};
   for (i = 0; i < fresh.length; i++) {
     if (fresh[i] && fresh[i].id) freshIds[String(fresh[i].id)] = true;
+  }
+  // Ids deleted for me are never carried, whatever the overlap says.
+  var hidden = {};
+  var ledger = Array.isArray(hiddenIds) ? hiddenIds
+    : (typeof state !== 'undefined' && Array.isArray(state.chatHiddenIds) ? state.chatHiddenIds : []);
+  ledger.forEach(function(id) { hidden[String(id)] = true; });
+  // Never carry anything newer than the fresh page's oldest message: such a
+  // row is not a slid-window orphan, it is a different window entirely.
+  var freshOldestAt = '';
+  for (i = 0; i < fresh.length; i++) {
+    if (fresh[i] && fresh[i].created_at) { freshOldestAt = String(fresh[i].created_at); break; }
   }
   // The window only slides forward, so the dropped messages are the prefix of
   // the previous window that ends where the new window begins.
@@ -15520,7 +15612,11 @@ function _chatSeamOrphans(priorLoaded, fresh) {
   var out = [];
   for (i = 0; i < cut; i++) {
     var orphan = priorLoaded[i];
-    if (orphan && orphan.id && !freshIds[String(orphan.id)]) out.push(orphan);
+    if (!orphan || !orphan.id) continue;
+    var key = String(orphan.id);
+    if (freshIds[key] || hidden[key]) continue;
+    if (freshOldestAt && orphan.created_at && String(orphan.created_at) > freshOldestAt) continue;
+    out.push(orphan);
   }
   return out;
 }
@@ -16767,6 +16863,161 @@ async function loadChatMessages(userId, isSilent = false) {
   var loadToken = (state.chatLoadToken || 0) + 1;
   state.chatLoadToken = loadToken;
 
+  // Local limits. Declared here so this function stays self-contained.
+  var CHAT_FULL_SYNC_MS = 15000;   // a full page this often keeps receipts fresh
+  var CHAT_SYNC_MAX_PAGES = 8;     // bounded work per poll; the cursor resumes
+  var CHAT_LOADED_MAX = 400;       // overflow moves into history, never dropped
+
+  // ── local helpers ────────────────────────────────────────────────────
+  function chatSortKeyOf(m) {
+    return String((m && m.created_at) || '') + '\u0000' + String((m && m.id) || '');
+  }
+  function sortChatMessages(list) {
+    return (list || []).slice().sort(function(a, b) {
+      var ka = chatSortKeyOf(a);
+      var kb = chatSortKeyOf(b);
+      return ka < kb ? -1 : (ka > kb ? 1 : 0);
+    });
+  }
+  function indexById(list) {
+    var map = {};
+    (list || []).forEach(function(m) {
+      if (m && m.id) map[String(m.id)] = m;
+    });
+    return map;
+  }
+  function valuesOf(map) {
+    return Object.keys(map).map(function(k) { return map[k]; });
+  }
+  function newestOf(list) {
+    var newest = null;
+    (list || []).forEach(function(m) {
+      if (!m || !m.id) return;
+      if (!newest || chatSortKeyOf(m) > chatSortKeyOf(newest)) newest = m;
+    });
+    return newest;
+  }
+  function hiddenLedger() {
+    if (!Array.isArray(state.chatHiddenIds)) state.chatHiddenIds = [];
+    return state.chatHiddenIds;
+  }
+  function isHiddenId(id) {
+    return hiddenLedger().indexOf(String(id)) !== -1;
+  }
+  function rememberHidden(id) {
+    var key = String(id || '');
+    if (!key) return;
+    var ledger = hiddenLedger();
+    if (ledger.indexOf(key) === -1) ledger.push(key);
+  }
+  function forgetHidden(id) {
+    var key = String(id || '');
+    var ledger = hiddenLedger();
+    var at = ledger.indexOf(key);
+    if (at !== -1) ledger.splice(at, 1);
+  }
+  function messageNode(id) {
+    if (!container || typeof container.querySelector !== 'function') return null;
+    return container.querySelector('[data-msg-id="' + String(id).replace(/"/g, '\\"') + '"]');
+  }
+  function removeMessageNode(id) {
+    var node = messageNode(id);
+    if (node && typeof node.remove === 'function') node.remove();
+  }
+  // Deletions the server reported for ids we asked about. Both stores and the
+  // DOM lose the message; the id enters the cache ledger so a later hydration
+  // cannot bring it back.
+  function applyDeletedIds(deleted) {
+    if (!Array.isArray(deleted) || !deleted.length) return 0;
+    var drop = {};
+    deleted.forEach(function(id) {
+      var key = String(id || '');
+      if (!key) return;
+      drop[key] = true;
+      rememberHidden(key);
+      removeMessageNode(key);
+    });
+    var beforeLoaded = (state.chatLoadedMessages || []).length;
+    var beforeOlder = (state.chatOlderMessages || []).length;
+    state.chatLoadedMessages = (state.chatLoadedMessages || []).filter(function(m) {
+      return !(m && m.id && drop[String(m.id)]);
+    });
+    state.chatOlderMessages = (state.chatOlderMessages || []).filter(function(m) {
+      return !(m && m.id && drop[String(m.id)]);
+    });
+    return (beforeLoaded - state.chatLoadedMessages.length) +
+           (beforeOlder - state.chatOlderMessages.length);
+  }
+  // Delete-for-everyone rewrites. The stores take the server's representation
+  // and only the affected bubbles are re-rendered in place.
+  function applyTombstones(list) {
+    if (!Array.isArray(list) || !list.length) return 0;
+    var patches = {};
+    list.forEach(function(m) {
+      if (m && m.id) patches[String(m.id)] = m;
+    });
+    var applied = 0;
+    function patchStore(store) {
+      return (store || []).map(function(m) {
+        if (!m || !m.id) return m;
+        var update = patches[String(m.id)];
+        if (!update) return m;
+        applied++;
+        return update;
+      });
+    }
+    var loaded = patchStore(state.chatLoadedMessages);
+    var older = patchStore(state.chatOlderMessages);
+    if (!applied) return 0;
+    state.chatLoadedMessages = loaded;
+    state.chatOlderMessages = older;
+    list.forEach(function(m) {
+      if (!m || !m.id) return;
+      var old = messageNode(m.id);
+      if (!old || typeof renderChatMessages !== 'function') return;
+      if (typeof document.createElement !== 'function') { tombPatchFailed = true; return; }
+      var scratch = document.createElement('div');
+      renderChatMessages(scratch, [m], { append: true, lastDateGroup: null });
+      var fresh = scratch.querySelector && scratch.querySelector('[data-msg-id="' + String(m.id).replace(/"/g, '\\"') + '"]');
+      if (fresh && old.parentNode && typeof old.replaceWith === 'function') old.replaceWith(fresh);
+      else tombPatchFailed = true;
+    });
+    return applied;
+  }
+  // One place decides the scroll target, so the delta and full paths cannot
+  // disagree and neither yanks a reader who is up in older history.
+  function applyChatScrollTarget() {
+    if (wasNearBottom) {
+      container.scrollTop = container.scrollHeight;
+    } else {
+      container.scrollTop = prevScrollTop;
+    }
+  }
+  // Ids sent for reconciliation: newest first from both stores, capped at the
+  // server contract, with a rotating window so a long thread is covered over
+  // successive polls instead of only its newest slice.
+  function knownIdsForPoll() {
+    var ids = [];
+    var seen = {};
+    function push(m) {
+      if (!m || !m.id) return;
+      var key = String(m.id);
+      if (seen[key] || isHiddenId(key)) return;
+      seen[key] = true;
+      ids.push(key);
+    }
+    sortChatMessages(state.chatLoadedMessages || []).reverse().forEach(push);
+    sortChatMessages(state.chatOlderMessages || []).reverse().forEach(push);
+    if (ids.length <= 100) return ids;
+    var offset = (state.chatKnownRotation || 0) % ids.length;
+    state.chatKnownRotation = offset + 100;
+    var windowIds = [];
+    for (var i = 0; i < 100; i++) windowIds.push(ids[(offset + i) % ids.length]);
+    return windowIds;
+  }
+
+  var tombPatchFailed = false;
+
   // Reset the older-history cache when opening a different conversation, or
   // when the thread container was cleared before a re-open.
   var needsCacheHydration = !isSilent && (!container.children.length || container.innerText.includes('LOADING'));
@@ -16782,6 +17033,18 @@ async function loadChatMessages(userId, isSilent = false) {
     state.chatOlderError = false;
     state.chatOlderAttempts = 0;
     state.chatOlderRetryAt = 0;
+    // A new conversation renegotiates the sync capability and starts without a
+    // committed cursor. The ledger comes from this conversation's own cache.
+    state.chatSyncProtocol = 0;
+    state.chatNewestId = null;
+    state.chatNewestCreatedAt = '';
+    state.chatKnownRotation = 0;
+    state.chatLastFullSyncAt = 0;
+    if (typeof readChatCacheHidden === 'function') {
+      state.chatHiddenIds = readChatCacheHidden(userId);
+    } else {
+      state.chatHiddenIds = Array.isArray(state.chatHiddenIds) ? state.chatHiddenIds.slice() : [];
+    }
     if (state.chatOlderRetryTimer) {
       clearTimeout(state.chatOlderRetryTimer);
       state.chatOlderRetryTimer = null;
@@ -16814,19 +17077,103 @@ async function loadChatMessages(userId, isSilent = false) {
   }
 
   var priorMessages = state.chatLoadedMessages || [];
+
+  // A delta poll needs a negotiated capability, a committed cursor that is
+  // still in this conversation, and a recent full page so read receipts on
+  // older messages keep flowing.
+  var deltaCursor = null;
+  var fullRefreshDue = (Date.now() - (state.chatLastFullSyncAt || 0)) >= CHAT_FULL_SYNC_MS;
+  if (isSilent && !isNewConversation && !fullRefreshDue &&
+      (state.chatSyncProtocol || 0) >= 1 && state.chatNewestId) {
+    var cursorKnown = (state.chatLoadedMessages || []).some(function(m) {
+      return m && String(m.id) === String(state.chatNewestId);
+    });
+    if (cursorKnown) {
+      deltaCursor = { id: String(state.chatNewestId), created_at: String(state.chatNewestCreatedAt || '') };
+    }
+  }
+
   var myUid = getActiveUserId();
+  var requestSuffix = '';
+  if (deltaCursor) {
+    var knownIds = knownIdsForPoll();
+    requestSuffix = '&after_id=' + encodeURIComponent(deltaCursor.id);
+    if (deltaCursor.created_at) {
+      requestSuffix += '&boundary=' + encodeURIComponent(deltaCursor.created_at);
+    }
+    if (knownIds.length) {
+      requestSuffix += '&known_ids=' + encodeURIComponent(knownIds.join(','));
+    }
+  }
+
   var data = null;
+  var collected = [];
+  var collectedIds = {};
+  var sawSync = false;
+  var deletedFromServer = [];
+  var tombstonesFromServer = [];
+  var pages = 0;
   try {
-    data = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(userId) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50');
-  } catch (e) {
-    data = null;
+    while (true) {
+      var pageData = null;
+      try {
+        pageData = await apiRequest('/api/chat/messages?chat_id=' + encodeURIComponent(userId) + '&user_id=' + encodeURIComponent(myUid) + '&limit=50' + requestSuffix);
+      } catch (e) {
+        pageData = null;
+      }
+      pages++;
+      if (!pageData || pageData.success !== true || !Array.isArray(pageData.messages)) {
+        if (!data) data = pageData;
+        break;
+      }
+      if (!data) data = pageData;
+      if (pageData.sync && pageData.sync.protocol >= 1) sawSync = true;
+      if (pages === 1) {
+        if (Array.isArray(pageData.deleted_ids)) deletedFromServer = pageData.deleted_ids;
+        if (Array.isArray(pageData.tombstones)) tombstonesFromServer = pageData.tombstones;
+      }
+      pageData.messages.forEach(function(m) {
+        if (!m || !m.id) return;
+        var key = String(m.id);
+        if (collectedIds[key]) return;
+        collectedIds[key] = true;
+        collected.push(m);
+      });
+      if (!deltaCursor || pageData.has_more !== true) break;
+      if (pages >= CHAT_SYNC_MAX_PAGES) {
+        // Bounded work per poll. The committed cursor is the newest message we
+        // actually hold, so the next tick resumes exactly here: no message is
+        // discarded, only deferred.
+        console.warn('[Chat] sync page limit reached; resuming from the committed cursor next poll');
+        break;
+      }
+      var pageTail = newestOf(collected);
+      if (!pageTail) break;
+      // Follow-up pages use the strict keyset (no boundary re-scan) so paging
+      // always advances.
+      requestSuffix = '&after_id=' + encodeURIComponent(pageTail.id);
+    }
   } finally {
     if (isSilent) _chatPollState.threadInFlight = false;
   }
 
   // Guard against race conditions when switching conversations or when a newer
   // load (for example the 2.5s silent refresh) has already superseded this one.
+  // The cursor is only committed below, after this check.
   if (state.activeChatUser !== userId || state.chatLoadToken !== loadToken) {
+    return;
+  }
+
+  // A rejected cursor (purged row, foreign conversation) must never stall the
+  // poll: drop it and redo this load as a full page. A plain network failure
+  // keeps the committed cursor, because nothing is known to be wrong with it.
+  if (deltaCursor && data && data.success !== true) {
+    if (String(data.error || '') === 'sync_cursor_invalid') {
+      state.chatSyncProtocol = 0;
+      state.chatNewestId = null;
+      state.chatNewestCreatedAt = '';
+      return loadChatMessages(userId, isSilent);
+    }
     return;
   }
 
@@ -16834,6 +17181,156 @@ async function loadChatMessages(userId, isSilent = false) {
     if (state.currentUser && state.currentUser.id) {
       localStorage.setItem('kandid_active_uid', state.currentUser.id);
     }
+
+    // A delta response that does not advertise sync means the server rolled
+    // back: refuse the partial page and redo this load on the legacy path.
+    if (deltaCursor && !sawSync) {
+      state.chatSyncProtocol = 0;
+      state.chatNewestId = null;
+      state.chatNewestCreatedAt = '';
+      return loadChatMessages(userId, isSilent);
+    }
+    state.chatSyncProtocol = sawSync ? 1 : 0;
+
+    var priorNewest = newestOf(priorMessages);
+    // Only jump to the bottom on open or when already near the bottom; never yank
+    // a user who is reading older messages back down.
+    var wasNearBottom = isNewConversation || ((container.scrollHeight - container.scrollTop - container.clientHeight) < 80);
+    var prevScrollTop = container.scrollTop;
+
+    // Reconcile deletions before merging so a stale page can never re-add an id
+    // the server has just told us this user cannot see.
+    var removedCount = applyDeletedIds(deletedFromServer);
+    var tombstoneCount = tombstonesFromServer.length ? applyTombstones(tombstonesFromServer) : 0;
+
+    state.chatMyId = String(data.resolved_user_id || myUid || '').toLowerCase();
+    state.chatPartnerId = String(data.resolved_chat_id || userId || '').toLowerCase();
+
+    if (deltaCursor) {
+      // ── Forward delta: merge into the stores, never replace them. ─────
+      var loadedById = indexById(state.chatLoadedMessages);
+      var olderById = indexById(state.chatOlderMessages);
+      var added = [];
+      sortChatMessages(collected).forEach(function(m) {
+        if (!m || !m.id) return;
+        var key = String(m.id);
+        // The server only returns rows this user can see, so an id we thought
+        // was hidden has been restored: the ledger yields to the server.
+        forgetHidden(key);
+        if (olderById[key]) { olderById[key] = m; return; }
+        if (loadedById[key]) { loadedById[key] = m; return; }
+        loadedById[key] = m;
+        added.push(m);
+      });
+      state.chatLoadedMessages = sortChatMessages(valuesOf(loadedById));
+      state.chatOlderMessages = sortChatMessages(valuesOf(olderById));
+
+      // Bound the live window: the overflow is older than everything retained,
+      // so it becomes history instead of being dropped on the floor.
+      if (state.chatLoadedMessages.length > CHAT_LOADED_MAX) {
+        var overflow = state.chatLoadedMessages.slice(0, state.chatLoadedMessages.length - CHAT_LOADED_MAX);
+        state.chatLoadedMessages = state.chatLoadedMessages.slice(-CHAT_LOADED_MAX);
+        state.chatOlderMessages = sortChatMessages(overflow.concat(state.chatOlderMessages));
+      }
+
+      var tailMessage = newestOf(state.chatLoadedMessages);
+      if (tailMessage) {
+        state.chatNewestId = tailMessage.id;
+        state.chatNewestCreatedAt = tailMessage.created_at || '';
+      }
+      var oldestStore = state.chatOlderMessages.length ? state.chatOlderMessages : state.chatLoadedMessages;
+      state.chatOldestId = oldestStore.length ? oldestStore[0].id : state.chatOldestId;
+
+      if (added.length) {
+        var lastLabel = priorNewest
+          ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
+          : null;
+        renderChatMessages(container, sortChatMessages(added), { append: true, lastDateGroup: lastLabel });
+      }
+
+      var deltaSig = chatMessagesSignature(state.chatLoadedMessages);
+      var deltaReceiptSig = chatReceiptSignature(state.chatLoadedMessages);
+      var structural = removedCount > 0 || tombstoneCount > 0 || tombPatchFailed;
+
+      if (!added.length && !structural && container.dataset.msgSig === deltaSig) {
+        // Receipt-only change: patch seen state in place, never repaint.
+        if (container.dataset.receiptSig !== deltaReceiptSig) {
+          updateChatReceiptStates(container, state.chatLoadedMessages);
+          container.dataset.receiptSig = deltaReceiptSig;
+        }
+        restorePendingChatBubbles(container);
+        markActiveChatRead(userId, state.chatLoadedMessages);
+        return;
+      }
+      container.dataset.msgSig = deltaSig;
+      container.dataset.receiptSig = deltaReceiptSig;
+      if ((removedCount > 0 || tombstoneCount > 0) && typeof pruneEmptyChatDateDividers === 'function') {
+        pruneEmptyChatDateDividers(container);
+      }
+      if (tombPatchFailed && !added.length) {
+        renderChatMessages(container, state.chatOlderMessages.concat(state.chatLoadedMessages));
+      }
+      restorePendingChatBubbles(container);
+
+      applyChatScrollTarget();
+
+      writeChatCache(userId, state.chatLoadedMessages, state.chatHiddenIds);
+      markActiveChatRead(userId, state.chatLoadedMessages);
+      return;
+    }
+
+    // ── Full page (also the periodic receipt refresh). ─────────────────
+    state.chatLastFullSyncAt = Date.now();
+
+    // On a sync-capable server the accumulated thread is authoritative. The
+    // full page refreshes receipts and catches anything missed, but it must
+    // never shrink the thread back to the server's newest-N window.
+    if (sawSync && !isNewConversation && priorMessages.length && data.messages.length) {
+      var fpLoaded = indexById(state.chatLoadedMessages);
+      var fpOlder = indexById(state.chatOlderMessages);
+      var fpAdded = [];
+      data.messages.forEach(function(m) {
+        if (!m || !m.id) return;
+        var key = String(m.id);
+        forgetHidden(key);
+        if (fpOlder[key]) { fpOlder[key] = m; return; }
+        if (fpLoaded[key]) { fpLoaded[key] = m; return; }
+        fpLoaded[key] = m;
+        fpAdded.push(m);
+      });
+      state.chatLoadedMessages = sortChatMessages(valuesOf(fpLoaded));
+      state.chatOlderMessages = sortChatMessages(valuesOf(fpOlder));
+      if (state.chatLoadedMessages.length > CHAT_LOADED_MAX) {
+        var fpOverflow = state.chatLoadedMessages.slice(0, state.chatLoadedMessages.length - CHAT_LOADED_MAX);
+        state.chatLoadedMessages = state.chatLoadedMessages.slice(-CHAT_LOADED_MAX);
+        state.chatOlderMessages = sortChatMessages(fpOverflow.concat(state.chatOlderMessages));
+      }
+      var fpTail = newestOf(state.chatLoadedMessages);
+      if (fpTail) {
+        state.chatNewestId = fpTail.id;
+        state.chatNewestCreatedAt = fpTail.created_at || '';
+      }
+      var fpOldestStore = state.chatOlderMessages.length ? state.chatOlderMessages : state.chatLoadedMessages;
+      if (fpOldestStore.length) state.chatOldestId = fpOldestStore[0].id;
+
+      if (fpAdded.length) {
+        var fpLabel = priorNewest
+          ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
+          : null;
+        renderChatMessages(container, sortChatMessages(fpAdded), { append: true, lastDateGroup: fpLabel });
+      }
+      // Receipts for the page arrive with the page: patch them in place.
+      updateChatReceiptStates(container, data.messages);
+      container.dataset.msgSig = chatMessagesSignature(state.chatLoadedMessages);
+      container.dataset.receiptSig = chatReceiptSignature(state.chatLoadedMessages);
+      restorePendingChatBubbles(container);
+      applyChatScrollTarget();
+      writeChatCache(userId, state.chatLoadedMessages, state.chatHiddenIds);
+      markActiveChatRead(userId, state.chatLoadedMessages);
+      return;
+    }
+
+    // Legacy server (no sync protocol): the page is the window, as before.
     state.chatLoadedMessages = data.messages;
 
     var msgSignature = chatMessagesSignature(data.messages);
@@ -16851,6 +17348,10 @@ async function loadChatMessages(userId, isSilent = false) {
     container.dataset.msgSig = msgSignature;
     container.dataset.receiptSig = receiptSignature;
 
+    var fullPageNewest = newestOf(data.messages);
+    state.chatNewestId = fullPageNewest ? fullPageNewest.id : null;
+    state.chatNewestCreatedAt = fullPageNewest ? (fullPageNewest.created_at || '') : '';
+
     if (data.messages.length === 0 && !state.chatOlderMessages.length) {
       container.innerHTML =
         '<div class="text-center py-10 space-y-1 my-auto">' +
@@ -16864,9 +17365,6 @@ async function loadChatMessages(userId, isSilent = false) {
       return;
     }
 
-    state.chatMyId = String(data.resolved_user_id || myUid || '').toLowerCase();
-    state.chatPartnerId = String(data.resolved_chat_id || userId || '').toLowerCase();
-
     // Once older pages are loaded they own the has_more flag; only the initial page sets it.
     if (!state.chatOlderMessages.length) {
       state.chatHasMore = (data.has_more === true);
@@ -16875,7 +17373,7 @@ async function loadChatMessages(userId, isSilent = false) {
     // Keep any message that slid off the back of the window instead of dropping
     // it. They are newer than the existing older history, so they append to it;
     // this keeps chatOldestId (and therefore the pagination cursor) at the real
-    // oldest loaded message.
+    // oldest loaded message. Only used when the server has no sync protocol.
     if (!isNewConversation && state.chatOlderMessages.length && priorMessages.length) {
       var seamOrphans = _chatSeamOrphans(priorMessages, data.messages);
       if (seamOrphans.length) {
@@ -16904,11 +17402,6 @@ async function loadChatMessages(userId, isSilent = false) {
     var allMessages = seamMerged;
     state.chatOldestId = allMessages.length ? allMessages[0].id : null;
 
-    // Only jump to the bottom on open or when already near the bottom; never yank
-    // a user who is reading older messages back down.
-    var wasNearBottom = isNewConversation || ((container.scrollHeight - container.scrollTop - container.clientHeight) < 80);
-    var prevScrollTop = container.scrollTop;
-
     var appended = false;
     if (priorMessages.length && container.children.length && !state.chatOlderMessages.length) {
       appended = appendFreshChatMessages(container, priorMessages, data.messages);
@@ -16918,11 +17411,7 @@ async function loadChatMessages(userId, isSilent = false) {
     }
     restorePendingChatBubbles(container);
 
-    if (wasNearBottom) {
-      container.scrollTop = container.scrollHeight;
-    } else {
-      container.scrollTop = prevScrollTop;
-    }
+    applyChatScrollTarget();
 
     writeChatCache(userId, data.messages);
     markActiveChatRead(userId, data.messages);
@@ -17294,6 +17783,16 @@ async function loadOlderChatMessages() {
         return true;
       });
 
+      // A page the server returned is authoritative: an id the local hidden
+      // ledger still carried is visible again, so release it rather than hiding
+      // a message the user can legitimately see.
+      var ledger = Array.isArray(state.chatHiddenIds) ? state.chatHiddenIds : [];
+      data.messages.forEach(function(m) {
+        if (!m || !m.id) return;
+        var at = ledger.indexOf(String(m.id));
+        if (at !== -1) ledger.splice(at, 1);
+      });
+
       if (!data.messages.length) {
         // A successful empty page is genuine exhaustion.
         state.chatHasMore = (data.has_more === true);
@@ -17412,9 +17911,31 @@ async function executeDeleteMessageForMe() {
     });
 
     if (res && res.success) {
-      state.chatLoadedMessages = (state.chatLoadedMessages || []).filter(function(m) { return m.id !== msgId; });
+      var removedId = String(msgId);
+      // Delete-for-me must leave BOTH stores: a copy kept as older history would
+      // come straight back on the next prepend.
+      state.chatLoadedMessages = (state.chatLoadedMessages || []).filter(function(m) { return String(m.id) !== removedId; });
+      state.chatOlderMessages = (state.chatOlderMessages || []).filter(function(m) { return String(m.id) !== removedId; });
+      if (!Array.isArray(state.chatHiddenIds)) state.chatHiddenIds = [];
+      if (state.chatHiddenIds.indexOf(removedId) === -1) state.chatHiddenIds.push(removedId);
+      // The pagination cursor may have been the message that just left.
+      var remainingOlder = state.chatOlderMessages || [];
+      var remainingLoaded = state.chatLoadedMessages || [];
+      if (remainingOlder.length) state.chatOldestId = remainingOlder[0].id;
+      else if (remainingLoaded.length) state.chatOldestId = remainingLoaded[0].id;
+      else state.chatOldestId = null;
+
       var el = document.querySelector('[data-msg-id="' + msgId + '"]');
       if (el) el.remove();
+      var threadContainer = document.getElementById('chatMessageHistoryV2');
+      if (threadContainer) {
+        pruneEmptyChatDateDividers(threadContainer);
+        threadContainer.dataset.msgSig = chatMessagesSignature(remainingOlder.concat(remainingLoaded));
+        threadContainer.dataset.receiptSig = chatReceiptSignature(remainingOlder.concat(remainingLoaded));
+      }
+      // Persist the reconciled page with its ledger so reopening cannot restore
+      // the message from cache.
+      writeChatCache(state.activeChatUser || state.chatOlderForUser, remainingLoaded, state.chatHiddenIds);
       showToast('Message deleted for me');
       if (typeof loadChatConversations === 'function') loadChatConversations(true);
     } else {
@@ -17446,17 +17967,24 @@ async function executeDeleteMessageForEveryone() {
     });
 
     if (res && res.success) {
-      if (state.chatLoadedMessages) {
-        var target = state.chatLoadedMessages.find(function(m) { return m.id === msgId; });
-        if (target) {
-          target.message_type = 'deleted';
-          target.content = 'Message deleted';
-          target.media_url = null;
-          target.moment = null;
-          target.reply_to = null;
-          target.is_deleted_for_everyone = 1;
-        }
+      // Rewrite the tombstone in both stores; the follow-up load reconciles with
+      // the server's masked representation.
+      var tombstone = {
+        message_type: 'deleted',
+        content: 'Message deleted',
+        media_url: null,
+        moment: null,
+        reply_to: null,
+        is_deleted_for_everyone: 1
+      };
+      function patchTombstone(store) {
+        return (store || []).map(function(m) {
+          if (!m || String(m.id) !== String(msgId)) return m;
+          return Object.assign({}, m, tombstone);
+        });
       }
+      state.chatLoadedMessages = patchTombstone(state.chatLoadedMessages);
+      state.chatOlderMessages = patchTombstone(state.chatOlderMessages);
       showToast('Message deleted for everyone');
       if (state.activeChatUser && typeof loadChatMessages === 'function') {
         await loadChatMessages(state.activeChatUser, false);
