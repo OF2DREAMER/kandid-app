@@ -51,10 +51,11 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import socket
 import sys
 import time
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -70,6 +71,108 @@ GEO_COLUMNS = tuple(name for name, _ in GEO_COLUMN_DEFS)
 INDEX_NAME = "idx_posts_geo"
 INDEX_LOCK_KEY = 5423936712
 SAFE_REMOTE_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
+VALID_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
+STRONG_SSLMODE_PRECEDENCE = ("verify-full", "verify-ca", "require")
+MIN_PROXIED_TLS_VERSION = (1, 2)
+_NEON_ENDPOINT_RE = re.compile(r"^ep-[a-z0-9-]+$")
+_ENDPOINT_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_OPTIONS_ENDPOINT_RE = re.compile(
+    r"(?:^|\s)(?:--endpoint=|-c\s*endpoint=|endpoint=)([^\s]*)",
+    re.IGNORECASE,
+)
+_TLS_VERSION_RE = re.compile(r"^TLSv(\d+)(?:\.(\d+))?$")
+_INVALID_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_SAFE_SQLSTATE_RE = re.compile(r"^[0-9A-Z]{5}$")
+_LIBPQ_SUPPORTED_PARAMS = frozenset({
+    "application_name",
+    "channel_binding",
+    "client_encoding",
+    "connect_timeout",
+    "dbname",
+    "fallback_application_name",
+    "gssdelegation",
+    "gssencmode",
+    "gsslib",
+    "host",
+    "hostaddr",
+    "keepalives",
+    "keepalives_count",
+    "keepalives_idle",
+    "keepalives_interval",
+    "krbsrvname",
+    "load_balance_hosts",
+    "oauth_client_id",
+    "oauth_client_secret",
+    "oauth_issuer",
+    "oauth_scope",
+    "options",
+    "passfile",
+    "password",
+    "port",
+    "replication",
+    "require_auth",
+    "requirepeer",
+    "requiressl",
+    "service",
+    "servicefile",
+    "ssl_max_protocol_version",
+    "ssl_min_protocol_version",
+    "sslcert",
+    "sslcertmode",
+    "sslcompression",
+    "sslcrl",
+    "sslcrldir",
+    "sslkey",
+    "sslmode",
+    "sslnegotiation",
+    "sslpassword",
+    "sslrootcert",
+    "sslsni",
+    "target_session_attrs",
+    "tcp_user_timeout",
+    "user",
+})
+_QUERY_AT_VALUE_PARAMS = frozenset({"user", "password", "options", "application_name"})
+
+
+class _MigrationValueError(ValueError):
+    """Credential-safe validation error raised by migration helpers."""
+
+
+class _MigrationRuntimeError(RuntimeError):
+    """Credential-safe runtime/identity error raised by migration helpers."""
+
+
+def _sanitize_cli_error(exc: Exception) -> str:
+    """Return a credential-safe error description for CLI stderr JSON output.
+
+    Never emits raw ``str(exc)`` from external drivers (e.g. psycopg2/libpq),
+    socket/DNS errors, or unexpected exceptions.
+    """
+    if isinstance(exc, (_MigrationValueError, _MigrationRuntimeError)):
+        return str(exc)
+
+    exc_type = type(exc).__name__
+    pgcode_raw = getattr(exc, "pgcode", None)
+    pgcode = pgcode_raw.strip().upper() if isinstance(pgcode_raw, str) else ""
+    sqlstate_suffix = f", sqlstate={pgcode}" if _SAFE_SQLSTATE_RE.match(pgcode) else ""
+
+    raw_msg = str(exc).lower()
+    if any(tok in raw_msg for tok in ("verify-full", "certificate", "sslrootcert", "ssl", "tls")):
+        return f"PostgreSQL TLS/certificate verification failed ({exc_type}{sqlstate_suffix})"
+    if pgcode in {"28P01", "28000"} or "authentication failed" in raw_msg or ("role " in raw_msg and "does not exist" in raw_msg):
+        return f"PostgreSQL authentication failed ({exc_type}{sqlstate_suffix})"
+    if pgcode == "3D000" or ("database" in raw_msg and "does not exist" in raw_msg):
+        return f"Target PostgreSQL database does not exist ({exc_type}{sqlstate_suffix})"
+    if any(tok in raw_msg for tok in ("invalid dsn", "invalid connection option", "percent-encoded", "conninfo", "missing \"=\"")):
+        return f"Invalid PostgreSQL connection string rejected by PostgreSQL client ({exc_type}{sqlstate_suffix})"
+    if "could not translate host name" in raw_msg:
+        return f"PostgreSQL host name resolution failed ({exc_type}{sqlstate_suffix})"
+    if any(tok in raw_msg for tok in ("could not connect", "connection refused", "timed out", "timeout", "no such file or directory")):
+        return f"PostgreSQL network or Unix socket connection failed ({exc_type}{sqlstate_suffix})"
+    if isinstance(exc, OSError):
+        return f"System I/O or network failure during migration ({exc_type})"
+    return f"PostgreSQL migration failed ({exc_type}{sqlstate_suffix})"
 
 
 def _is_local_host(host: str) -> bool:
@@ -86,15 +189,25 @@ def _is_local_host(host: str) -> bool:
         return False
 
 
+def _split_host_list(spec: str | None) -> list[str]:
+    if not spec or not spec.strip():
+        return []
+    return [part.strip() for part in spec.split(",") if part.strip()]
+
+
 def _is_effective_local(host: str | None, hostaddr: str | None) -> bool:
-    h = (host or "").strip()
-    ha = (hostaddr or "").strip()
-    if not h and not ha:
+    raw_host = (host or "").strip()
+    raw_ha = (hostaddr or "").strip()
+    if not raw_host and not raw_ha:
         return True
-    if h and not _is_local_host(h):
-        return False
-    if ha and not _is_local_host(ha):
-        return False
+    if raw_host:
+        entries = _split_host_list(raw_host)
+        if not entries or any(not _is_local_host(h) for h in entries):
+            return False
+    if raw_ha:
+        ha_entries = _split_host_list(raw_ha)
+        if not ha_entries or any(not _is_local_host(ha) for ha in ha_entries):
+            return False
     return True
 
 
@@ -110,7 +223,169 @@ def _is_url_dsn(dsn: str) -> bool:
     return False
 
 
+def _is_malformed_url_like_dsn(dsn: str) -> bool:
+    sl = dsn.strip().lower()
+    if sl.startswith(("postgresql:", "postgres:")) and not sl.startswith(("postgresql://", "postgres://")):
+        return True
+    return False
+
+
+def _parse_uri_port(raw_port: str) -> str:
+    p = unquote(raw_port).strip()
+    if not p or not p.isascii() or not p.isdigit():
+        raise _MigrationValueError("Invalid port in PostgreSQL URI authority")
+    port_num = int(p)
+    if not (1 <= port_num <= 65535):
+        raise _MigrationValueError("Out-of-range port in PostgreSQL URI authority")
+    return p
+
+
+def _parse_conninfo_port(raw_port: str) -> str:
+    items = [part.strip() for part in raw_port.split(",")]
+    if not items or any((not p) or (not p.isascii()) or (not p.isdigit()) or not (1 <= int(p) <= 65535) for p in items):
+        raise _MigrationValueError("Invalid port in PostgreSQL connection parameters")
+    return ",".join(items)
+
+
+def _split_validated_uri(dsn: str):
+    """Split and structurally validate a PostgreSQL URI before reading authority/query."""
+    if any(ch in dsn for ch in ("\r", "\n", "\x00")) or "#" in dsn:
+        raise _MigrationValueError("Malformed PostgreSQL URI (unsupported control characters or '#')")
+    if _INVALID_PCT_RE.search(dsn):
+        raise _MigrationValueError("Malformed PostgreSQL URI (invalid percent-encoding sequence)")
+    try:
+        parts = urlsplit(dsn)
+    except ValueError:
+        raise _MigrationValueError("Malformed PostgreSQL URI (invalid URL syntax)") from None
+    if parts.scheme.lower() not in ("postgresql", "postgres"):
+        raise _MigrationValueError("DSN must use postgresql:// or postgres:// scheme")
+    if parts.fragment:
+        raise _MigrationValueError("Malformed PostgreSQL URI (fragment not permitted)")
+    if parts.path.startswith("//"):
+        raise _MigrationValueError("Malformed PostgreSQL URI (excess leading slashes)")
+    if "@" in parts.path:
+        raise _MigrationValueError("Malformed PostgreSQL URI (unexpected '@' in path)")
+    if parts.netloc.count("@") > 1:
+        raise _MigrationValueError("Malformed PostgreSQL URI (unencoded '@' in authority)")
+    return parts
+
+
+def _parse_uri_authority(netloc: str) -> tuple[str, str]:
+    """Parse URI authority (supporting multi-host host:port, bracketed IPv6, and %2F Unix sockets)."""
+    if netloc.count("@") > 1:
+        raise _MigrationValueError("Malformed PostgreSQL URI (unencoded '@' in authority)")
+    host_part = netloc.rsplit("@", 1)[1] if "@" in netloc else netloc
+    host_part = host_part.strip()
+    if not host_part:
+        return "", ""
+    hosts = []
+    ports = []
+    for raw_item in host_part.split(","):
+        item = raw_item.strip()
+        if not item:
+            raise _MigrationValueError("Empty host entry in PostgreSQL URI authority")
+        if item.startswith("["):
+            end_bracket = item.find("]")
+            if end_bracket <= 1:
+                raise _MigrationValueError("Invalid bracketed IPv6 host in PostgreSQL URI")
+            h = unquote(item[1:end_bracket]).strip()
+            if not h or any(ch.isspace() or ch in "/?#@[]" for ch in h):
+                raise _MigrationValueError("Invalid IPv6 host in PostgreSQL URI authority")
+            addr_part = h.split("%", 1)[0]
+            if "%" in h and not h.split("%", 1)[1]:
+                raise _MigrationValueError("Invalid IPv6 zone ID in PostgreSQL URI authority")
+            try:
+                ip_obj = ipaddress.ip_address(addr_part)
+            except ValueError as exc:
+                raise _MigrationValueError("Invalid bracketed IPv6 literal in PostgreSQL URI") from exc
+            if not isinstance(ip_obj, ipaddress.IPv6Address):
+                raise _MigrationValueError("Bracketed URI host must be an IPv6 literal")
+            rest = item[end_bracket + 1 :].strip()
+            if rest:
+                if not rest.startswith(":"):
+                    raise _MigrationValueError("Invalid host:port suffix in PostgreSQL URI")
+                p = _parse_uri_port(rest[1:])
+            else:
+                p = ""
+        elif ":" in item:
+            if item.count(":") == 1:
+                raw_h, raw_p = item.split(":", 1)
+                h = unquote(raw_h).strip()
+                p = _parse_uri_port(raw_p)
+            elif _parse_ip_literal(item) is not None:
+                h = item
+                p = ""
+            else:
+                raise _MigrationValueError("Invalid host:port entry in PostgreSQL URI")
+        else:
+            h = unquote(item).strip()
+            p = ""
+        if any(ch.isspace() or ch in "?#@[]" for ch in h):
+            raise _MigrationValueError("Invalid host character in PostgreSQL URI authority")
+        if "/" in h and not (h.startswith("/") and len(h) > 1):
+            raise _MigrationValueError("Invalid '/' in PostgreSQL URI host authority")
+        hosts.append(h)
+        ports.append(p)
+    joined_ports = ",".join(ports) if any(ports) else ""
+    return ",".join(hosts), joined_ports
+
+
+def _parse_uri_query(query: str, *, authority_without_userinfo: bool = False) -> list[tuple[str, str]]:
+    """Parse and validate PostgreSQL URI query string per RFC 3986 (preserve literal '+')."""
+    if not query:
+        return []
+    out = []
+    for segment in query.split("&"):
+        if not segment:
+            continue
+        if "=" not in segment:
+            raise _MigrationValueError("Malformed PostgreSQL URI query parameter (missing '=')")
+        raw_k, raw_v = segment.split("=", 1)
+        k = unquote(raw_k)
+        v = unquote(raw_v)
+        if k not in _LIBPQ_SUPPORTED_PARAMS:
+            raise _MigrationValueError("Unsupported PostgreSQL URI query parameter")
+        if "@" in k:
+            raise _MigrationValueError("Malformed PostgreSQL URI query parameter key")
+        if "@" in v:
+            if k not in _QUERY_AT_VALUE_PARAMS:
+                raise _MigrationValueError("Malformed PostgreSQL URI (unexpected '@' in query parameter)")
+            if authority_without_userinfo and "/" in v.split("@", 1)[1]:
+                raise _MigrationValueError("Malformed PostgreSQL URI (unexpected '@' in query parameter)")
+        if k == "port" and v.strip():
+            _parse_conninfo_port(v.strip())
+        out.append((k, v))
+    return out
+
+
+def _resolve_sslmode(
+    sslmode_values: list[str],
+    *,
+    is_local: bool,
+    sslrootcert: str = "",
+) -> str | None:
+    """Validate all explicit sslmode values and return a single deduplicated mode."""
+    cleaned = []
+    for raw in sslmode_values:
+        mode = raw.strip().lower()
+        if mode not in VALID_SSLMODES:
+            raise _MigrationValueError("Invalid PostgreSQL sslmode")
+        cleaned.append(mode)
+
+    if is_local:
+        return cleaned[-1] if cleaned else None
+
+    for candidate in STRONG_SSLMODE_PRECEDENCE:
+        if candidate in cleaned:
+            return candidate
+    if (sslrootcert or "").strip().lower() == "system":
+        return "verify-full"
+    return "require"
+
+
 def _parse_kv_conninfo(dsn: str) -> list[tuple[str, str]]:
+    if any(ch in dsn for ch in ("\r", "\n", "\x00")):
+        raise _MigrationValueError("Invalid PostgreSQL conninfo syntax: unsupported control characters")
     tokens = []
     i = 0
     n = len(dsn)
@@ -121,95 +396,194 @@ def _parse_kv_conninfo(dsn: str) -> list[tuple[str, str]]:
             break
         eq = dsn.find("=", i)
         if eq <= i:
-            raise ValueError("Invalid PostgreSQL conninfo syntax")
+            raise _MigrationValueError("Invalid PostgreSQL conninfo syntax")
         key = dsn[i:eq].strip()
+        if not key or any(c.isspace() for c in key):
+            raise _MigrationValueError("Invalid PostgreSQL conninfo key")
+        if key not in _LIBPQ_SUPPORTED_PARAMS:
+            raise _MigrationValueError("Unsupported PostgreSQL conninfo parameter")
         i = eq + 1
         while i < n and dsn[i].isspace():
             i += 1
         if i < n and dsn[i] == "'":
             i += 1
             buf = []
+            closed = False
             while i < n:
                 ch = dsn[i]
-                if ch == "\\" and i + 1 < n:
+                if ch == "\\":
+                    if i + 1 >= n:
+                        raise _MigrationValueError("Invalid PostgreSQL conninfo syntax: trailing backslash")
                     buf.append(dsn[i + 1])
                     i += 2
                 elif ch == "'":
                     i += 1
+                    closed = True
                     break
                 else:
                     buf.append(ch)
                     i += 1
+            if not closed:
+                raise _MigrationValueError("Invalid PostgreSQL conninfo syntax: unterminated quoted value")
             val = "".join(buf)
         else:
-            start = i
+            buf = []
             while i < n and not dsn[i].isspace():
-                i += 1
-            val = dsn[start:i]
+                ch = dsn[i]
+                if ch == "\\":
+                    if i + 1 >= n:
+                        raise _MigrationValueError("Invalid PostgreSQL conninfo syntax: trailing backslash")
+                    buf.append(dsn[i + 1])
+                    i += 2
+                else:
+                    buf.append(ch)
+                    i += 1
+            val = "".join(buf)
         tokens.append((key, val))
     return tokens
 
 
 def enforce_secure_postgres_dsn(dsn: str) -> str:
-    """Require SSL/TLS (at least sslmode=require) for non-local PostgreSQL hosts."""
+    """Require validated TLS and deduplicated sslmode for non-local PostgreSQL DSNs.
+
+    Honors libpq host precedence (URI ``?host=`` overrides URI netloc; omitted
+    host/hostaddr/service falls back to ``PGHOST``/``PGHOSTADDR``/``PGSERVICE``),
+    handles multi-host strings conservatively (non-local if any host is non-local),
+    rejects ambiguous ``service=`` DSNs without host/hostaddr, validates and
+    deduplicates ``sslmode`` values, upgrades weak/absent remote modes to
+    ``require`` (or ``verify-full`` when ``sslrootcert=system``), preserves
+    ``postgresql:///`` triple-slash URIs and ``%2F`` Unix socket authorities,
+    and percent-encodes spaces as ``%20``.
+    """
     if not dsn or not isinstance(dsn, str):
-        raise ValueError("PostgreSQL DSN must be a non-empty string")
+        raise _MigrationValueError("PostgreSQL DSN must be a non-empty string")
     stripped = dsn.strip()
     if not stripped:
-        raise ValueError("PostgreSQL DSN must be a non-empty string")
+        raise _MigrationValueError("PostgreSQL DSN must be a non-empty string")
+
+    env_host = (os.environ.get("PGHOST") or "").strip()
+    env_hostaddr = (os.environ.get("PGHOSTADDR") or "").strip()
+    env_service = (os.environ.get("PGSERVICE") or "").strip()
+    env_rootcert = (os.environ.get("PGSSLROOTCERT") or "").strip()
 
     if _is_url_dsn(stripped):
-        parts = urlsplit(stripped)
-        if parts.scheme.lower() not in ("postgresql", "postgres"):
-            raise ValueError("DSN must use postgresql:// or postgres:// scheme")
-        query_params = parse_qsl(parts.query, keep_blank_values=True)
+        parts = _split_validated_uri(stripped)
+        auth_host, _auth_port = _parse_uri_authority(parts.netloc)
+        authority_without_userinfo = bool(parts.netloc and "@" not in parts.netloc)
+        query_params = _parse_uri_query(
+            parts.query,
+            authority_without_userinfo=authority_without_userinfo,
+        )
         qdict = {}
         for k, v in query_params:
             qdict[k] = v
-        raw_host = parts.hostname or (qdict.get("host") or "").strip() or None
-        raw_hostaddr = (qdict.get("hostaddr") or "").strip() or None
-        is_local = _is_effective_local(raw_host, raw_hostaddr)
-        if not is_local:
-            current_modes = [v.strip().lower() for k, v in query_params if k == "sslmode" and v.strip()]
-            if not current_modes or current_modes[-1] not in SAFE_REMOTE_SSLMODES:
-                other = [(k, v) for k, v in query_params if k != "sslmode"]
-                other.append(("sslmode", "require"))
-                parts = parts._replace(query=urlencode(other))
-                return urlunsplit(parts)
-        return stripped
+
+        # libpq rule: query ?host= overrides netloc host even when empty.
+        dsn_host = (qdict.get("host") or "").strip() if "host" in qdict else auth_host
+        dsn_hostaddr = (qdict.get("hostaddr") or "").strip()
+        dsn_service = (qdict.get("service") or "").strip()
+        effective_host = dsn_host or env_host
+        effective_hostaddr = dsn_hostaddr or env_hostaddr
+        effective_service = dsn_service or env_service
+        if effective_service and not effective_host and not effective_hostaddr:
+            raise _MigrationValueError(
+                "Ambiguous service-only PostgreSQL DSN without explicit host/hostaddr "
+                "cannot be verified for TLS enforcement"
+            )
+
+        is_local = _is_effective_local(effective_host, effective_hostaddr)
+        sslmode_vals = [v for k, v in query_params if k == "sslmode"]
+        rootcert = (qdict.get("sslrootcert") or "").strip() or env_rootcert
+        resolved_mode = _resolve_sslmode(sslmode_vals, is_local=is_local, sslrootcert=rootcert)
+
+        needs_rewrite = (not is_local) or (len(sslmode_vals) > 1) or (
+            resolved_mode is not None and (not sslmode_vals or sslmode_vals != [resolved_mode])
+        )
+        if not needs_rewrite:
+            return stripped
+
+        other = [(k, v) for k, v in query_params if k != "sslmode"]
+        if resolved_mode is not None:
+            other.append(("sslmode", resolved_mode))
+        new_query = urlencode(other, quote_via=quote)
+        res = urlunsplit(parts._replace(query=new_query))
+        if (
+            not parts.netloc
+            and stripped.lower().startswith(f"{parts.scheme.lower()}:///")
+            and not res.lower().startswith(f"{parts.scheme.lower()}:///")
+        ):
+            res = f"{parts.scheme}:///" + res[len(f"{parts.scheme}:"):].lstrip("/")
+        return res
+
+    if _is_malformed_url_like_dsn(stripped):
+        raise _MigrationValueError("Malformed PostgreSQL URI (expected postgresql:// or postgres:// scheme)")
 
     # Key=value libpq conninfo DSN
     if "=" in stripped:
         kv = _parse_kv_conninfo(stripped)
         kv_dict = dict(kv)
-        raw_host = (kv_dict.get("host") or "").strip() or None
-        raw_hostaddr = (kv_dict.get("hostaddr") or "").strip() or None
-        if not _is_effective_local(raw_host, raw_hostaddr):
-            current_modes = [v.strip().lower() for k, v in kv if k == "sslmode" and v.strip()]
-            if not current_modes or current_modes[-1] not in SAFE_REMOTE_SSLMODES:
-                filtered = [(k, v) for k, v in kv if k != "sslmode"]
-                filtered.append(("sslmode", "require"))
-                def _fmt(k, v):
-                    escaped = v.replace("\\", "\\\\").replace("'", "\\'")
-                    return f"{k}='{escaped}'" if (not v or any(c.isspace() or c in "'\\" for c in v)) else f"{k}={v}"
-                return " ".join(_fmt(k, v) for k, v in filtered)
-        return stripped
+        if kv_dict.get("port", "").strip():
+            _parse_conninfo_port(kv_dict["port"].strip())
+        effective_host = (kv_dict.get("host") or "").strip() or env_host
+        effective_hostaddr = (kv_dict.get("hostaddr") or "").strip() or env_hostaddr
+        effective_service = (kv_dict.get("service") or "").strip() or env_service
+        if effective_service and not effective_host and not effective_hostaddr:
+            raise _MigrationValueError(
+                "Ambiguous service-only PostgreSQL DSN without explicit host/hostaddr "
+                "cannot be verified for TLS enforcement"
+            )
 
-    raise ValueError("DSN must use postgresql://, postgres://, or libpq key=value format")
+        is_local = _is_effective_local(effective_host, effective_hostaddr)
+        sslmode_vals = [v for k, v in kv if k == "sslmode"]
+        rootcert = (kv_dict.get("sslrootcert") or "").strip() or env_rootcert
+        resolved_mode = _resolve_sslmode(sslmode_vals, is_local=is_local, sslrootcert=rootcert)
+
+        needs_rewrite = (not is_local) or (len(sslmode_vals) > 1) or (
+            resolved_mode is not None and (not sslmode_vals or sslmode_vals != [resolved_mode])
+        )
+        if not needs_rewrite:
+            return stripped
+
+        filtered = [(k, v) for k, v in kv if k != "sslmode"]
+        if resolved_mode is not None:
+            filtered.append(("sslmode", resolved_mode))
+
+        def _fmt(k, v):
+            escaped = v.replace("\\", "\\\\").replace("'", "\\'")
+            return (
+                f"{k}='{escaped}'"
+                if (not v or any(c.isspace() or c in "'\\" for c in v))
+                else f"{k}={v}"
+            )
+
+        return " ".join(_fmt(k, v) for k, v in filtered)
+
+    raise _MigrationValueError("DSN must use postgresql://, postgres://, or libpq key=value format")
 
 
 def redact_dsn(dsn: str) -> str:
     """Return a display-safe DSN without password/userinfo credentials."""
     try:
-        if _is_url_dsn(dsn):
-            parts = urlsplit(dsn)
-            host = parts.hostname or "unix-socket"
-            port = f":{parts.port}" if parts.port else ""
-            db_name = (parts.path or "").lstrip("/") or "(default)"
+        if not dsn or not isinstance(dsn, str):
+            return "postgresql://<redacted>"
+        s = dsn.strip()
+        if not s:
+            return "postgresql://<redacted>"
+        if _is_url_dsn(s):
+            parts = _split_validated_uri(s)
+            parsed = _parse_dsn_params(s)
+            host = parsed["host"] or parsed["hostaddr"] or "unix-socket"
+            port = f":{parsed['port']}" if parsed["port"] else ""
+            db_name = unquote(parts.path or "").lstrip("/") or "(default)"
             return f"{parts.scheme.lower()}://{host}{port}/{db_name}"
-        kv_dict = dict(_parse_kv_conninfo(dsn))
+        if _is_malformed_url_like_dsn(s):
+            return "postgresql://<redacted>"
+        kv_dict = dict(_parse_kv_conninfo(s))
         host = kv_dict.get("hostaddr") or kv_dict.get("host") or "unix-socket"
-        port = f":{kv_dict['port']}" if kv_dict.get("port") else ""
+        raw_port = str(kv_dict.get("port") or "").strip()
+        if raw_port:
+            raw_port = _parse_conninfo_port(raw_port)
+        port = f":{raw_port}" if raw_port else ""
         db_name = kv_dict.get("dbname") or "(default)"
         return f"postgresql://{host}{port}/{db_name}"
     except Exception:
@@ -225,7 +599,7 @@ def _fetch_geo_state(cur):
     cur.execute(
         "SELECT current_database(), current_schema(), "
         "host(inet_server_addr()), inet_server_port(), "
-        "pg_catalog.current_setting('unix_socket_directories', true), "
+        "NULL, "
         "pg_catalog.current_setting('port', true)"
     )
     (
@@ -298,9 +672,12 @@ def _parse_ip_literal(value: str):
         cleaned = cleaned[1:-1]
     cleaned = cleaned.split("%", 1)[0]
     try:
-        return ipaddress.ip_address(cleaned)
+        ip_obj = ipaddress.ip_address(cleaned)
     except ValueError:
         return None
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
 
 
 def _parse_target_endpoint(target_host: str | None, target_port: int | None):
@@ -308,18 +685,20 @@ def _parse_target_endpoint(target_host: str | None, target_port: int | None):
     parsed_port = None
     if not raw_host:
         return "", int(target_port) if target_port is not None else None
+    if "," in raw_host:
+        raise _MigrationValueError(f"target_host must specify a single PostgreSQL host or socket path: {raw_host!r}")
 
     if raw_host.startswith("/") or raw_host.startswith("."):
         host_part = raw_host
     elif raw_host.startswith("["):
         end_bracket = raw_host.find("]")
         if end_bracket <= 1:
-            raise ValueError(f"Invalid IPv6 target host specification: {raw_host!r}")
+            raise _MigrationValueError(f"Invalid IPv6 target host specification: {raw_host!r}")
         host_part = raw_host[1:end_bracket].strip()
         rest = raw_host[end_bracket + 1 :].strip()
         if rest:
             if not rest.startswith(":") or not rest[1:].isdigit():
-                raise ValueError(f"Invalid port suffix in target host specification: {raw_host!r}")
+                raise _MigrationValueError(f"Invalid port suffix in target host specification: {raw_host!r}")
             parsed_port = int(rest[1:])
     elif _parse_ip_literal(raw_host) is not None:
         host_part = raw_host
@@ -327,22 +706,22 @@ def _parse_target_endpoint(target_host: str | None, target_port: int | None):
         host_part, port_str = raw_host.split(":", 1)
         host_part = host_part.strip()
         if not port_str.isdigit():
-            raise ValueError(f"Invalid port suffix in target host specification: {raw_host!r}")
+            raise _MigrationValueError(f"Invalid port suffix in target host specification: {raw_host!r}")
         parsed_port = int(port_str)
     elif ":" in raw_host:
-        raise ValueError(f"Ambiguous or invalid target host specification: {raw_host!r}")
+        raise _MigrationValueError(f"Ambiguous or invalid target host specification: {raw_host!r}")
     else:
         host_part = raw_host
 
     if not host_part:
-        raise ValueError("target_host cannot be empty")
+        raise _MigrationValueError("target_host cannot be empty")
     if parsed_port is not None and not (1 <= parsed_port <= 65535):
-        raise ValueError(f"Invalid port in target_host: {parsed_port}")
+        raise _MigrationValueError(f"Invalid port in target_host: {parsed_port}")
     if target_port is not None:
         if not (1 <= int(target_port) <= 65535):
-            raise ValueError(f"Invalid target_port: {target_port}")
+            raise _MigrationValueError(f"Invalid target_port: {target_port}")
         if parsed_port is not None and parsed_port != int(target_port):
-            raise ValueError(
+            raise _MigrationValueError(
                 f"Conflicting ports: target_host specifies {parsed_port}, "
                 f"target_port specifies {int(target_port)}"
             )
@@ -352,38 +731,246 @@ def _parse_target_endpoint(target_host: str | None, target_port: int | None):
     return host_part, effective_port
 
 
+def _parse_dsn_params(dsn: str) -> dict:
+    out = {
+        "host": "",
+        "hostaddr": "",
+        "port": "",
+        "sslmode": "",
+        "sslrootcert": "",
+        "options": "",
+    }
+    if not dsn:
+        return out
+    if _is_url_dsn(dsn):
+        parts = _split_validated_uri(dsn.strip())
+        auth_host, auth_port = _parse_uri_authority(parts.netloc)
+        authority_without_userinfo = bool(parts.netloc and "@" not in parts.netloc)
+        query_params = _parse_uri_query(
+            parts.query,
+            authority_without_userinfo=authority_without_userinfo,
+        )
+        qdict = {}
+        for k, v in query_params:
+            qdict[k] = v
+        out["host"] = (qdict.get("host") or "").strip() if "host" in qdict else auth_host
+        if "port" in qdict:
+            q_port = qdict["port"].strip()
+            out["port"] = _parse_conninfo_port(q_port) if q_port else ""
+        else:
+            out["port"] = auth_port
+        for key in ("hostaddr", "sslmode", "sslrootcert", "options"):
+            vals = [v.strip() for k, v in query_params if k == key]
+            if vals:
+                out[key] = vals[-1]
+        return out
+    try:
+        kv = dict(_parse_kv_conninfo(dsn))
+        for key in out:
+            if key in kv:
+                out[key] = str(kv.get(key) or "").strip()
+    except Exception:
+        pass
+    return out
+
+
+def _extract_endpoint_option(options_str: str) -> str:
+    """Extract and validate any Neon endpoint option across all Postgres options syntaxes."""
+    text = (options_str or "").strip()
+    if not text:
+        return ""
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise _MigrationRuntimeError("Malformed PostgreSQL connection options string") from None
+
+    found = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        tok_lower = tok.lower()
+        if tok_lower == "--endpoint":
+            raise _MigrationRuntimeError("Malformed Neon --endpoint option (expected --endpoint=<id>)")
+        if tok_lower == "-c":
+            if idx + 1 >= len(tokens):
+                raise _MigrationRuntimeError("Malformed PostgreSQL connection options: dangling -c flag")
+            nxt = tokens[idx + 1]
+            nxt_lower = nxt.lower()
+            if nxt_lower == "endpoint":
+                raise _MigrationRuntimeError("Malformed Neon -c endpoint option (expected -c endpoint=<id>)")
+            if nxt_lower.startswith("endpoint="):
+                found.append(nxt.split("=", 1)[1])
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if tok_lower.startswith("-c"):
+            rest = tok[2:].lstrip()
+            if rest.lower().startswith("endpoint="):
+                found.append(rest.split("=", 1)[1])
+            elif rest.lower() == "endpoint":
+                raise _MigrationRuntimeError("Malformed Neon -cendpoint option (expected -cendpoint=<id>)")
+        elif tok_lower.startswith("--endpoint="):
+            found.append(tok.split("=", 1)[1])
+        elif tok_lower.startswith("endpoint="):
+            found.append(tok.split("=", 1)[1])
+        idx += 1
+
+    # Regex check only as fallback when shlex yields no direct matches.
+    if not found:
+        raw_matches = [m.strip("'\"") for m in _OPTIONS_ENDPOINT_RE.findall(text)]
+        found.extend(raw_matches)
+
+    if not found:
+        return ""
+
+    normalized_vals = set()
+    for raw_val in found:
+        val = raw_val.strip().lower()
+        if not val:
+            raise _MigrationRuntimeError("Empty Neon endpoint option in connection parameters")
+        if not _ENDPOINT_VALUE_RE.match(val):
+            raise _MigrationRuntimeError("Malformed Neon endpoint option")
+        normalized_vals.add(val)
+
+    if len(normalized_vals) > 1:
+        raise _MigrationRuntimeError(
+            f"Ambiguous Neon endpoint options in connection parameters: {sorted(normalized_vals)!r}"
+        )
+    return next(iter(normalized_vals))
+
+
+def _parse_neon_endpoint_host(hostname: str) -> dict:
+    normalized = (hostname or "").strip().rstrip(".").lower()
+    if not normalized:
+        return {"is_neon": False, "is_pooled": False, "endpoint_id": None}
+    labels = normalized.split(".")
+    is_neon = normalized == "neon.tech" or normalized.endswith(".neon.tech")
+    first = labels[0] if labels else ""
+    is_pooled = is_neon and (first.endswith("-pooler") or "pooler" in labels[1:])
+    endpoint_id = None
+    if is_neon and first:
+        candidate = first[:-len("-pooler")] if first.endswith("-pooler") else first
+        if _NEON_ENDPOINT_RE.match(candidate):
+            endpoint_id = candidate
+    return {
+        "is_neon": is_neon,
+        "is_pooled": is_pooled,
+        "endpoint_id": endpoint_id,
+    }
+
+
 def _extract_conn_endpoint(conn, secure_dsn: str) -> dict:
+    dsn_parsed = _parse_dsn_params(secure_dsn)
     host = ""
     hostaddr = ""
     port = ""
+    sslmode = ""
+    sslrootcert = ""
+    options = ""
+
+    params = {}
     getter = getattr(conn, "get_dsn_parameters", None)
     if callable(getter):
         try:
             params = getter() or {}
-            host = str(params.get("host") or "").strip()
-            hostaddr = str(params.get("hostaddr") or "").strip()
-            port = str(params.get("port") or "").strip()
         except Exception:
-            pass
+            params = {}
+    info = getattr(conn, "info", None)
+    if not params and info is not None:
+        raw_info_params = getattr(info, "dsn_parameters", None)
+        if isinstance(raw_info_params, dict):
+            params = raw_info_params
+
+    if isinstance(params, dict) and params:
+        host = str(params.get("host") or "").strip()
+        hostaddr = str(params.get("hostaddr") or "").strip()
+        port = str(params.get("port") or "").strip()
+        sslmode = str(params.get("sslmode") or "").strip().lower()
+        sslrootcert = str(params.get("sslrootcert") or "").strip()
+        options = str(params.get("options") or "").strip()
+
     if not host and not hostaddr:
-        if _is_url_dsn(secure_dsn):
-            parts = urlsplit(secure_dsn)
-            qs = parse_qs(parts.query, keep_blank_values=True)
-            q_host = [h.strip() for h in qs.get("host", []) if h.strip()]
-            q_hostaddr = [h.strip() for h in qs.get("hostaddr", []) if h.strip()]
-            q_port = [p.strip() for p in qs.get("port", []) if p.strip()]
-            host = (q_host[-1] if q_host else (parts.hostname or "")).strip()
-            hostaddr = (q_hostaddr[-1] if q_hostaddr else "").strip()
-            port = (q_port[-1] if q_port else (str(parts.port) if parts.port else "")).strip()
-        else:
+        host = dsn_parsed["host"]
+        hostaddr = dsn_parsed["hostaddr"]
+        port = port or dsn_parsed["port"]
+    else:
+        if not hostaddr:
+            hostaddr = dsn_parsed["hostaddr"]
+        if not port:
+            port = dsn_parsed["port"]
+
+    dsn_sslmode = dsn_parsed["sslmode"].lower()
+    if not sslmode:
+        sslmode = dsn_sslmode
+    if not sslrootcert:
+        sslrootcert = dsn_parsed["sslrootcert"]
+    if not options:
+        options = dsn_parsed["options"]
+    if not options and info is not None:
+        raw_opt = getattr(info, "options", None)
+        if isinstance(raw_opt, str) and raw_opt.strip():
+            options = raw_opt.strip()
+
+    ssl_in_use = None
+    ssl_protocol = None
+    if info is not None:
+        raw_ssl = getattr(info, "ssl_in_use", None)
+        if isinstance(raw_ssl, bool):
+            ssl_in_use = raw_ssl
+        attr_fn = getattr(info, "ssl_attribute", None)
+        if callable(attr_fn):
             try:
-                kv = dict(_parse_kv_conninfo(secure_dsn))
-                host = str(kv.get("host") or "").strip()
-                hostaddr = str(kv.get("hostaddr") or "").strip()
-                port = str(kv.get("port") or "").strip()
+                proto = attr_fn("protocol")
+                if isinstance(proto, str) and proto.strip():
+                    ssl_protocol = proto.strip()
             except Exception:
                 pass
-    return {"host": host, "hostaddr": hostaddr, "port": port}
+
+    return {
+        "host": host,
+        "hostaddr": hostaddr,
+        "port": port,
+        "sslmode": sslmode,
+        "dsn_sslmode": dsn_sslmode,
+        "sslrootcert": sslrootcert,
+        "options": options,
+        "ssl_in_use": ssl_in_use,
+        "ssl_protocol": ssl_protocol,
+    }
+
+
+def _extract_socket_peer(conn):
+    fileno_fn = getattr(conn, "fileno", None)
+    if not callable(fileno_fn):
+        return None
+    try:
+        fd = fileno_fn()
+    except Exception:
+        return None
+    if isinstance(fd, bool) or not isinstance(fd, int) or fd < 0:
+        return None
+    for family in (socket.AF_INET6, socket.AF_INET):
+        try:
+            with socket.fromfd(fd, family, socket.SOCK_STREAM) as sock:
+                peer = sock.getpeername()
+        except OSError:
+            continue
+        if isinstance(peer, tuple) and len(peer) >= 2:
+            return str(peer[0]), int(peer[1])
+        return None
+    return None
+
+
+def _is_tls_protocol_acceptable(protocol: str | None) -> bool:
+    if not protocol:
+        return False
+    match = _TLS_VERSION_RE.match(protocol.strip())
+    if not match:
+        return False
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    return (major, minor) >= MIN_PROXIED_TLS_VERSION
 
 
 def _default_resolve_host_ips(hostname: str) -> set:
@@ -398,6 +985,298 @@ def _default_resolve_host_ips(hostname: str) -> set:
     return ips
 
 
+def _resolve_host_ips_checked(resolver, expected_host: str) -> set:
+    try:
+        resolved_ips = resolver(expected_host.rstrip("."))
+    except OSError as exc:
+        raise _MigrationRuntimeError(
+            f"Target server identity unavailable: failed resolving expected host {expected_host!r} ({type(exc).__name__})"
+        ) from exc
+    if not resolved_ips:
+        raise _MigrationRuntimeError(
+            f"Target server identity unavailable: no addresses resolved for {expected_host!r}"
+        )
+    return resolved_ips
+
+
+def _verify_unix_socket_identity(
+    state: dict,
+    conn_endpoint: dict,
+    expected_host: str,
+    expected_port: int | None,
+    cur=None,
+) -> dict:
+    server_addr_raw = state.get("server_addr")
+    server_port_raw = state.get("server_port")
+    if server_addr_raw is not None or server_port_raw is not None:
+        raise _MigrationRuntimeError(
+            "Target server identity mismatch: expected Unix socket directory "
+            f"{expected_host!r}, but connection uses TCP {server_addr_raw}:{server_port_raw}"
+        )
+    raw_dirs = (state.get("unix_socket_directories") or "").strip()
+    if not raw_dirs and cur is not None:
+        try:
+            cur.execute("SELECT pg_catalog.current_setting('unix_socket_directories', true)")
+            row = cur.fetchone()
+            raw_dirs = (row[0] or "").strip() if row else ""
+        except Exception as exc:
+            raise _MigrationRuntimeError(
+                f"Target server Unix socket identity unavailable ({type(exc).__name__})"
+            ) from exc
+    if not raw_dirs:
+        raise _MigrationRuntimeError("Target server Unix socket identity unavailable (unix_socket_directories empty)")
+    expected_real = os.path.realpath(expected_host)
+    actual_dirs = [os.path.realpath(d.strip()) for d in raw_dirs.split(",") if d.strip()]
+    if expected_real not in actual_dirs:
+        raise _MigrationRuntimeError(
+            f"Target server socket mismatch: connected server unix_socket_directories={actual_dirs!r}, "
+            f"expected {expected_real!r}"
+        )
+    conn_host = (conn_endpoint.get("host") or "").strip()
+    conn_port = (conn_endpoint.get("port") or "").strip()
+    if not conn_host or not (conn_host.startswith("/") or conn_host.startswith(".")):
+        raise _MigrationRuntimeError("Target client connection host unavailable or not a Unix socket path")
+    if os.path.realpath(conn_host) != expected_real:
+        raise _MigrationRuntimeError(
+            f"Client connection socket mismatch: connected host={conn_host!r}, expected {expected_host!r}"
+        )
+    setting_port = state.get("setting_port")
+    if not setting_port or not str(setting_port).strip().isdigit():
+        raise _MigrationRuntimeError("Target server port identity unavailable")
+    actual_port = int(str(setting_port).strip())
+    if expected_port is not None and actual_port != expected_port:
+        raise _MigrationRuntimeError(
+            f"Target server port mismatch: connected server port={actual_port}, expected {expected_port}"
+        )
+    if conn_port and conn_port.isdigit() and int(conn_port) != actual_port:
+        raise _MigrationRuntimeError(
+            f"Client/server port mismatch: client port={conn_port}, server port={actual_port}"
+        )
+    return {
+        "transport": "unix",
+        "server_host": expected_real,
+        "server_port": actual_port,
+    }
+
+
+def _verify_tcp_ports(
+    *,
+    expected_port: int | None,
+    observed_port: int,
+    conn_port: str,
+    target_label: str,
+    mismatch_label: str,
+) -> None:
+    if expected_port is not None and observed_port != expected_port:
+        raise _MigrationRuntimeError(
+            f"{target_label}: connected {target_label.lower().split()[1]} port={observed_port}, "
+            f"expected {expected_port}"
+        )
+    if conn_port and conn_port.isdigit() and int(conn_port) != observed_port:
+        raise _MigrationRuntimeError(
+            f"{mismatch_label}: configured port={conn_port}, observed port={observed_port}"
+        )
+
+
+def _verify_conn_hostname(conn_host: str, expected_host: str) -> None:
+    if not conn_host or conn_host.startswith("/") or conn_host.startswith(".") or "," in conn_host:
+        raise _MigrationRuntimeError(
+            f"Target host mismatch: expected hostname {expected_host!r}, "
+            f"client connected to {conn_host or '<empty>'!r}"
+        )
+    if conn_host.rstrip(".").lower() != expected_host.rstrip(".").lower():
+        raise _MigrationRuntimeError(
+            f"Target host mismatch: connected host={conn_host!r}, expected {expected_host!r}"
+        )
+
+
+def _verify_proxied_tls_identity(
+    conn_endpoint: dict,
+    *,
+    actual_ip,
+    actual_port: int,
+    expected_host: str,
+    expected_port: int | None,
+    expected_neon: dict,
+    conn_neon: dict,
+    options_endpoint: str,
+    conn,
+    resolver,
+    peer_getter,
+    peer_fn,
+) -> dict:
+    """Verify proxied endpoints (link-local server addr) via verify-full TLS + socket peer."""
+    expected_ip = _parse_ip_literal(expected_host)
+    if expected_ip is not None:
+        raise _MigrationRuntimeError(
+            f"Target server IP mismatch: connected server inet_server_addr={str(actual_ip)!r} "
+            f"is a proxy link-local address and cannot satisfy IP-literal target {str(expected_ip)!r}"
+        )
+    conn_host = (conn_endpoint.get("host") or "").strip()
+    conn_hostaddr = (conn_endpoint.get("hostaddr") or "").strip()
+    conn_port = (conn_endpoint.get("port") or "").strip()
+    _verify_conn_hostname(conn_host, expected_host)
+    if conn_hostaddr:
+        raise _MigrationRuntimeError(
+            "Client hostaddr override is forbidden for proxied TLS host verification"
+        )
+    if expected_neon["is_neon"] and not expected_neon["endpoint_id"] and not options_endpoint:
+        raise _MigrationRuntimeError(
+            f"Ambiguous Neon endpoint identity for {expected_host!r}: "
+            "expected an ep-<id> host or explicit options endpoint=<id>"
+        )
+
+    effective_sslmode = (conn_endpoint.get("sslmode") or "").strip().lower()
+    dsn_sslmode = (conn_endpoint.get("dsn_sslmode") or "").strip().lower()
+    if effective_sslmode != "verify-full" or (dsn_sslmode and dsn_sslmode != "verify-full"):
+        reported = effective_sslmode or dsn_sslmode or "none"
+        raise _MigrationRuntimeError(
+            f"Proxy-reported link-local server address {str(actual_ip)!r} requires "
+            f"sslmode='verify-full' TLS identity verification (got sslmode={reported!r})"
+        )
+    if conn_endpoint.get("ssl_in_use") is not True:
+        raise _MigrationRuntimeError(
+            f"Proxy-reported link-local server address {str(actual_ip)!r} requires "
+            "an active verified TLS session (libpq ssl_in_use is false/unavailable)"
+        )
+    ssl_protocol = conn_endpoint.get("ssl_protocol")
+    if not _is_tls_protocol_acceptable(ssl_protocol):
+        raise _MigrationRuntimeError(
+            f"Proxied TLS protocol {ssl_protocol!r} is missing or below TLSv1.2"
+        )
+
+    peer_info = peer_getter(conn) if conn is not None or peer_fn is not None else None
+    if not peer_info:
+        raise _MigrationRuntimeError(
+            "Client TCP socket peer address unavailable for proxied TLS verification"
+        )
+    peer_ip = _parse_ip_literal(str(peer_info[0]))
+    peer_port = int(peer_info[1])
+    if (
+        peer_ip is None
+        or peer_ip.is_link_local
+        or peer_ip.is_unspecified
+        or peer_ip.is_multicast
+    ):
+        raise _MigrationRuntimeError(
+            f"Invalid client TCP socket peer address {peer_info[0]!r} for proxied connection"
+        )
+    _verify_tcp_ports(
+        expected_port=expected_port,
+        observed_port=peer_port,
+        conn_port=conn_port,
+        target_label="Target proxy port mismatch",
+        mismatch_label="Client/proxy port mismatch",
+    )
+
+    normalized_host = expected_host.rstrip(".")
+    resolved_ips = _resolve_host_ips_checked(resolver, expected_host)
+    if peer_ip not in resolved_ips:
+        raise _MigrationRuntimeError(
+            f"Client socket peer IP mismatch: connected peer={str(peer_ip)!r} "
+            f"does not match resolved addresses for {expected_host!r}"
+        )
+
+    return {
+        "transport": "tls_proxy",
+        "server_host": normalized_host,
+        "peer_addr": str(peer_ip),
+        "peer_port": peer_port,
+        "proxy_internal_server_addr": str(actual_ip),
+        "proxy_internal_server_port": actual_port,
+        "sslmode": "verify-full",
+        "tls_protocol": ssl_protocol,
+        "neon_endpoint_id": options_endpoint or expected_neon["endpoint_id"],
+        "neon_pooled": bool(
+            expected_neon["is_pooled"]
+            or conn_neon["is_pooled"]
+            or options_endpoint.endswith("-pooler")
+        ),
+    }
+
+
+def _verify_direct_tcp_identity(
+    conn_endpoint: dict,
+    *,
+    actual_ip,
+    actual_port: int,
+    expected_host: str,
+    expected_port: int | None,
+    conn,
+    resolver,
+    peer_getter,
+    peer_fn,
+) -> dict:
+    """Verify ordinary non-proxied TCP PostgreSQL identity."""
+    conn_host = (conn_endpoint.get("host") or "").strip()
+    conn_hostaddr = (conn_endpoint.get("hostaddr") or "").strip()
+    conn_port = (conn_endpoint.get("port") or "").strip()
+
+    _verify_tcp_ports(
+        expected_port=expected_port,
+        observed_port=actual_port,
+        conn_port=conn_port,
+        target_label="Target server port mismatch",
+        mismatch_label="Client/server port mismatch",
+    )
+
+    effective_conn_peer = conn_hostaddr or conn_host
+    if not effective_conn_peer:
+        raise _MigrationRuntimeError("Client connection host identity unavailable")
+
+    expected_ip = _parse_ip_literal(expected_host)
+    if expected_ip is not None:
+        if actual_ip != expected_ip:
+            raise _MigrationRuntimeError(
+                f"Target server IP mismatch: connected server inet_server_addr={str(actual_ip)!r}, "
+                f"expected {str(expected_ip)!r}"
+            )
+        conn_ip = _parse_ip_literal(effective_conn_peer)
+        if conn_ip is not None:
+            if conn_ip != expected_ip:
+                raise _MigrationRuntimeError(
+                    f"Client connection IP mismatch: connected to {str(conn_ip)!r}, "
+                    f"expected {str(expected_ip)!r}"
+                )
+        else:
+            resolved_conn_ips = _resolve_host_ips_checked(resolver, effective_conn_peer)
+            if expected_ip not in resolved_conn_ips:
+                raise _MigrationRuntimeError(
+                    f"Client connection host {effective_conn_peer!r} does not resolve to {str(expected_ip)!r}"
+                )
+    else:
+        _verify_conn_hostname(conn_host, expected_host)
+        resolved_ips = _resolve_host_ips_checked(resolver, expected_host)
+        if actual_ip not in resolved_ips:
+            raise _MigrationRuntimeError(
+                f"Target server IP mismatch: connected server inet_server_addr={str(actual_ip)!r} "
+                f"does not match resolved addresses for {expected_host!r}"
+            )
+        if conn_hostaddr:
+            conn_addr_ip = _parse_ip_literal(conn_hostaddr)
+            if conn_addr_ip is None or conn_addr_ip != actual_ip:
+                raise _MigrationRuntimeError(
+                    f"Client hostaddr mismatch: hostaddr={conn_hostaddr!r}, server={str(actual_ip)!r}"
+                )
+
+    peer_info = peer_getter(conn) if conn is not None or peer_fn is not None else None
+    if peer_info is not None:
+        peer_ip = _parse_ip_literal(str(peer_info[0]))
+        peer_port = int(peer_info[1])
+        if peer_ip is None or peer_ip != actual_ip or peer_port != actual_port:
+            raise _MigrationRuntimeError(
+                f"Client TCP socket peer mismatch: socket connected to {peer_info[0]}:{peer_port}, "
+                f"server reported {str(actual_ip)}:{actual_port}"
+            )
+
+    return {
+        "transport": "tcp",
+        "server_host": expected_host,
+        "server_addr": str(actual_ip),
+        "server_port": actual_port,
+    }
+
+
 def _verify_target_identity(
     state: dict,
     conn_endpoint: dict,
@@ -406,177 +1285,119 @@ def _verify_target_identity(
     target_host: str | None,
     target_port: int | None,
     require_host: bool,
+    allow_pooled: bool = False,
+    conn=None,
+    cur=None,
     resolve_fn=None,
+    peer_fn=None,
 ) -> dict:
+    """Validate database, TLS, socket peer, and host identity before any DDL runs."""
     actual_db = state.get("database")
     if not actual_db:
-        raise RuntimeError("Target database identity unavailable from PostgreSQL server")
+        raise _MigrationRuntimeError("Target database identity unavailable from PostgreSQL server")
     if actual_db != target_database:
-        raise RuntimeError(
+        raise _MigrationRuntimeError(
             f"Target database mismatch: connected to {actual_db!r}, "
             f"expected {target_database!r}"
         )
 
     expected_host, expected_port = _parse_target_endpoint(target_host, target_port)
     if require_host and not expected_host:
-        raise RuntimeError("target_host is required for apply mode")
+        raise _MigrationRuntimeError("target_host is required for apply mode")
 
     server_addr_raw = state.get("server_addr")
     server_port_raw = state.get("server_port")
     transport = "tcp" if server_addr_raw is not None else "unix"
 
-    if expected_host:
-        resolver = resolve_fn or _default_resolve_host_ips
-        conn_host = (conn_endpoint.get("host") or "").strip()
-        conn_hostaddr = (conn_endpoint.get("hostaddr") or "").strip()
-        conn_port = (conn_endpoint.get("port") or "").strip()
-
-        if expected_host.startswith("/") or expected_host.startswith("."):
-            if server_addr_raw is not None or server_port_raw is not None:
-                raise RuntimeError(
-                    "Target server identity mismatch: expected Unix socket directory "
-                    f"{expected_host!r}, but connection uses TCP {server_addr_raw}:{server_port_raw}"
+    if not expected_host:
+        raw_port = server_port_raw if server_port_raw is not None else state.get("setting_port")
+        if expected_port is not None:
+            if raw_port is None or not str(raw_port).strip().isdigit():
+                raise _MigrationRuntimeError("Target server port identity unavailable")
+            if int(str(raw_port).strip()) != expected_port:
+                raise _MigrationRuntimeError(
+                    f"Target server port mismatch: connected server port={int(str(raw_port).strip())}, "
+                    f"expected {expected_port}"
                 )
-            raw_dirs = (state.get("unix_socket_directories") or "").strip()
-            if not raw_dirs:
-                raise RuntimeError("Target server Unix socket identity unavailable (unix_socket_directories empty)")
-            expected_real = os.path.realpath(expected_host)
-            actual_dirs = [os.path.realpath(d.strip()) for d in raw_dirs.split(",") if d.strip()]
-            if expected_real not in actual_dirs:
-                raise RuntimeError(
-                    f"Target server socket mismatch: connected server unix_socket_directories={actual_dirs!r}, "
-                    f"expected {expected_real!r}"
-                )
-            if not conn_host or not (conn_host.startswith("/") or conn_host.startswith(".")):
-                raise RuntimeError(
-                    "Target client connection host unavailable or not a Unix socket path"
-                )
-            if os.path.realpath(conn_host) != expected_real:
-                raise RuntimeError(
-                    f"Client connection socket mismatch: connected host={conn_host!r}, expected {expected_host!r}"
-                )
-            setting_port = state.get("setting_port")
-            if not setting_port or not str(setting_port).strip().isdigit():
-                raise RuntimeError("Target server port identity unavailable")
-            actual_port = int(str(setting_port).strip())
-            if expected_port is not None and actual_port != expected_port:
-                raise RuntimeError(
-                    f"Target server port mismatch: connected server port={actual_port}, expected {expected_port}"
-                )
-            if conn_port and conn_port.isdigit() and int(conn_port) != actual_port:
-                raise RuntimeError(
-                    f"Client/server port mismatch: client port={conn_port}, server port={actual_port}"
-                )
-            return {
-                "transport": "unix",
-                "server_host": expected_real,
-                "server_port": actual_port,
-            }
-
-        # TCP endpoint verification against both SQL inet_server_addr()/inet_server_port()
-        # and active libpq connection parameters.
-        if server_addr_raw is None or server_port_raw is None:
-            raise RuntimeError(
-                f"Target server TCP identity unavailable for expected host {expected_host!r} "
-                "(connected over Unix socket or inet_server_addr() unavailable)"
-            )
-        actual_ip = _parse_ip_literal(str(server_addr_raw))
-        if actual_ip is None:
-            raise RuntimeError(f"Unparseable server address from PostgreSQL: {server_addr_raw!r}")
-        actual_port = int(server_port_raw)
-
-        if expected_port is not None and actual_port != expected_port:
-            raise RuntimeError(
-                f"Target server port mismatch: connected server port={actual_port}, expected {expected_port}"
-            )
-        if conn_port and conn_port.isdigit() and int(conn_port) != actual_port:
-            raise RuntimeError(
-                f"Client/server port mismatch: client port={conn_port}, server port={actual_port}"
-            )
-
-        effective_conn_peer = conn_hostaddr or conn_host
-        if not effective_conn_peer:
-            raise RuntimeError("Client connection host identity unavailable")
-
-        expected_ip = _parse_ip_literal(expected_host)
-        if expected_ip is not None:
-            if actual_ip != expected_ip:
-                raise RuntimeError(
-                    f"Target server IP mismatch: connected server inet_server_addr={str(actual_ip)!r}, "
-                    f"expected {str(expected_ip)!r}"
-                )
-            conn_ip = _parse_ip_literal(effective_conn_peer)
-            if conn_ip is not None:
-                if conn_ip != expected_ip:
-                    raise RuntimeError(
-                        f"Client connection IP mismatch: connected to {str(conn_ip)!r}, "
-                        f"expected {str(expected_ip)!r}"
-                    )
-            else:
-                try:
-                    resolved_conn_ips = resolver(effective_conn_peer)
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"Failed to verify connected host {effective_conn_peer!r} against {str(expected_ip)!r}: {exc}"
-                    ) from exc
-                if expected_ip not in resolved_conn_ips:
-                    raise RuntimeError(
-                        f"Client connection host {effective_conn_peer!r} does not resolve to {str(expected_ip)!r}"
-                    )
-        else:
-            if not conn_host or conn_host.startswith("/") or conn_host.startswith("."):
-                raise RuntimeError(
-                    f"Target host mismatch: expected hostname {expected_host!r}, "
-                    f"client connected to {conn_host or '<empty>'!r}"
-                )
-            if conn_host.lower() != expected_host.lower():
-                raise RuntimeError(
-                    f"Target host mismatch: connected host={conn_host!r}, expected {expected_host!r}"
-                )
-            try:
-                resolved_ips = resolver(expected_host)
-            except OSError as exc:
-                raise RuntimeError(
-                    f"Target server identity unavailable: failed resolving expected host {expected_host!r}: {exc}"
-                ) from exc
-            if not resolved_ips:
-                raise RuntimeError(
-                    f"Target server identity unavailable: no addresses resolved for {expected_host!r}"
-                )
-            if actual_ip not in resolved_ips:
-                raise RuntimeError(
-                    f"Target server IP mismatch: connected server inet_server_addr={str(actual_ip)!r} "
-                    f"does not match resolved addresses for {expected_host!r}"
-                )
-            if conn_hostaddr:
-                conn_addr_ip = _parse_ip_literal(conn_hostaddr)
-                if conn_addr_ip is None or conn_addr_ip != actual_ip:
-                    raise RuntimeError(
-                        f"Client hostaddr mismatch: hostaddr={conn_hostaddr!r}, server={str(actual_ip)!r}"
-                    )
-
         return {
-            "transport": "tcp",
-            "server_host": expected_host,
-            "server_addr": str(actual_ip),
-            "server_port": actual_port,
+            "transport": transport,
+            "server_host": str(server_addr_raw) if server_addr_raw else (conn_endpoint.get("host") or "unix-socket"),
+            "server_port": int(str(raw_port).strip()) if raw_port is not None and str(raw_port).strip().isdigit() else None,
         }
 
-    # Optional port-only check during --verify-only without --target-host
-    raw_port = server_port_raw if server_port_raw is not None else state.get("setting_port")
-    if expected_port is not None:
-        if raw_port is None or not str(raw_port).strip().isdigit():
-            raise RuntimeError("Target server port identity unavailable")
-        if int(str(raw_port).strip()) != expected_port:
-            raise RuntimeError(
-                f"Target server port mismatch: connected server port={int(str(raw_port).strip())}, "
-                f"expected {expected_port}"
-            )
-    return {
-        "transport": transport,
-        "server_host": str(server_addr_raw) if server_addr_raw else (conn_endpoint.get("host") or "unix-socket"),
-        "server_port": int(str(raw_port).strip()) if raw_port is not None and str(raw_port).strip().isdigit() else None,
-    }
+    if expected_host.startswith("/") or expected_host.startswith("."):
+        return _verify_unix_socket_identity(state, conn_endpoint, expected_host, expected_port, cur=cur)
+
+    resolver = resolve_fn or _default_resolve_host_ips
+    peer_getter = peer_fn or _extract_socket_peer
+    conn_host = (conn_endpoint.get("host") or "").strip()
+
+    expected_neon = _parse_neon_endpoint_host(expected_host)
+    conn_neon = _parse_neon_endpoint_host(conn_host)
+    if not allow_pooled and (expected_neon["is_pooled"] or conn_neon["is_pooled"]):
+        raise _MigrationRuntimeError(
+            "Neon pooled endpoint (-pooler) is not supported for --apply DDL migrations "
+            "(PgBouncer transaction pooling breaks CREATE INDEX CONCURRENTLY, session advisory locks, "
+            "and SET timeouts); use the direct non-pooled Neon endpoint."
+        )
+
+    options_endpoint = _extract_endpoint_option(conn_endpoint.get("options") or "")
+    if options_endpoint and expected_neon["is_neon"] and not _NEON_ENDPOINT_RE.match(options_endpoint):
+        raise _MigrationRuntimeError(
+            f"Malformed Neon endpoint option {options_endpoint!r}: expected ep-<id>"
+        )
+    if options_endpoint and expected_neon["endpoint_id"] and options_endpoint != expected_neon["endpoint_id"]:
+        raise _MigrationRuntimeError(
+            f"Neon endpoint option mismatch: options specifies {options_endpoint!r}, "
+            f"expected {expected_neon['endpoint_id']!r} from {expected_host!r}"
+        )
+    if options_endpoint and not expected_neon["is_neon"] and options_endpoint != expected_host.rstrip(".").lower():
+        raise _MigrationRuntimeError(
+            f"Unexpected Neon endpoint option {options_endpoint!r} for non-Neon host {expected_host!r}"
+        )
+    if not allow_pooled and options_endpoint.endswith("-pooler"):
+        raise _MigrationRuntimeError(
+            "Neon pooled endpoint option is not supported for --apply DDL migrations; "
+            "use the direct Neon endpoint."
+        )
+
+    if server_addr_raw is None or server_port_raw is None:
+        raise _MigrationRuntimeError(
+            f"Target server TCP identity unavailable for expected host {expected_host!r} "
+            "(connected over Unix socket or inet_server_addr() unavailable)"
+        )
+    actual_ip = _parse_ip_literal(str(server_addr_raw))
+    if actual_ip is None:
+        raise _MigrationRuntimeError(f"Unparseable server address from PostgreSQL: {server_addr_raw!r}")
+    actual_port = int(server_port_raw)
+
+    if actual_ip.is_link_local:
+        return _verify_proxied_tls_identity(
+            conn_endpoint,
+            actual_ip=actual_ip,
+            actual_port=actual_port,
+            expected_host=expected_host,
+            expected_port=expected_port,
+            expected_neon=expected_neon,
+            conn_neon=conn_neon,
+            options_endpoint=options_endpoint,
+            conn=conn,
+            resolver=resolver,
+            peer_getter=peer_getter,
+            peer_fn=peer_fn,
+        )
+
+    return _verify_direct_tcp_identity(
+        conn_endpoint,
+        actual_ip=actual_ip,
+        actual_port=actual_port,
+        expected_host=expected_host,
+        expected_port=expected_port,
+        conn=conn,
+        resolver=resolver,
+        peer_getter=peer_getter,
+        peer_fn=peer_fn,
+    )
 
 
 def run_migration(
@@ -591,21 +1412,22 @@ def run_migration(
     statement_timeout_ms: int = 0,
     connect_fn=None,
     resolve_fn=None,
+    peer_fn=None,
 ) -> dict:
     """Inspect or apply the concurrent idx_posts_geo migration safely.
 
     Never wraps ``CREATE INDEX CONCURRENTLY`` in a transaction block. Validates
     ``current_database() == target_database`` and independently verifies the
-    connected PostgreSQL server endpoint (host/IP/socket and port) against
-    ``target_host`` before any DDL, and verifies ``pg_index.indisvalid`` after
-    completion.
+    connected PostgreSQL server endpoint (host/IP/socket, TLS verify-full for
+    proxied links, client socket peer, and port) against ``target_host`` before
+    any DDL, and verifies ``pg_index.indisvalid`` after completion.
     """
     if not target_database or not target_database.strip():
-        raise ValueError("target_database is required")
+        raise _MigrationValueError("target_database is required")
     if apply and not confirm_apply:
-        raise ValueError("confirm_apply=True is required when apply=True")
+        raise _MigrationValueError("confirm_apply=True is required when apply=True")
     if apply and (not target_host or not target_host.strip()):
-        raise ValueError("target_host is required when apply=True")
+        raise _MigrationValueError("target_host is required when apply=True")
 
     secure_dsn = enforce_secure_postgres_dsn(dsn)
     connector = connect_fn or _connect_postgres
@@ -627,10 +1449,14 @@ def run_migration(
                 target_host=target_host,
                 target_port=target_port,
                 require_host=bool(apply),
+                allow_pooled=not bool(apply),
+                conn=conn,
+                cur=cur,
                 resolve_fn=resolve_fn,
+                peer_fn=peer_fn,
             )
             if not state["has_posts_table"]:
-                raise RuntimeError(
+                raise _MigrationRuntimeError(
                     f"Required table 'posts' does not exist in schema {state['schema']!r}"
                 )
 
@@ -665,7 +1491,7 @@ def run_migration(
             # Prevent two operators/runs from colliding on concurrent index DDL.
             cur.execute("SELECT pg_try_advisory_lock(%s)", (INDEX_LOCK_KEY,))
             if not bool(cur.fetchone()[0]):
-                raise RuntimeError(
+                raise _MigrationRuntimeError(
                     f"Another migration already holds advisory lock {INDEX_LOCK_KEY}"
                 )
             advisory_locked = True
@@ -700,7 +1526,7 @@ def run_migration(
             final_state = _fetch_geo_state(cur)
             final_missing = [c for c in GEO_COLUMNS if c not in final_state["columns"]]
             if final_missing or final_state["index_valid"] is not True:
-                raise RuntimeError(
+                raise _MigrationRuntimeError(
                     f"Post-migration verification failed: missing_columns={final_missing}, "
                     f"index_valid={final_state['index_valid']!r}"
                 )
@@ -845,7 +1671,7 @@ def main(argv=None) -> int:
                 {
                     "ok": False,
                     "target": redact_dsn(dsn),
-                    "error": str(exc),
+                    "error": _sanitize_cli_error(exc),
                 },
                 sort_keys=True,
             ),

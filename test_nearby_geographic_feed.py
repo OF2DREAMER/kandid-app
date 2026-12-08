@@ -21,6 +21,7 @@ import glob
 import http.client
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import shutil
@@ -36,6 +37,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import patch
 
 _TEST_ENV = {
@@ -2885,6 +2887,867 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
             )
             shutil.rmtree(tcp_dir, ignore_errors=True)
+
+    @contextlib.contextmanager
+    def _temp_pg_cluster(self, *, ssl_cert=None, ssl_key=None):
+        initdb_bin, pg_ctl_bin = self._resolve_pg_binaries()
+        if not initdb_bin or not pg_ctl_bin:
+            raise unittest.SkipTest("initdb/pg_ctl required for PostgreSQL migration tests")
+        tmp_dir = tempfile.mkdtemp(prefix="kandid_mig_pg_")
+        pgdata = os.path.join(tmp_dir, "pgdata")
+        sock_dir = os.path.join(tmp_dir, "sock")
+        log_path = os.path.join(tmp_dir, "postgres.log")
+        os.makedirs(sock_dir, exist_ok=True)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        try:
+            subprocess.run(
+                [initdb_bin, "-D", pgdata, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--no-locale"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            )
+            if ssl_cert and ssl_key:
+                shutil.copy(ssl_key, os.path.join(pgdata, "server.key"))
+                shutil.copy(ssl_cert, os.path.join(pgdata, "server.crt"))
+                os.chmod(os.path.join(pgdata, "server.key"), 0o600)
+                with open(os.path.join(pgdata, "postgresql.conf"), "a", encoding="utf-8") as cfg:
+                    cfg.write("\nssl = on\nssl_cert_file = 'server.crt'\nssl_key_file = 'server.key'\n")
+            subprocess.run(
+                [pg_ctl_bin, "-D", pgdata, "-l", log_path, "-o", f"-k {sock_dir} -h 127.0.0.1 -p {port} -F", "-w", "start"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            )
+            yield tmp_dir, port
+        finally:
+            subprocess.run(
+                [pg_ctl_bin, "-D", pgdata, "-m", "immediate", "stop"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
+            )
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_09b_postgres_migration_neon_proxy_tls_and_identity_matrix(self):
+        mig, script_path = self._load_migration_module()
+        openssl_bin = shutil.which("openssl")
+        if not openssl_bin:
+            raise unittest.SkipTest("openssl required for TLS proxy identity verification")
+
+        # 1. DSN/TLS parser & rewriter matrix (spaces/%20 preservation, triple-slash, ?host=, multi-host, service, sslmode).
+        neon_host = "ep-icy-forest-123456.us-east-2.aws.neon.tech"
+        sys_dsn = mig.enforce_secure_postgres_dsn(
+            f"postgresql://app:p%40ss@{neon_host}/neondb?options=-c%20endpoint%3Dep-icy-forest-123456&sslrootcert=system"
+        )
+        self.assertIn("sslmode=verify-full", sys_dsn)
+        self.assertNotIn("sslmode=require", sys_dsn)
+        self.assertIn("options=-c%20endpoint%3Dep-icy-forest-123456", sys_dsn)
+        self.assertNotIn("+", sys_dsn)
+
+        plus_dsn = mig.enforce_secure_postgres_dsn(
+            f"postgresql://app:pw@{neon_host}/neondb?options=-c%20application_name%3Da%2Bb"
+        )
+        self.assertEqual(mig._parse_dsn_params(plus_dsn)["options"], "-c application_name=a+b")
+
+        triple_sys = mig.enforce_secure_postgres_dsn(
+            f"postgresql:///neondb?host={neon_host}&sslrootcert=system"
+        )
+        self.assertTrue(triple_sys.startswith("postgresql:///neondb?"), triple_sys)
+        self.assertIn("sslmode=verify-full", triple_sys)
+
+        qhost_override = mig.enforce_secure_postgres_dsn(
+            f"postgresql://app:pw@localhost/neondb?host={neon_host}&sslmode=disable"
+        )
+        self.assertIn("sslmode=require", qhost_override)
+        self.assertNotIn("sslmode=disable", qhost_override)
+
+        multihost_dsn = mig.enforce_secure_postgres_dsn(
+            f"postgresql://app:pw@127.0.0.1:5432,{neon_host}:5432/neondb?sslmode=disable"
+        )
+        self.assertIn("sslmode=require", multihost_dsn)
+        self.assertNotIn("sslmode=disable", multihost_dsn)
+
+        self.assertEqual(
+            mig.enforce_secure_postgres_dsn(f"postgresql://app:pw@{neon_host}/neondb?sslmode=verify-full&sslmode=disable"),
+            f"postgresql://app:pw@{neon_host}/neondb?sslmode=verify-full",
+        )
+        self.assertEqual(
+            mig.enforce_secure_postgres_dsn(f"postgresql://app:pw@{neon_host}/neondb?sslmode=disable&sslmode=prefer"),
+            f"postgresql://app:pw@{neon_host}/neondb?sslmode=require",
+        )
+        self.assertEqual(
+            mig.enforce_secure_postgres_dsn(f"host={neon_host} dbname=neondb options='-c endpoint=ep-icy' sslrootcert=system"),
+            f"host={neon_host} dbname=neondb options='-c endpoint=ep-icy' sslrootcert=system sslmode=verify-full",
+        )
+        # Preserve valid percent-encoded credentials, IPv6 zone IDs, %2F Unix socket authority, and query ?user=a@b.
+        valid_pct_creds = f"postgresql://app_user%2F1:s%23%2F%3F%40%25%3Apw@{neon_host}:5432/neondb?sslmode=verify-full"
+        self.assertEqual(mig.redact_dsn(valid_pct_creds), f"postgresql://{neon_host}:5432/neondb")
+        self.assertEqual(mig.enforce_secure_postgres_dsn(valid_pct_creds), valid_pct_creds)
+        self.assertEqual(
+            mig.redact_dsn(f"postgresql://app_user:secret_pw_123@[fe80::1%25en0]:5432/neondb"),
+            "postgresql://fe80::1%en0:5432/neondb",
+        )
+        pct_sock_dsn = f"postgresql://app_user:secret_pw_123@%2Fvar%2Frun%2Fpostgresql:5432/neondb"
+        self.assertEqual(mig.redact_dsn(pct_sock_dsn), "postgresql:///var/run/postgresql:5432/neondb")
+        self.assertEqual(mig.enforce_secure_postgres_dsn(pct_sock_dsn), pct_sock_dsn)
+        self.assertEqual(
+            mig.enforce_secure_postgres_dsn(f"postgresql://{neon_host}/neondb?user=alice@example.com"),
+            f"postgresql://{neon_host}/neondb?user=alice%40example.com&sslmode=require",
+        )
+        self.assertEqual(
+            mig.redact_dsn(f"postgresql://{neon_host}/neondb?user=alice@example.com"),
+            f"postgresql://{neon_host}/neondb",
+        )
+
+        # Reject service-only DSNs, invalid/empty sslmode, unbalanced conninfo quotes, bad ports, malformed schemes,
+        # bad percent-encoding, multi-@ authority, arbitrary KV options, and unencoded URI secrets.
+        malformed_secret_dsns = (
+            "postgresql://app_user:secret_pw_123#frag@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:12345#frag@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:secret_pw_123/slash@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:12345/slash@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:secret_pw_123?x=1@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:12345?x=1@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:12345?user=1@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:secret_pw_123%ZZ@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:secret_pw_123%2@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:secret_pw_123%@ep-icy.neon.tech/neondb",
+            "postgresql://app_user:secret_pw_123@ep-icy.neon.tech/neondb?options=-c%ZZ",
+            "postgresql://app_user:part1@secret_pw_123@ep-icy.neon.tech/neondb",
+            "postgresql://app_user@extra:secret_pw_123@ep-icy.neon.tech/neondb",
+            "postgresql:app_user:secret_pw_123@ep-icy.neon.tech/neondb?sslmode=disable",
+            "postgres:app_user:secret_pw_123@ep-icy.neon.tech/neondb?sslmode=disable",
+            "postgresql:/app_user:secret_pw_123@ep-icy.neon.tech/neondb",
+            "postgresql:////app_user:secret_pw_123@ep-icy.neon.tech/neondb",
+            "mysql://app_user:secret_pw_123@ep-icy.neon.tech/neondb",
+            f"postgresql://app_user:secret_pw_123@{neon_host}:abc/neondb",
+            f"postgresql://app_user:secret_pw_123@{neon_host}:0/neondb",
+            f"postgresql://app_user:secret_pw_123@{neon_host}:-1/neondb",
+            f"postgresql://app_user:secret_pw_123@{neon_host}:65536/neondb",
+            f"postgresql://app_user:secret_pw_123@{neon_host}:/neondb",
+            f"postgresql://app_user:secret_pw_123@{neon_host}/neondb?port=badport",
+            f"postgresql://app_user:secret_pw_123@{neon_host}/neondb?x=1",
+            "postgresql://app_user:secret_pw_123@[::1]:abc/neondb",
+            "postgresql://app_user:secret_pw_123@[::1]:0/neondb",
+            "postgresql://app_user:secret_pw_123@[::1]:-5/neondb",
+            "postgresql://app_user:secret_pw_123@[::1]:65536/neondb",
+            "postgresql://app_user:secret_pw_123@[127.0.0.1]/neondb",
+            "postgresql://app_user:secret_pw_123@[localhost]/neondb",
+            "postgresql://app_user:secret_pw_123@[%2Ftmp]/neondb",
+            "postgresql://app_user:secret_pw_123@evil%2Fhost/neondb",
+            "postgresql://app_user:secret_pw_123@localhost/neondb?sslmode=require@evil",
+        )
+        for bad_uri in malformed_secret_dsns:
+            with self.subTest(malformed_uri=bad_uri):
+                red = mig.redact_dsn(bad_uri)
+                self.assertEqual(red, "postgresql://<redacted>")
+                self.assertNotIn("secret_pw_123", red)
+                self.assertNotIn("12345", red)
+                self.assertNotIn("app_user", red)
+                with self.assertRaises(ValueError) as ctx:
+                    mig.enforce_secure_postgres_dsn(bad_uri)
+                self.assertNotIn("secret_pw_123", str(ctx.exception))
+                self.assertNotIn("12345", str(ctx.exception))
+                self.assertNotIn("app_user", str(ctx.exception))
+
+        # KV conninfo with non-numeric/out-of-range ports or unknown options/bare tokens must reject & redact cleanly.
+        for bad_kv in (
+            f"host={neon_host} port=abc password=secret_pw_123 dbname=neondb",
+            f"host={neon_host} port=0 password=secret_pw_123 dbname=neondb",
+            f"host={neon_host} port=70000 password=secret_pw_123 dbname=neondb",
+            f"host={neon_host} secret_pw_123=1 dbname=neondb",
+            f"host={neon_host} dbname=neondb secret_pw_123",
+        ):
+            self.assertEqual(mig.redact_dsn(bad_kv), "postgresql://<redacted>")
+            with self.assertRaises(ValueError) as ctx:
+                mig.enforce_secure_postgres_dsn(bad_kv)
+            self.assertNotIn("secret_pw_123", str(ctx.exception))
+
+        for bad_dsn in (
+            "service=kandid_neon dbname=neondb",
+            "postgresql:///neondb?service=kandid_neon",
+            f"postgresql://app:pw@{neon_host}/neondb?sslmode=bogus",
+            f"postgresql://app:pw@{neon_host}/neondb?sslmode=",
+            f"host='{neon_host} dbname=neondb",
+            f"postgresql://app:pw@{neon_host}/neondb?bareflag",
+        ):
+            with self.subTest(bad_dsn=bad_dsn):
+                with self.assertRaises(ValueError):
+                    mig.enforce_secure_postgres_dsn(bad_dsn)
+
+        # 2. Spin up real TLS-enabled PostgreSQL TCP server with SAN DNS:localhost only (no IP SAN)
+        #    so trusted CA + wrong hostname (@127.0.0.1) can be tested alongside wrong CA.
+        tls_prep = tempfile.mkdtemp(prefix="kandid_mig_certs_")
+        try:
+            cert_key = os.path.join(tls_prep, "server.key")
+            cert_crt = os.path.join(tls_prep, "server.crt")
+            wrong_key = os.path.join(tls_prep, "wrong.key")
+            wrong_crt = os.path.join(tls_prep, "wrong.crt")
+            for k, c, cn, san in (
+                (cert_key, cert_crt, "localhost", "subjectAltName=DNS:localhost"),
+                (wrong_key, wrong_crt, "wrong.invalid", "subjectAltName=DNS:wrong.invalid"),
+            ):
+                subprocess.run(
+                    [
+                        openssl_bin, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", k, "-out", c, "-days", "1",
+                        "-subj", f"/CN={cn}", "-addext", san,
+                    ],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+
+            with self._temp_pg_cluster(ssl_cert=cert_crt, ssl_key=cert_key) as (_tls_dir, tls_port):
+                su_dsn = f"postgresql://postgres@localhost:{tls_port}/postgres?sslmode=verify-full&sslrootcert={cert_crt}"
+                raw_su = server._create_raw_postgres_connection(su_dsn)
+                try:
+                    raw_su.autocommit = True
+                    with raw_su.cursor() as cur:
+                        cur.execute("CREATE DATABASE neondb")
+                        cur.execute("CREATE ROLE app_migrator LOGIN PASSWORD 'pw'")
+                        cur.execute('CREATE ROLE sock_migrator LOGIN PASSWORD \'pw\' IN ROLE pg_read_all_settings')
+                        cur.execute('CREATE ROLE "alice@example.com" LOGIN PASSWORD \'pw\'')
+                finally:
+                    raw_su.close()
+
+                neondb_su = f"postgresql://postgres@localhost:{tls_port}/neondb?sslmode=verify-full&sslrootcert={cert_crt}"
+                raw_nd = server._create_raw_postgres_connection(neondb_su)
+                try:
+                    raw_nd.autocommit = True
+                    with raw_nd.cursor() as cur:
+                        cur.execute(
+                            "CREATE TABLE posts ("
+                            "id TEXT PRIMARY KEY, "
+                            "location_coords TEXT DEFAULT '', "
+                            "location_lat DOUBLE PRECISION DEFAULT NULL, "
+                            "location_lon DOUBLE PRECISION DEFAULT NULL, "
+                            "location_accuracy DOUBLE PRECISION DEFAULT NULL, "
+                            "location_geo_status TEXT DEFAULT '')"
+                        )
+                        cur.execute("ALTER TABLE posts OWNER TO app_migrator")
+                        cur.execute("GRANT CREATE ON SCHEMA public TO app_migrator")
+                        cur.execute('GRANT SELECT ON posts TO sock_migrator, "alice@example.com"')
+                finally:
+                    raw_nd.close()
+
+                # A. Untrusted CA cert AND trusted-CA hostname mismatch (@127.0.0.1 vs DNS:localhost) fail verify-full.
+                with self.assertRaises(Exception):
+                    mig.run_migration(
+                        f"postgresql://app_migrator:pw@localhost:{tls_port}/neondb?sslmode=verify-full&sslrootcert={wrong_crt}",
+                        target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                    )
+                with self.assertRaises(Exception):
+                    mig.run_migration(
+                        f"postgresql://app_migrator:pw@127.0.0.1:{tls_port}/neondb?sslmode=verify-full&sslrootcert={cert_crt}",
+                        target_database="neondb", target_host="127.0.0.1", target_port=tls_port, apply=False,
+                    )
+
+                class _ProxyServerAddrCursor:
+                    def __init__(self, inner):
+                        self._inner = inner
+                        self._last_sql = ""
+                    def execute(self, sql, params=None):
+                        self._last_sql = str(sql)
+                        return self._inner.execute(sql, params)
+                    def fetchone(self):
+                        row = self._inner.fetchone()
+                        if row and "inet_server_addr" in self._last_sql:
+                            return (row[0], row[1], "169.254.254.254", 5432, row[4], row[5])
+                        return row
+                    def fetchall(self):
+                        return self._inner.fetchall()
+                    def close(self):
+                        return self._inner.close()
+
+                class _ProxyServerAddrConn:
+                    def __init__(self, real_conn):
+                        self._real = real_conn
+                        self.info = real_conn.info
+                    @property
+                    def autocommit(self):
+                        return self._real.autocommit
+                    @autocommit.setter
+                    def autocommit(self, val):
+                        self._real.autocommit = val
+                    def fileno(self):
+                        return self._real.fileno()
+                    def get_dsn_parameters(self):
+                        return self._real.get_dsn_parameters()
+                    def cursor(self):
+                        return _ProxyServerAddrCursor(self._real.cursor())
+                    def close(self):
+                        return self._real.close()
+
+                # B. Real libpq env override checks (PGSSLMODE, PGHOSTADDR, PGOPTIONS, PGHOST).
+                clean_pg_env = {k: os.environ.get(k) for k in ("PGSSLMODE", "PGHOSTADDR", "PGOPTIONS", "PGHOST", "PGSERVICE")}
+                vf_dsn = f"postgresql://app_migrator:pw@localhost:{tls_port}/neondb?sslmode=verify-full&sslrootcert={cert_crt}"
+                try:
+                    os.environ["PGSSLMODE"] = "disable"
+                    # Without explicit sslmode=verify-full, PGSSLMODE=disable results in unencrypted local conn -> rejected by proxy guard.
+                    with self.assertRaisesRegex(RuntimeError, "verify-full"):
+                        mig.run_migration(
+                            f"postgresql://app_migrator:secret_pw_123@localhost:{tls_port}/neondb",
+                            target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                            connect_fn=lambda d: _ProxyServerAddrConn(server._create_raw_postgres_connection(d)),
+                            resolve_fn=lambda _h: {ipaddress.ip_address("127.0.0.1")},
+                        )
+                    # On remote DSNs, enforce_secure_postgres_dsn overrides PGSSLMODE=disable with sslmode=require -> still rejected on proxy.
+                    self.assertIn("sslmode=require", mig.enforce_secure_postgres_dsn(f"postgresql://u:pw@{neon_host}/neondb"))
+                    # PGSSLMODE=disable + explicit sslmode=verify-full preserves verify-full and overrides env.
+                    pre_res = mig.run_migration(
+                        vf_dsn, target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                        connect_fn=lambda d: _ProxyServerAddrConn(server._create_raw_postgres_connection(d)),
+                        resolve_fn=lambda _h: {ipaddress.ip_address("127.0.0.1")},
+                    )
+                    self.assertFalse(pre_res["ok"])
+                    self.assertEqual(pre_res["server"]["transport"], "tls_proxy")
+                    os.environ.pop("PGSSLMODE", None)
+
+                    # PGHOSTADDR set in environment is observed via libpq get_dsn_parameters() and rejected.
+                    os.environ["PGHOSTADDR"] = "127.0.0.1"
+                    with self.assertRaisesRegex(RuntimeError, "hostaddr override is forbidden"):
+                        mig.run_migration(
+                            vf_dsn, target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                            connect_fn=lambda d: _ProxyServerAddrConn(server._create_raw_postgres_connection(d)),
+                        )
+                    os.environ.pop("PGHOSTADDR", None)
+
+                    # PGOPTIONS="-capplication_name=audit" flows through real libpq get_dsn_parameters()["options"].
+                    os.environ["PGOPTIONS"] = "-capplication_name=audit"
+                    pgopt_seen = []
+                    def _capture_pgopt(d):
+                        c = _ProxyServerAddrConn(server._create_raw_postgres_connection(d))
+                        pgopt_seen.append(c.get_dsn_parameters().get("options", ""))
+                        return c
+                    ok_app_opt = mig.run_migration(
+                        vf_dsn, target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                        connect_fn=_capture_pgopt,
+                        resolve_fn=lambda _h: {ipaddress.ip_address("127.0.0.1")},
+                    )
+                    self.assertFalse(ok_app_opt["ok"])
+                    self.assertEqual(pgopt_seen, ["-capplication_name=audit"])
+                    os.environ.pop("PGOPTIONS", None)
+
+                    # PGSERVICE without explicit host fails closed; PGHOST=neon_host forces TLS on hostless DSNs.
+                    os.environ.pop("PGHOST", None)
+                    os.environ["PGSERVICE"] = "kandid_neon"
+                    with self.assertRaises(ValueError):
+                        mig.enforce_secure_postgres_dsn("dbname=neondb")
+                    os.environ.pop("PGSERVICE", None)
+                    os.environ["PGHOST"] = neon_host
+                    self.assertIn("sslmode=require", mig.enforce_secure_postgres_dsn("service=kandid_neon"))
+                    self.assertIn("sslmode=require", mig.enforce_secure_postgres_dsn("postgresql:///neondb"))
+                    os.environ.pop("PGHOST", None)
+                finally:
+                    for k, val in clean_pg_env.items():
+                        if val is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = val
+
+                # Reject sslmode=require and verify-ca when proxy reports 169.254.254.254, then succeed on verify-full.
+                with self.assertRaisesRegex(RuntimeError, "verify-full"):
+                    mig.run_migration(
+                        f"postgresql://app_migrator:pw@localhost:{tls_port}/neondb?sslmode=require",
+                        target_database="neondb", target_host="localhost", target_port=tls_port,
+                        apply=True, confirm_apply=True,
+                        connect_fn=lambda d: _ProxyServerAddrConn(server._create_raw_postgres_connection(d)),
+                    )
+                with self.assertRaisesRegex(RuntimeError, "verify-full"):
+                    mig.run_migration(
+                        f"postgresql://app_migrator:pw@localhost:{tls_port}/neondb?sslmode=verify-ca&sslrootcert={cert_crt}",
+                        target_database="neondb", target_host="localhost", target_port=tls_port,
+                        apply=True, confirm_apply=True,
+                        connect_fn=lambda d: _ProxyServerAddrConn(server._create_raw_postgres_connection(d)),
+                    )
+
+                apply_res = mig.run_migration(
+                    vf_dsn, target_database="neondb", target_host="localhost", target_port=tls_port,
+                    apply=True, confirm_apply=True,
+                    connect_fn=lambda d: _ProxyServerAddrConn(server._create_raw_postgres_connection(d)),
+                    resolve_fn=lambda _h: {ipaddress.ip_address("127.0.0.1")},
+                )
+                self.assertTrue(apply_res["ok"])
+                self.assertTrue(apply_res["index_valid"])
+                self.assertEqual(apply_res["actions"], ["created_index_concurrently:idx_posts_geo"])
+
+                # Real triple-slash URI entering needs_rewrite=True passed directly to real psycopg2.connect() + run_migration(verify-only).
+                raw_triple_rewrite = (
+                    f"postgresql:///neondb?host=localhost&port={tls_port}"
+                    f"&user=app_migrator&password=pw&sslrootcert={cert_crt}&sslmode=disable&sslmode=verify-full"
+                )
+                rewritten_triple = mig.enforce_secure_postgres_dsn(raw_triple_rewrite)
+                self.assertNotEqual(rewritten_triple, raw_triple_rewrite)
+                self.assertTrue(rewritten_triple.startswith("postgresql:///neondb?"), rewritten_triple)
+                self.assertTrue(rewritten_triple.endswith("sslmode=verify-full"))
+                import psycopg2 as _real_psycopg2
+                real_triple_conn = _real_psycopg2.connect(rewritten_triple)
+                try:
+                    self.assertTrue(real_triple_conn.info.ssl_in_use)
+                    real_params = real_triple_conn.get_dsn_parameters()
+                    self.assertEqual(real_params.get("sslmode"), "verify-full")
+                    self.assertEqual(real_params.get("host"), "localhost")
+                    with real_triple_conn.cursor() as tcur:
+                        tcur.execute("SELECT current_database(), host(inet_server_addr())")
+                        self.assertEqual(tcur.fetchone(), ("neondb", "127.0.0.1"))
+                finally:
+                    real_triple_conn.close()
+
+                # Certificate verification actually enforces cert_crt on the rewritten triple-slash DSN (wrong_crt fails).
+                bad_triple = mig.enforce_secure_postgres_dsn(
+                    f"postgresql:///neondb?host=localhost&port={tls_port}"
+                    f"&user=app_migrator&password=pw&sslrootcert={wrong_crt}&sslmode=disable&sslmode=verify-full"
+                )
+                with self.assertRaises(_real_psycopg2.OperationalError):
+                    _real_psycopg2.connect(bad_triple)
+
+                triple_res = mig.run_migration(
+                    raw_triple_rewrite,
+                    target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                    resolve_fn=lambda _h: {ipaddress.ip_address("127.0.0.1")},
+                )
+                self.assertTrue(triple_res["ok"])
+                self.assertEqual(triple_res["database"], "neondb")
+                self.assertEqual(triple_res["server"]["transport"], "tcp")
+                self.assertEqual(triple_res["server"]["server_addr"], "127.0.0.1")
+
+                # On local host=localhost, trailing sslmode=require yields require, which still fails closed on proxied 169.254.254.254.
+                with self.assertRaisesRegex(RuntimeError, "verify-full"):
+                    mig.run_migration(
+                        f"postgresql:///neondb?host=localhost&port={tls_port}&user=app_migrator&password=pw&sslrootcert={cert_crt}&sslmode=verify-full&sslmode=require",
+                        target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                        connect_fn=lambda d: _ProxyServerAddrConn(server._create_raw_postgres_connection(d)),
+                    )
+
+                # Real libpq behavior for ?sslmode=require&sslrootcert=system: must reject weak require with system CA.
+                req_sys_dsn = f"postgresql://app_migrator:pw@localhost:{tls_port}/neondb?sslmode=require&sslrootcert=system"
+                rewritten_req_sys = mig.enforce_secure_postgres_dsn(req_sys_dsn)
+                self.assertIn("sslmode=require", rewritten_req_sys)
+                with self.assertRaisesRegex(_real_psycopg2.OperationalError, "verify-full"):
+                    mig.run_migration(
+                        req_sys_dsn, target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                    )
+
+                direct_res = mig.run_migration(
+                    f"host=localhost port={tls_port} dbname=neondb user=app_migrator password=pw sslmode=verify-full sslrootcert={cert_crt}",
+                    target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                    resolve_fn=lambda _h: {ipaddress.ip_address("127.0.0.1")},
+                )
+                self.assertTrue(direct_res["ok"])
+                self.assertEqual(direct_res["server"]["transport"], "tcp")
+
+                # Real libpq coverage for valid %2F Unix socket URI authority and query ?user=alice@example.com.
+                tls_sock_dir = os.path.join(_tls_dir, "sock")
+                enc_sock_uri = (
+                    f"postgresql://app_migrator:secret_pw_123@{urllib.parse.quote(tls_sock_dir, safe='')}:{tls_port}/neondb"
+                )
+                self.assertEqual(mig.redact_dsn(enc_sock_uri), f"postgresql://{tls_sock_dir}:{tls_port}/neondb")
+                secured_sock_uri = mig.enforce_secure_postgres_dsn(enc_sock_uri)
+                sock_conn = _real_psycopg2.connect(secured_sock_uri)
+                try:
+                    with sock_conn.cursor() as scur:
+                        scur.execute("SELECT current_database(), inet_server_addr()")
+                        self.assertEqual(scur.fetchone(), ("neondb", None))
+                finally:
+                    sock_conn.close()
+                sock_res = mig.run_migration(
+                    f"postgresql://sock_migrator:secret_pw_123@{urllib.parse.quote(tls_sock_dir, safe='')}:{tls_port}/neondb",
+                    target_database="neondb", target_host=tls_sock_dir, target_port=tls_port, apply=False,
+                )
+                self.assertTrue(sock_res["ok"])
+                self.assertEqual(sock_res["server"]["transport"], "unix")
+                self.assertEqual(sock_res["server"]["server_host"], os.path.realpath(tls_sock_dir))
+
+                q_at_uri = (
+                    f"postgresql://localhost:{tls_port}/neondb"
+                    f"?user=alice@example.com&password=pw&sslrootcert={cert_crt}&sslmode=disable&sslmode=verify-full"
+                )
+                secured_q_at = mig.enforce_secure_postgres_dsn(q_at_uri)
+                self.assertNotEqual(secured_q_at, q_at_uri)
+                q_at_conn = _real_psycopg2.connect(secured_q_at)
+                try:
+                    self.assertTrue(q_at_conn.info.ssl_in_use)
+                    with q_at_conn.cursor() as qcur:
+                        qcur.execute("SELECT current_user, current_database()")
+                        self.assertEqual(qcur.fetchone(), ("alice@example.com", "neondb"))
+                finally:
+                    q_at_conn.close()
+                q_at_res = mig.run_migration(
+                    q_at_uri,
+                    target_database="neondb", target_host="localhost", target_port=tls_port, apply=False,
+                    resolve_fn=lambda _h: {ipaddress.ip_address("127.0.0.1")},
+                )
+                self.assertTrue(q_at_res["ok"])
+
+                # CLI subprocess secret redaction on success JSON (--verify-only) and failure JSON/stderr
+                # (malformed URIs, percent-escapes, multi-@, scheme missing //, unknown KV keys, real driver failures).
+                env_secret = dict(
+                    os.environ,
+                    TEST_TLS_CLI_DSN=f"postgresql://secret_user_123:secret_pw_123@localhost:{tls_port}/neondb?sslmode=verify-full&sslrootcert={cert_crt}",
+                    TEST_REAL_ROLE_FAIL_DSN=f"postgresql://secret_user_123:secret_pw_123@localhost:{tls_port}/neondb?sslmode=verify-full&sslrootcert={cert_crt}",
+                    TEST_REAL_REQ_SYS_DSN=f"postgresql://secret_user_123:secret_pw_123@localhost:{tls_port}/neondb?sslmode=require&sslrootcert=system",
+                    TEST_BAD_KV_DSN="host=ep-icy-forest-123456.us-east-2.aws.neon.tech password=secret_pw_123 dbname='unterminated",
+                    TEST_BAD_KV_OPT_DSN="host=ep-icy-forest-123456.us-east-2.aws.neon.tech secret_pw_123=1 dbname=neondb",
+                    TEST_POOLER_CLI_DSN=f"postgresql://secret_user_123:secret_pw_123@localhost:{tls_port}/neondb?sslmode=verify-full&sslrootcert={cert_crt}",
+                    TEST_BAD_HASH_DSN="postgresql://secret_user_123:secret_pw_123#frag@ep-icy.neon.tech/neondb",
+                    TEST_BAD_SLASH_DSN="postgresql://secret_user_123:secret_pw_123/slash@ep-icy.neon.tech/neondb",
+                    TEST_BAD_QMARK_DSN="postgresql://secret_user_123:secret_pw_123?x=1@ep-icy.neon.tech/neondb",
+                    TEST_BAD_PORT_DSN=f"postgresql://secret_user_123:secret_pw_123@{neon_host}:99999/neondb",
+                    TEST_BAD_PCT_HEX_DSN="postgresql://secret_user_123:secret_pw_123%ZZ@127.0.0.1:1/neondb?sslmode=require",
+                    TEST_BAD_PCT_TRUNC_DSN="postgresql://secret_user_123:secret_pw_123%2@127.0.0.1:1/neondb?sslmode=require",
+                    TEST_BAD_PCT_TRAIL_DSN="postgresql://secret_user_123:secret_pw_123%@127.0.0.1:1/neondb?sslmode=require",
+                    TEST_BAD_MULTI_AT_DSN="postgresql://secret_user_123:part1@secret_pw_123@127.0.0.1:1/neondb?sslmode=require",
+                    TEST_BAD_NO_SLASHES_DSN="postgresql:secret_user_123:secret_pw_123@127.0.0.1:1/neondb?sslmode=disable",
+                    TEST_BAD_POSTGRES_NO_SLASH_DSN="postgres:secret_user_123:secret_pw_123@127.0.0.1:1/neondb?sslmode=disable",
+                )
+                env_secret_valid = dict(
+                    env_secret,
+                    TEST_TLS_OK_DSN=f"postgresql://app_migrator:secret_pw_123@localhost:{tls_port}/neondb?sslmode=verify-full&sslrootcert={cert_crt}",
+                )
+                p_cli_ok = subprocess.run(
+                    [sys.executable, script_path, "--dsn-env", "TEST_TLS_OK_DSN", "--target-database", "neondb", "--target-host", "localhost", "--verify-only"],
+                    env=env_secret_valid, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_cli_ok.returncode, 0, p_cli_ok.stdout + p_cli_ok.stderr)
+                self.assertNotIn("secret_pw_123", p_cli_ok.stdout + p_cli_ok.stderr)
+                ok_json = json.loads(p_cli_ok.stdout)
+                self.assertTrue(ok_json["ok"])
+                self.assertEqual(ok_json["target"], f"postgresql://localhost:{tls_port}/neondb")
+
+                for env_key, args in (
+                    ("TEST_TLS_OK_DSN", ["--dsn-env", "TEST_TLS_OK_DSN", "--target-database", "wrong_db", "--target-host", "localhost", "--verify-only"]),
+                    ("TEST_REAL_ROLE_FAIL_DSN", ["--dsn-env", "TEST_REAL_ROLE_FAIL_DSN", "--target-database", "neondb", "--target-host", "localhost", "--verify-only"]),
+                    ("TEST_REAL_REQ_SYS_DSN", ["--dsn-env", "TEST_REAL_REQ_SYS_DSN", "--target-database", "neondb", "--target-host", "localhost", "--verify-only"]),
+                    ("TEST_BAD_KV_DSN", ["--dsn-env", "TEST_BAD_KV_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_KV_OPT_DSN", ["--dsn-env", "TEST_BAD_KV_OPT_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_POOLER_CLI_DSN", ["--dsn-env", "TEST_POOLER_CLI_DSN", "--target-database", "neondb", "--target-host", f"{neon_host.replace('.us-east', '-pooler.us-east')}", "--apply", "--confirm-apply"]),
+                    ("TEST_BAD_HASH_DSN", ["--dsn-env", "TEST_BAD_HASH_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_SLASH_DSN", ["--dsn-env", "TEST_BAD_SLASH_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_QMARK_DSN", ["--dsn-env", "TEST_BAD_QMARK_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_PORT_DSN", ["--dsn-env", "TEST_BAD_PORT_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_PCT_HEX_DSN", ["--dsn-env", "TEST_BAD_PCT_HEX_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_PCT_TRUNC_DSN", ["--dsn-env", "TEST_BAD_PCT_TRUNC_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_PCT_TRAIL_DSN", ["--dsn-env", "TEST_BAD_PCT_TRAIL_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_MULTI_AT_DSN", ["--dsn-env", "TEST_BAD_MULTI_AT_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_NO_SLASHES_DSN", ["--dsn-env", "TEST_BAD_NO_SLASHES_DSN", "--target-database", "neondb", "--verify-only"]),
+                    ("TEST_BAD_POSTGRES_NO_SLASH_DSN", ["--dsn-env", "TEST_BAD_POSTGRES_NO_SLASH_DSN", "--target-database", "neondb", "--verify-only"]),
+                ):
+                    with self.subTest(cli_failure=env_key):
+                        proc = subprocess.run(
+                            [sys.executable, script_path, *args],
+                            env=env_secret_valid, capture_output=True, text=True, check=False,
+                        )
+                        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                        combined = proc.stdout + proc.stderr
+                        self.assertNotIn("secret_pw_123", combined)
+                        self.assertNotIn("secret_user_123", combined)
+                        self.assertNotIn("Traceback", combined)
+                        err_json = json.loads(proc.stderr)
+                        self.assertFalse(err_json["ok"])
+                        self.assertTrue(err_json["error"])
+                        if env_key.startswith("TEST_BAD_"):
+                            self.assertEqual(err_json["target"], "postgresql://<redacted>")
+
+                # External/unexpected exception messages (e.g. raw psycopg2/OSError containing secrets) must never reach CLI stderr.
+                for sim_exc in (
+                    RuntimeError("FATAL: password authentication failed for user secret_user_123 password=secret_pw_123"),
+                    OSError("could not connect: postgresql://secret_user_123:secret_pw_123@ep-icy.neon.tech/neondb"),
+                ):
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with patch.dict(os.environ, {"TEST_SIM_EXC_DSN": f"postgresql://secret_user_123:secret_pw_123@localhost:{tls_port}/neondb?sslmode=verify-full&sslrootcert={cert_crt}"}):
+                        with patch.object(mig, "run_migration", side_effect=sim_exc):
+                            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                                rc_sim = mig.main(["--dsn-env", "TEST_SIM_EXC_DSN", "--target-database", "neondb", "--verify-only"])
+                    self.assertEqual(rc_sim, 1)
+                    sim_out = out_buf.getvalue() + err_buf.getvalue()
+                    self.assertNotIn("secret_pw_123", sim_out)
+                    self.assertNotIn("secret_user_123", sim_out)
+                    self.assertFalse(json.loads(err_buf.getvalue())["ok"])
+
+                # Real AF_INET6 socket peer extraction test (kernel fd via dual-stack or loopback if supported).
+                sock6 = None
+                try:
+                    srv6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                    srv6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                    srv6.bind(("::1", 0))
+                    srv6.listen(1)
+                    p6 = srv6.getsockname()[1]
+                    sock6 = socket.create_connection(("::1", p6))
+                    acc6, _ = srv6.accept()
+                    try:
+                        self.assertEqual(mig._extract_socket_peer(sock6), ("::1", p6))
+                    finally:
+                        acc6.close()
+                        srv6.close()
+                except OSError:
+                    pass
+                finally:
+                    if sock6 is not None:
+                        sock6.close()
+        finally:
+            shutil.rmtree(tls_prep, ignore_errors=True)
+
+        # 3. Full Neon proxy, endpoint options bypasses, IPv6, and identity failure matrix.
+        def _fake_proxied_conn(
+            *,
+            db="neondb",
+            host=neon_host,
+            port="5432",
+            hostaddr="",
+            sslmode="verify-full",
+            ssl_in_use=True,
+            tls_protocol="TLSv1.3",
+            options="",
+            server_addr="169.254.254.254",
+            server_port=5432,
+            index_valid=True,
+            omit_info=False,
+        ):
+            class _FakeCur:
+                def __init__(self):
+                    self._q = ""
+                def execute(self, sql, params=None):
+                    self._q = str(sql)
+                def fetchone(self):
+                    if "inet_server_addr" in self._q:
+                        return (db, "public", server_addr, server_port, None, str(server_port) if server_port else None)
+                    if "information_schema.tables" in self._q:
+                        return ("posts",)
+                    if "pg_index" in self._q:
+                        return (index_valid,) if index_valid is not None else None
+                    if "pg_try_advisory_lock" in self._q:
+                        return (True,)
+                    return (1,)
+                def fetchall(self):
+                    if "information_schema.columns" in self._q:
+                        return [
+                            ("location_accuracy", "double precision"),
+                            ("location_geo_status", "text"),
+                            ("location_lat", "double precision"),
+                            ("location_lon", "double precision"),
+                        ]
+                    return []
+                def close(self):
+                    pass
+
+            class _FakeConn:
+                autocommit = True
+                def __init__(self):
+                    params = {"host": host, "hostaddr": hostaddr, "port": port, "sslmode": sslmode, "options": options, "dbname": db}
+                    if not omit_info:
+                        self.info = SimpleNamespace(
+                            ssl_in_use=ssl_in_use,
+                            ssl_attribute=lambda name: tls_protocol if name == "protocol" else None,
+                            options=options,
+                            dsn_parameters=params,
+                        )
+                    self._params = params
+                def get_dsn_parameters(self):
+                    return dict(self._params)
+                def cursor(self):
+                    return _FakeCur()
+                def close(self):
+                    pass
+
+            return _FakeConn()
+
+        neon_ips = {
+            ipaddress.ip_address("3.14.15.92"),
+            ipaddress.ip_address("18.216.10.20"),
+            ipaddress.ip_address("2600:1f16::1"),
+        }
+
+        # 3a. Direct Neon endpoint, IPv4-mapped IPv6 peer, IPv6 proxy link-local fe80::1 + IPv6 peer, slug with "pooler".
+        ok_neon = mig.run_migration(
+            f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&channel_binding=require",
+            target_database="neondb", target_host=neon_host, apply=True, confirm_apply=True,
+            connect_fn=lambda _d: _fake_proxied_conn(), resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("18.216.10.20", 5432),
+        )
+        self.assertTrue(ok_neon["ok"])
+        self.assertEqual(ok_neon["server"]["neon_endpoint_id"], "ep-icy-forest-123456")
+        self.assertFalse(ok_neon["server"]["neon_pooled"])
+
+        ok_v6_proxy = mig.run_migration(
+            f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full",
+            target_database="neondb", target_host=neon_host, apply=False,
+            connect_fn=lambda _d: _fake_proxied_conn(server_addr="fe80::1"),
+            resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("2600:1f16::1", 5432),
+        )
+        self.assertTrue(ok_v6_proxy["ok"])
+        self.assertEqual(ok_v6_proxy["server"]["peer_addr"], "2600:1f16::1")
+
+        ok_mapped = mig.run_migration(
+            f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full",
+            target_database="neondb", target_host=neon_host, apply=False,
+            connect_fn=lambda _d: _fake_proxied_conn(),
+            resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("::ffff:3.14.15.92", 5432),
+        )
+        self.assertEqual(ok_mapped["server"]["peer_addr"], "3.14.15.92")
+
+        slug_pooler_host = "ep-icy-pooler-123456.us-east-2.aws.neon.tech"
+        ok_slug = mig.run_migration(
+            f"postgresql://role:secret@{slug_pooler_host}/neondb?sslmode=verify-full",
+            target_database="neondb", target_host=slug_pooler_host, apply=True, confirm_apply=True,
+            connect_fn=lambda _d: _fake_proxied_conn(host=slug_pooler_host),
+            resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("3.14.15.92", 5432),
+        )
+        self.assertFalse(ok_slug["server"]["neon_pooled"])
+
+        # All equivalent endpoint option syntaxes pass with matching ID on --apply & --verify-only.
+        for opt_fmt in (
+            "endpoint=ep-icy-forest-123456",
+            "-c endpoint=ep-icy-forest-123456",
+            "-cendpoint=ep-icy-forest-123456",
+            "--endpoint=ep-icy-forest-123456",
+            "-C ENDPOINT=EP-ICY-FOREST-123456",
+        ):
+            with self.subTest(opt_fmt=opt_fmt):
+                enc = urllib.parse.quote(opt_fmt, safe="=")
+                res = mig.run_migration(
+                    f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&options={enc}",
+                    target_database="neondb", target_host=neon_host, apply=True, confirm_apply=True,
+                    connect_fn=lambda _d, o=opt_fmt: _fake_proxied_conn(options=o),
+                    resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("3.14.15.92", 5432),
+                )
+                self.assertTrue(res["ok"])
+
+        # 3b. Pooled endpoint (-pooler) rejected across host AND ALL endpoint option syntaxes on --apply.
+        pooler_host = "ep-icy-forest-123456-pooler.us-east-2.aws.neon.tech"
+        bare_neon_proxy = "us-east-2.aws.neon.tech"
+        with self.assertRaisesRegex(RuntimeError, "pooled endpoint"):
+            mig.run_migration(
+                f"postgresql://role:secret@{pooler_host}/neondb?sslmode=verify-full",
+                target_database="neondb", target_host=pooler_host, apply=True, confirm_apply=True,
+                connect_fn=lambda _d: _fake_proxied_conn(host=pooler_host),
+                resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("3.14.15.92", 5432),
+            )
+        for pooler_opt in (
+            "endpoint=ep-icy-forest-123456-pooler",
+            "-c endpoint=ep-icy-forest-123456-pooler",
+            "-cendpoint=ep-icy-forest-123456-pooler",
+            "--endpoint=ep-icy-forest-123456-pooler",
+        ):
+            with self.subTest(pooler_opt=pooler_opt):
+                enc = urllib.parse.quote(pooler_opt, safe="=")
+                # Against direct host: rejected as mismatch (not allowed on ep-icy-forest-123456).
+                with self.assertRaisesRegex(RuntimeError, "endpoint option mismatch"):
+                    mig.run_migration(
+                        f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&options={enc}",
+                        target_database="neondb", target_host=neon_host, apply=True, confirm_apply=True,
+                        connect_fn=lambda _d, o=pooler_opt: _fake_proxied_conn(options=o),
+                        resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("3.14.15.92", 5432),
+                    )
+                # Against bare proxy host: strictly rejected by pooled endpoint guard on --apply.
+                with self.assertRaisesRegex(RuntimeError, "pooled endpoint"):
+                    mig.run_migration(
+                        f"postgresql://role:secret@{bare_neon_proxy}/neondb?sslmode=verify-full&options={enc}",
+                        target_database="neondb", target_host=bare_neon_proxy, apply=True, confirm_apply=True,
+                        connect_fn=lambda _d, o=pooler_opt: _fake_proxied_conn(host=bare_neon_proxy, options=o),
+                        resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("3.14.15.92", 5432),
+                    )
+        pooler_vo = mig.run_migration(
+            f"postgresql://role:secret@{pooler_host}/neondb?sslmode=verify-full",
+            target_database="neondb", target_host=pooler_host, apply=False,
+            connect_fn=lambda _d: _fake_proxied_conn(host=pooler_host),
+            resolve_fn=lambda _h: neon_ips, peer_fn=lambda _c: ("3.14.15.92", 5432),
+        )
+        self.assertTrue(pooler_vo["ok"])
+        self.assertTrue(pooler_vo["server"]["neon_pooled"])
+
+        # 3c. Reject wrong endpoint/options, multi-host, wrong db, hostaddr bypass, DNS/TLS/peer failures.
+        failure_cases = [
+            ("wrong_db", f"postgresql://role:secret@{neon_host}/stagingdb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(db="stagingdb"), neon_ips, ("3.14.15.92", 5432), "Target database mismatch"),
+            ("wrong_endpoint_host", "postgresql://role:secret@ep-staging-999.us-east-2.aws.neon.tech/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(host="ep-staging-999.us-east-2.aws.neon.tech"), neon_ips, ("3.14.15.92", 5432), "Target host mismatch"),
+            ("multihost_conn_host", f"postgresql://role:secret@localhost,{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(host=f"localhost,{neon_host}"), neon_ips, ("3.14.15.92", 5432), "Target host mismatch"),
+            ("hostaddr_bypass", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&hostaddr=3.14.15.92", neon_host, None,
+             _fake_proxied_conn(hostaddr="3.14.15.92"), neon_ips, ("3.14.15.92", 5432), "hostaddr override is forbidden"),
+            ("conflicting_opt_c_nospace", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&options=-cendpoint%3Dep-other-999", neon_host, None,
+             _fake_proxied_conn(options="-cendpoint=ep-other-999"), neon_ips, ("3.14.15.92", 5432), "endpoint option mismatch"),
+            ("conflicting_opt_long", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&options=--endpoint%3Dep-other-999", neon_host, None,
+             _fake_proxied_conn(options="--endpoint=ep-other-999"), neon_ips, ("3.14.15.92", 5432), "endpoint option mismatch"),
+            ("ambiguous_dup_opts", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&options=-c%20endpoint%3Dep-a%20--endpoint%3Dep-b", neon_host, None,
+             _fake_proxied_conn(options="-c endpoint=ep-a --endpoint=ep-b"), neon_ips, ("3.14.15.92", 5432), "Ambiguous Neon endpoint"),
+            ("empty_endpoint_opt", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&options=-cendpoint%3D", neon_host, None,
+             _fake_proxied_conn(options="-cendpoint="), neon_ips, ("3.14.15.92", 5432), "Empty Neon endpoint"),
+            ("malformed_endpoint_opt", f"postgresql://role:secret@{bare_neon_proxy}/neondb?sslmode=verify-full&options=--endpoint%3Dbad_id", bare_neon_proxy, None,
+             _fake_proxied_conn(host=bare_neon_proxy, options="--endpoint=bad_id"), neon_ips, ("3.14.15.92", 5432), "Malformed Neon endpoint"),
+            ("unclosed_opt_quote", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(options="-c 'endpoint=ep-a"), neon_ips, ("3.14.15.92", 5432), "Malformed PostgreSQL connection options"),
+            ("ambiguous_neon_host", f"postgresql://role:secret@{bare_neon_proxy}/neondb?sslmode=verify-full", bare_neon_proxy, None,
+             _fake_proxied_conn(host=bare_neon_proxy), neon_ips, ("3.14.15.92", 5432), "Ambiguous Neon endpoint identity"),
+            ("wrong_proxy_port", f"postgresql://role:secret@{neon_host}:5433/neondb?sslmode=verify-full", f"{neon_host}:5433", None,
+             _fake_proxied_conn(port="5433"), neon_ips, ("3.14.15.92", 5432), "port mismatch"),
+            ("dns_changed_unexpected_peer", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(), {ipaddress.ip_address("198.51.100.1"), ipaddress.ip_address("198.51.100.2")}, ("3.14.15.92", 5432), "socket peer IP mismatch"),
+            ("dns_empty", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(), set(), ("3.14.15.92", 5432), "no addresses resolved"),
+            ("ip_literal_target_on_link_local", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", "169.254.254.254", None,
+             _fake_proxied_conn(), neon_ips, ("3.14.15.92", 5432), "link-local"),
+            ("link_local_peer_ip", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(), {ipaddress.ip_address("169.254.254.254")}, ("169.254.254.254", 5432), "Invalid client TCP socket peer"),
+            ("missing_peer_info", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(), neon_ips, None, "peer address unavailable"),
+            ("weak_sslmode_require", f"postgresql://role:secret@{neon_host}/neondb?sslmode=require", neon_host, None,
+             _fake_proxied_conn(sslmode="require"), neon_ips, ("3.14.15.92", 5432), "verify-full"),
+            ("weak_sslmode_verify_ca", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-ca", neon_host, None,
+             _fake_proxied_conn(sslmode="verify-ca"), neon_ips, ("3.14.15.92", 5432), "verify-full"),
+            ("dup_sslmode_downgrade", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full&sslmode=require", neon_host, None,
+             _fake_proxied_conn(sslmode="require"), neon_ips, ("3.14.15.92", 5432), "verify-full"),
+            ("ssl_not_in_use", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(ssl_in_use=False), neon_ips, ("3.14.15.92", 5432), "ssl_in_use"),
+            ("missing_conn_info", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(omit_info=True), neon_ips, ("3.14.15.92", 5432), "ssl_in_use"),
+            ("weak_tls_protocol", f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full", neon_host, None,
+             _fake_proxied_conn(tls_protocol="TLSv1.1"), neon_ips, ("3.14.15.92", 5432), "below TLSv1.2"),
+        ]
+        for label, dsn_val, thost, tport, fconn, rips, pinfo, err_pat in failure_cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(RuntimeError, err_pat):
+                    mig.run_migration(
+                        dsn_val, target_database="neondb", target_host=thost, target_port=tport, apply=False,
+                        connect_fn=lambda _d, c=fconn: c, resolve_fn=lambda _h, r=rips: r, peer_fn=lambda _c, p=pinfo: p,
+                    )
+
+        with self.assertRaises(ValueError):
+            mig.run_migration(
+                f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full",
+                target_database="neondb", target_host=f"localhost,{neon_host}", apply=False,
+                connect_fn=lambda _d: _fake_proxied_conn(),
+            )
+
+        def _raise_dns(_h):
+            raise OSError("temporary failure in name resolution")
+        with self.assertRaisesRegex(RuntimeError, "failed resolving"):
+            mig.run_migration(
+                f"postgresql://role:secret@{neon_host}/neondb?sslmode=verify-full",
+                target_database="neondb", target_host=neon_host, apply=False,
+                connect_fn=lambda _d: _fake_proxied_conn(), resolve_fn=_raise_dns, peer_fn=lambda _c: ("3.14.15.92", 5432),
+            )
+
+    def test_09c_postgres_pg_control_system_and_neon_guc_semantics(self):
+        with self._temp_pg_cluster() as (_d, port):
+            c_su = server._create_raw_postgres_connection(f"postgresql://postgres@127.0.0.1:{port}/postgres")
+            try:
+                c_su.autocommit = True
+                with c_su.cursor() as cur:
+                    cur.execute("CREATE DATABASE prod_db")
+                    cur.execute("CREATE DATABASE branch_db")
+                    cur.execute("CREATE ROLE least_priv LOGIN PASSWORD 'pw'")
+            finally:
+                c_su.close()
+
+            sys_ids = []
+            for dbname in ("prod_db", "branch_db"):
+                conn = server._create_raw_postgres_connection(f"postgresql://least_priv:pw@127.0.0.1:{port}/{dbname}")
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT system_identifier FROM pg_control_system()")
+                        sys_ids.append(cur.fetchone()[0])
+                        cur.execute("SELECT current_setting('neon.timeline_id', true)")
+                        self.assertIsNone(cur.fetchone()[0])
+                        cur.execute("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+                        self.assertFalse(bool(cur.fetchone()[0]))
+                finally:
+                    conn.close()
+            self.assertEqual(sys_ids[0], sys_ids[1])
 
     def test_52_rate_limit_ignores_spoofed_ip_headers_from_untrusted_peer(self):
         conn = server.get_db()
