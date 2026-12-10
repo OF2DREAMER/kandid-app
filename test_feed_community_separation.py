@@ -928,6 +928,7 @@ const LOAD_MY_MOMENTS_AND_RENDERERS = sliceBetween('async function loadMyMoments
 const FIND_CACHED_MOMENT = sliceBetween('function findCachedMomentById(momentId) {', 'window.findCachedMomentById = findCachedMomentById;');
 const OPEN_DETAIL_MODAL = sliceBetween('var _momentDetailInflight = {};', 'window.openMomentDetailModal = openMomentDetailModal;');
 const CLOSE_DETAIL = sliceBetween('function closeMomentDetail() {', 'window.closeMomentDetail = closeMomentDetail;');
+const AVATAR_MARKUP = sliceBetween('function _isUsableAvatarUrl(url) {', 'window.buildAvatarMarkup = buildAvatarMarkup;');
 const LOAD_CONN_REQS = sliceBetween('async function loadConnectionRequests() {', 'window.loadConnectionRequests = loadConnectionRequests;');
 const UPDATE_PENDING_REQS = sliceBetween('function updatePendingRequestsUI(count, reqs) {', 'window.updatePendingRequestsUI = updatePendingRequestsUI;');
 const LOAD_NOTIFICATIONS = sliceBetween('async function loadNotifications() {', 'window.loadNotifications = loadNotifications;');
@@ -1274,6 +1275,7 @@ function makeSandbox(initialCircle, opts) {
         DELETE_CURRENT,
         DELETE_PERSPECTIVE,
         CLOSE_DETAIL,
+        AVATAR_MARKUP,
         LOAD_CONN_REQS,
         UPDATE_PENDING_REQS,
         options.trackFollowOnCalls ? 'var loadNotifications = env.loadNotifications;' : LOAD_NOTIFICATIONS,
