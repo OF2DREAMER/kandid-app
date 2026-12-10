@@ -40,7 +40,7 @@ function slice(from, to) {
 
 const ESC = (src.match(/function escapeHtml\(str\) \{[\s\S]*?\n\}/) || [])[0];
 const AVATAR = slice('function _isUsableAvatarUrl(url) {', 'window.buildAvatarMarkup = buildAvatarMarkup;');
-const LOADER = slice('async function loadConnectionRequests() {', 'window.loadConnectionRequests = loadConnectionRequests;');
+const LOADER = slice('var _acceptInFlightUserIds = {};', 'window.loadConnectionRequests = loadConnectionRequests;');
 
 function tick(ms) { return new Promise(r => setTimeout(r, ms || 0)); }
 
@@ -61,7 +61,13 @@ function makeEl(tag) {
   };
   Object.defineProperty(el, 'innerHTML', {
     get() { return this._html; },
-    set(v) { this._html = String(v); }
+    set(v) {
+      this._html = String(v);
+      if (this._html === '' && this.children) {
+        this.children.forEach(function(c) { c.isConnected = false; });
+        this.children = [];
+      }
+    }
   });
   return el;
 }
@@ -71,6 +77,7 @@ function makeHarness(cfg) {
   const toasts = [], posts = [], getCalls = [];
   const requestsQueue = (cfg.requests || []).slice();
   const acceptQueue = (cfg.accepts || []).slice();
+  const pendingAccepts = [];
   let guard = true;
   let guardCalls = 0;
   let gen = 0;
@@ -91,6 +98,11 @@ function makeHarness(cfg) {
     apiRequest: async (endpoint, opts) => {
       if (endpoint === '/api/friend/accept') {
         posts.push({ endpoint, method: opts && opts.method, body: opts && opts.body, guardCallsAtPost: guardCalls });
+        if (cfg.manualAccepts) {
+          return new Promise(function(resolve) {
+            pendingAccepts.push({ body: opts && opts.body, resolve: resolve });
+          });
+        }
         return acceptQueue.length ? acceptQueue.shift() : { success: true };
       }
       getCalls.push(endpoint);
@@ -115,7 +127,7 @@ function makeHarness(cfg) {
   vm.runInContext(ESC + '\n' + AVATAR + '\n' + LOADER, sandbox);
 
   return {
-    sandbox, containerEl, sectionEl, toasts, posts, getCalls,
+    sandbox, containerEl, sectionEl, toasts, posts, getCalls, pendingAccepts,
     setGuard(v) { guard = v; },
     resetGuard() { guardCalls = 0; },
     guardCalls: () => guardCalls
@@ -225,6 +237,99 @@ function clickAccept(item) {
     out.emptySrcLeft = (loaderSrc.match(/escapeHtml\(avSrc\)/g) || []).length +
       (loaderSrc.match(/escapeHtml\(avatarSrc\)/g) || []).length +
       (chatSrc.match(/escapeHtml\(avatarSrc\)/g) || []).length;
+    // T6: repaint while the Accept POST is still pending. The replacement
+    // card must be disabled, a tap on it must not POST, and success must
+    // clear the guard and reconcile the list.
+    const req6 = { id: 'u_req6', name: 'AB', handle: 'ab', campus: 'C' };
+    const h6 = makeHarness({ requests: [[req6], [req6]], manualAccepts: true });
+    await h6.sandbox.loadConnectionRequests();
+    const item6 = h6.containerEl.children[0];
+    const c6 = clickAccept(item6);
+    await tick(0);
+    await h6.sandbox.loadConnectionRequests();
+    const newItem6 = h6.containerEl.children[h6.containerEl.children.length - 1];
+    const newBtn6 = newItem6.querySelector('.accept-btn');
+    const c6b = clickAccept(newItem6);
+    await tick(0);
+    out.t6_repaint_pending = {
+      repainted: newItem6 !== item6,
+      oldCardDetached: item6.isConnected === false,
+      posts: h6.posts.length,
+      newButtonDisabled: newBtn6.disabled === true,
+      newButtonInFlight: newBtn6.dataset.inFlight === '1',
+      guardSize: Object.keys(h6.sandbox._acceptInFlightUserIds || {}).length
+    };
+    h6.pendingAccepts[0].resolve({ success: true });
+    await Promise.all([c6.p, c6b.p]);
+    out.t6_success = {
+      posts: h6.posts.length,
+      cardsLeft: h6.containerEl.children.length,
+      guardSize: Object.keys(h6.sandbox._acceptInFlightUserIds || {}).length
+    };
+
+    // T7: failure after the repaint must re-enable the card that is on
+    // screen now, clear the guard, and permit a retry.
+    const req7 = { id: 'u_req7', name: 'AB', handle: 'ab', campus: 'C' };
+    const h7 = makeHarness({ requests: [[req7], [req7]], manualAccepts: true });
+    await h7.sandbox.loadConnectionRequests();
+    const item7 = h7.containerEl.children[0];
+    const c7 = clickAccept(item7);
+    await tick(0);
+    await h7.sandbox.loadConnectionRequests();
+    const newItem7 = h7.containerEl.children[h7.containerEl.children.length - 1];
+    const newBtn7 = newItem7.querySelector('.accept-btn');
+    const c7b = clickAccept(newItem7);
+    await tick(0);
+    const postsBeforeFailure = h7.posts.length;
+    h7.pendingAccepts[0].resolve({ success: false, error: 'Server error (500)' });
+    await Promise.all([c7.p, c7b.p]);
+    out.t7_failure = {
+      posts: postsBeforeFailure,
+      newButtonDisabled: newBtn7.disabled,
+      newButtonInFlight: newBtn7.dataset.inFlight === undefined ? null : newBtn7.dataset.inFlight,
+      cardOpacity: newItem7.style.opacity,
+      lastToast: h7.toasts.length ? h7.toasts[h7.toasts.length - 1] : '',
+      guardSize: Object.keys(h7.sandbox._acceptInFlightUserIds || {}).length
+    };
+    const c7c = clickAccept(newItem7);
+    await tick(0);
+    out.t7_retry_started = {
+      posts: h7.posts.length,
+      retryTarget: h7.pendingAccepts.length > 1 ? h7.pendingAccepts[1].body.target_user_id : null
+    };
+    h7.pendingAccepts[1].resolve({ success: true });
+    await c7c.p;
+    out.t7_after_retry = {
+      posts: h7.posts.length,
+      cardsLeft: h7.containerEl.children.length,
+      guardSize: Object.keys(h7.sandbox._acceptInFlightUserIds || {}).length
+    };
+
+    // T8: two different requesters can be accepted at the same time.
+    const h8 = makeHarness({
+      requests: [[{ id: 'u_a', name: 'AA', handle: 'a', campus: 'C' }, { id: 'u_b', name: 'BB', handle: 'b', campus: 'C' }]],
+      manualAccepts: true
+    });
+    await h8.sandbox.loadConnectionRequests();
+    const cardA = h8.containerEl.children[0];
+    const cardB = h8.containerEl.children[1];
+    const ca8 = clickAccept(cardA);
+    const cb8 = clickAccept(cardB);
+    await tick(0);
+    out.t8_concurrent = {
+      posts: h8.posts.length,
+      ids: h8.pendingAccepts.map(function(p) { return p.body && p.body.target_user_id; }),
+      bothDisabled: cardA.querySelector('.accept-btn').disabled === true && cardB.querySelector('.accept-btn').disabled === true,
+      guardSize: Object.keys(h8.sandbox._acceptInFlightUserIds || {}).length
+    };
+    h8.pendingAccepts[0].resolve({ success: true });
+    h8.pendingAccepts[1].resolve({ success: true });
+    await Promise.all([ca8.p, cb8.p]);
+    out.t8_after = {
+      posts: h8.posts.length,
+      guardSize: Object.keys(h8.sandbox._acceptInFlightUserIds || {}).length
+    };
+
     out.profileAcceptUntouched = /target_user_id: state\.activePeerUserId/.test(src);
   } catch (e) {
     out.fatal = 'exception: ' + (e && e.stack ? e.stack : e);
@@ -353,6 +458,49 @@ class TestAvatarFallback(NotificationAcceptAvatarBase):
         loader = src[src.index("async function loadConnectionRequests() {"):src.index("window.loadConnectionRequests = loadConnectionRequests;")]
         self.assertNotIn("escapeHtml(avSrc)", loader)
         self.assertNotIn("escapeHtml(avatarSrc)", loader)
+
+
+class TestAcceptAcrossRepaints(NotificationAcceptAvatarBase):
+    def test_20_repaint_while_pending_keeps_one_post_and_disables_new_card(self):
+        t = self.out["t6_repaint_pending"]
+        self.assertTrue(t["repainted"], "the refresh must replace the card")
+        self.assertTrue(t["oldCardDetached"], "the old card must no longer be in the list")
+        self.assertEqual(t["posts"], 1, "a tap on the replacement card must not POST again")
+        self.assertTrue(t["newButtonDisabled"], "the replacement button must stay disabled")
+        self.assertTrue(t["newButtonInFlight"])
+        self.assertEqual(t["guardSize"], 1, "one requester must be guarded while its POST is pending")
+
+    def test_21_pending_repaint_success_clears_guard_and_list(self):
+        t = self.out["t6_success"]
+        self.assertEqual(t["posts"], 1)
+        self.assertEqual(t["guardSize"], 0, "the guard must be cleared on success")
+        self.assertEqual(t["cardsLeft"], 0, "the accepted request must leave the list")
+
+    def test_22_failure_after_repaint_restores_live_card_and_allows_retry(self):
+        t = self.out["t7_failure"]
+        self.assertEqual(t["posts"], 1)
+        self.assertFalse(t["newButtonDisabled"], "the card on screen must be usable again")
+        self.assertIsNone(t["newButtonInFlight"], "the in-flight flag must be cleared")
+        self.assertEqual(t["cardOpacity"], "", "the card must not stay dimmed")
+        self.assertIn("Server error (500)", t["lastToast"])
+        self.assertEqual(t["guardSize"], 0, "a failed accept must release the guard")
+        r = self.out["t7_retry_started"]
+        self.assertEqual(r["posts"], 2, "a retry after a failure must send a new POST")
+        self.assertEqual(r["retryTarget"], "u_req7")
+        a = self.out["t7_after_retry"]
+        self.assertEqual(a["posts"], 2)
+        self.assertEqual(a["guardSize"], 0)
+        self.assertEqual(a["cardsLeft"], 0)
+
+    def test_23_independent_requesters_accept_concurrently(self):
+        t = self.out["t8_concurrent"]
+        self.assertEqual(t["posts"], 2, "two requesters must send two POSTs")
+        self.assertEqual(t["ids"], ["u_a", "u_b"])
+        self.assertTrue(t["bothDisabled"])
+        self.assertEqual(t["guardSize"], 2)
+        a = self.out["t8_after"]
+        self.assertEqual(a["posts"], 2, "no extra POST after both complete")
+        self.assertEqual(a["guardSize"], 0, "both guards must be cleared")
 
 
 if __name__ == "__main__":

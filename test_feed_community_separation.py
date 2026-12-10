@@ -929,7 +929,7 @@ const FIND_CACHED_MOMENT = sliceBetween('function findCachedMomentById(momentId)
 const OPEN_DETAIL_MODAL = sliceBetween('var _momentDetailInflight = {};', 'window.openMomentDetailModal = openMomentDetailModal;');
 const CLOSE_DETAIL = sliceBetween('function closeMomentDetail() {', 'window.closeMomentDetail = closeMomentDetail;');
 const AVATAR_MARKUP = sliceBetween('function _isUsableAvatarUrl(url) {', 'window.buildAvatarMarkup = buildAvatarMarkup;');
-const LOAD_CONN_REQS = sliceBetween('async function loadConnectionRequests() {', 'window.loadConnectionRequests = loadConnectionRequests;');
+const LOAD_CONN_REQS = sliceBetween('var _acceptInFlightUserIds = {};', 'window.loadConnectionRequests = loadConnectionRequests;');
 const UPDATE_PENDING_REQS = sliceBetween('function updatePendingRequestsUI(count, reqs) {', 'window.updatePendingRequestsUI = updatePendingRequestsUI;');
 const LOAD_NOTIFICATIONS = sliceBetween('async function loadNotifications() {', 'window.loadNotifications = loadNotifications;');
 const BOOT_INIT = sliceBetween('function getStoredAuthToken()', 'function escapeHtml(');

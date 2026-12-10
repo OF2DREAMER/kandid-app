@@ -14895,6 +14895,14 @@ function handleLiveNotificationClick() {
 }
 window.handleLiveNotificationClick = handleLiveNotificationClick;
 
+// Accept taps are guarded per requester, not per button. The 3s notification
+// poll re-renders this list, so a card that starts a POST can be replaced
+// while the POST is still pending. The guard and the newest card for each
+// requester live here, outside the DOM, so a replacement card cannot POST
+// the same request again.
+var _acceptInFlightUserIds = {};
+var _acceptRequestCards = {};
+
 async function loadConnectionRequests() {
   var sec = document.getElementById('notificationsRequestsSection');
   var container = document.getElementById('notificationsRequestsContainer');
@@ -14955,16 +14963,28 @@ async function loadConnectionRequests() {
           '<button class="decline-btn px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-white font-extrabold text-[10px] font-mono-tag rounded-xl shadow-sm uppercase active:scale-95 cursor-pointer">✕</button>' +
         '</div>';
 
+      var reqKey = String(r.id);
+      _acceptRequestCards[reqKey] = item;
+      if (_acceptInFlightUserIds[reqKey]) {
+        // This requester's Accept is still pending: keep the new button
+        // disabled so a repaint cannot start a second POST.
+        var pendingBtn = item.querySelector('.accept-btn');
+        pendingBtn.disabled = true;
+        pendingBtn.dataset.inFlight = '1';
+        pendingBtn.style.opacity = '0.6';
+        item.style.opacity = '0.5';
+      }
+
       item.querySelector('.accept-btn').addEventListener('click', async function(e) {
         e.stopPropagation();
         var btn = (e && (e.currentTarget || e.target)) || item.querySelector('.accept-btn');
         if (!btn) return;
         if (!btn.dataset) btn.dataset = {};
-        // The tap must always send its POST. A list refresh can run at the
-        // same time (the notifications screen loads the list more than once),
-        // so a load-generation check here silently swallowed the click.
-        // Only the button itself guards against a duplicate submission.
-        if (btn.disabled || btn.dataset.inFlight === '1') return;
+        var reqKey = String(r.id);
+        // One POST per requester, across card replacements. The check and the
+        // set happen before any await, so a second tap cannot get through.
+        if (_acceptInFlightUserIds[reqKey] || btn.disabled) return;
+        _acceptInFlightUserIds[reqKey] = true;
         btn.dataset.inFlight = '1';
         btn.disabled = true;
         btn.style.opacity = '0.6';
@@ -14972,6 +14992,7 @@ async function loadConnectionRequests() {
         playTactileFeedback('xp');
         showToast('Accepting request from @' + handle + '...');
         var acceptRes = await apiRequest('/api/friend/accept', { method: 'POST', body: { target_user_id: r.id } });
+        delete _acceptInFlightUserIds[reqKey];
         if (acceptRes && acceptRes.success) {
           // A refresh may have replaced this card while the POST was in
           // flight; touch it only while it is still the live one.
@@ -14983,10 +15004,19 @@ async function loadConnectionRequests() {
             await loadConnectionRequests();
           }
         } else {
-          delete btn.dataset.inFlight;
-          btn.disabled = false;
-          btn.style.opacity = '';
-          item.style.opacity = '';
+          // The card may have been re-rendered while the POST was pending, so
+          // restore the newest card for this requester instead of the old one.
+          var liveCard = _acceptRequestCards[reqKey];
+          if (!liveCard || !liveCard.isConnected) liveCard = item.isConnected ? item : null;
+          if (liveCard) {
+            liveCard.style.opacity = '';
+            var liveBtn = liveCard.querySelector('.accept-btn');
+            if (liveBtn) {
+              liveBtn.disabled = false;
+              delete liveBtn.dataset.inFlight;
+              liveBtn.style.opacity = '';
+            }
+          }
           showToast((acceptRes && acceptRes.error) ? acceptRes.error : 'Could not accept request. Please try again.');
         }
       });
