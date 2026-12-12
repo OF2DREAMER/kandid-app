@@ -807,5 +807,43 @@ class TestRealAccountSwitch(NotificationAcceptAvatarBase):
                          "A's toast count must not grow after B settles")
 
 
+class TestAcceptRewardWordingRemoved(unittest.TestCase):
+    """Connection acceptance must not promise XP in any acceptance surface."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(PROJECT_DIR, "app_core.js"), "r", encoding="utf-8") as f:
+            cls.src = f.read()
+
+    def _slice(self, start, end):
+        i = self.src.index(start)
+        j = self.src.index(end, i)
+        return self.src[i:j]
+
+    def test_31_no_accept_toast_promises_xp(self):
+        self.assertNotIn("+25 XP", self.src)
+        loader = self._slice(
+            "async function loadConnectionRequests()",
+            "window.loadConnectionRequests = loadConnectionRequests;",
+        )
+        self.assertNotIn("XP", loader)
+        self.assertIn("'Connected with @'", loader)
+        you = self._slice(
+            "function updatePendingRequestsUI(",
+            "window.updatePendingRequestsUI = updatePendingRequestsUI;",
+        )
+        self.assertNotIn("XP", you)
+        self.assertIn("'Connected with @'", you)
+        connect = self._slice("async function connectWithUser(", "window.connectWithUser = connectWithUser;")
+        self.assertNotIn("XP", connect)
+        self.assertIn("Connection established", connect)
+
+    def test_32_other_xp_messages_are_untouched(self):
+        # Community creation, moment share and invite rewards keep their wording.
+        self.assertIn("+50 XP", self.src)
+        self.assertIn("+100 XP", self.src)
+        self.assertIn("Community", self.src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

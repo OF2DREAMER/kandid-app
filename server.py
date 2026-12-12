@@ -17723,15 +17723,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                              (f_id2, user_id, friend_id))
                 
                 actor_name = user.get("name", "Student")
-                actor_handle = user.get("handle", "user")
                 conn.execute("""
                     INSERT INTO notifications (id, user_id, title, body, type, is_read)
                     VALUES (?, ?, ?, ?, 'connection_accepted', 0)
                 """, ("notif_" + secrets.token_hex(6), friend_id, f"{actor_name} accepted your connection request", "You are now connected."))
-                award_xp(conn, user_id, 25, f"Connected with @{actor_handle}")
                 conn.commit()
                 conn.close()
-                return self.send_json(200, {"success": True, "status": "connected", "message": "Connection accepted! +25 XP"})
+                return self.send_json(200, {"success": True, "status": "connected", "message": "Connection accepted!"})
 
             # Check if already connected
             cursor.execute("SELECT * FROM friendships WHERE user_id = ? AND friend_id = ? AND status IN ('accepted', 'connected')", (user_id, friend_id))
@@ -17773,10 +17771,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 INSERT INTO notifications (id, user_id, title, body, type, is_read)
                 VALUES (?, ?, ?, ?, 'connection_accepted', 0)
             """, ("notif_" + secrets.token_hex(6), friend_id, f"{actor_name} accepted your connection request", "You are now connected."))
-            award_xp(conn, user_id, 25, "Connected with friend")
             conn.commit()
             conn.close()
-            return self.send_json(200, {"success": True, "status": "connected", "message": "Connection accepted! +25 XP"})
+            return self.send_json(200, {"success": True, "status": "connected", "message": "Connection accepted!"})
 
         if path in ["/api/friend/reject", "/api/friend/cancel", "/api/friend/disconnect", "/api/friends/disconnect"]:
             user = get_current_user(self.headers)

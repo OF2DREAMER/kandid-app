@@ -15053,7 +15053,7 @@ async function loadConnectionRequests() {
         if (declineBtn) declineBtn.disabled = true;
         item.style.opacity = '0.5';
         try {
-          playTactileFeedback('xp');
+          playTactileFeedback('success');
           showToast('Accepting request from @' + handle + '...');
           var acceptRes = await apiRequest('/api/friend/accept', { method: 'POST', body: { target_user_id: r.id } });
           delete _acceptInFlightUserIds[reqKey];
@@ -15063,7 +15063,7 @@ async function loadConnectionRequests() {
             // A refresh may have replaced this card while the POST was in
             // flight; touch it only while it is still the live one.
             if (item.isConnected) item.remove();
-            showToast('Connected with ' + name + '! \u2726 +25 XP');
+            showToast('Connected with @' + handle);
             // Reconcile the list only while the notifications screen is still
             // the live context (the user may have left or logged out).
             if (state.activeScreen === 'notifications') {
@@ -15193,11 +15193,11 @@ function updatePendingRequestsUI(count, reqs) {
         row.querySelector('.inline-accept').addEventListener('click', async function(e) {
           e.stopPropagation();
           row.style.opacity = '0.5';
-          if (typeof playTactileFeedback === 'function') playTactileFeedback('xp');
+          if (typeof playTactileFeedback === 'function') playTactileFeedback('success');
           showToast('Accepting request...');
           var res = await apiRequest('/api/friend/accept', { method: 'POST', body: { target_user_id: r.id } });
           if (res && res.success) {
-            showToast('Connected with ' + name + '! ✦ +25 XP');
+            showToast('Connected with @' + handle);
             row.remove();
             if (typeof loadYouScreen === 'function') loadYouScreen();
           }
@@ -19153,7 +19153,7 @@ async function connectWithUser(userId, btnEl) {
 
   if (res && res.success) {
     var isNowConnected = (res.status === 'connected');
-    showToast(isNowConnected ? 'Connected! +25 XP 🎉' : 'Connection request sent ✉️');
+    showToast(isNowConnected ? 'Connection established' : 'Connection request sent ✉️');
     if (btnEl) {
       if (isNowConnected) {
         btnEl.className = 'px-3 py-1.5 bg-neutral-900 border border-neutral-700 text-gray-300 rounded-full text-[10px] font-bold flex-shrink-0';
