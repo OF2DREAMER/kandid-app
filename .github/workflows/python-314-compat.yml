@@ -52,6 +52,7 @@ jobs:
             test_conditional_requests \
             test_build_identity \
             test_asset_cache_busting \
+            test_connection_accept_xp \
             test_verify_deploy_script \
             test_environment_secret_matrix 2>&1 | tee unittest-py314.log
 
@@ -69,4 +70,9 @@ jobs:
             grep -nE "skipped=[1-9]|skipped '" unittest-py314.log
             exit 1
           fi
-          echo "All Python 3.14.3 tests executed and passed."
+          ran=$(grep -cE '^test_.* \(test_connection_accept_xp\.' unittest-py314.log || true)
+          if [ "$ran" -ne 8 ]; then
+            echo "::error::Expected 8 test_connection_accept_xp tests to execute, found $ran."
+            exit 1
+          fi
+          echo "All Python 3.14.3 tests executed and passed (test_connection_accept_xp: $ran)."
