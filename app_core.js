@@ -15000,7 +15000,6 @@ async function loadConnectionRequests() {
       var avatarMarkup = buildAvatarMarkup({ url: r.avatar_url, letter: r.avatar_letter, name: r.name });
       var name = escapeHtml((r.name || 'Student').toUpperCase());
       var handle = escapeHtml((r.handle || 'user').toUpperCase());
-      var campus = escapeHtml(r.campus || 'North City University');
       var timeAgo = escapeHtml(r.time_ago || 'Recently');
 
       item.innerHTML =
@@ -15010,7 +15009,7 @@ async function loadConnectionRequests() {
           '</div>' +
           '<div class="space-y-0.5 min-w-0">' +
             '<h4 class="text-xs font-extrabold text-white uppercase font-mono-tag truncate">' + name + '</h4>' +
-            '<p class="text-[10px] text-amber-400 font-mono-tag truncate">@' + handle + ' · <span class="text-zinc-500">' + campus + '</span></p>' +
+            '<p class="text-[10px] text-amber-400 font-mono-tag truncate">@' + handle + '</p>' +
             '<span class="text-[8px] text-zinc-500 font-mono-tag block">' + timeAgo + '</span>' +
           '</div>' +
         '</div>' +
