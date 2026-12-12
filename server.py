@@ -479,6 +479,178 @@ def _load_community_discover_post_counts(cursor, community_names, seven_days_ago
 
     return {cname: (vals[0], vals[1]) for cname, vals in counts_by_name.items()}
 
+
+def _batch_count_public_posts_by_campus(cursor, campus_names):
+    """Batch-load COUNT(*) of public (is_private = 0) posts grouped by exact campus name."""
+    target_names = list(dict.fromkeys(n for n in campus_names if n is not None))
+    if not target_names:
+        return {}
+    counts = {cname: 0 for cname in target_names}
+    ph = ",".join("?" for _ in target_names)
+    cursor.execute(
+        f"""
+        SELECT campus, COUNT(*) AS cnt
+        FROM posts
+        WHERE is_private = 0
+          AND campus IN ({ph})
+        GROUP BY campus
+        """,
+        tuple(target_names),
+    )
+    for row in cursor.fetchall():
+        cname = row[0]
+        if cname in counts:
+            counts[cname] = int(row[1] or 0)
+    return counts
+
+
+def _batch_load_friendship_statuses(cursor, viewer_id, person_ids):
+    """Batch-resolve viewer connection status ('connected', 'requested', 'connect') for person_ids.
+
+    Matches the precedence of per-user friendship queries:
+      accepted/connected (1) > pending (2) > other/none (3).
+    """
+    if not viewer_id or not person_ids:
+        return {}
+    target_ids = list(dict.fromkeys(pid for pid in person_ids if pid))
+    if not target_ids:
+        return {}
+    ph = ",".join("?" for _ in target_ids)
+    cursor.execute(
+        f"""
+        SELECT user_id, friend_id, status
+        FROM friendships
+        WHERE (user_id = ? AND friend_id IN ({ph}))
+           OR (friend_id = ? AND user_id IN ({ph}))
+        """,
+        (viewer_id, *target_ids, viewer_id, *target_ids),
+    )
+    best_by_other = {}
+    for row in cursor.fetchall():
+        u1 = row[0]
+        u2 = row[1]
+        st = row[2]
+        other_id = u2 if u1 == viewer_id else u1
+        rank = 1 if st in ("accepted", "connected") else (2 if st == "pending" else 3)
+        prev = best_by_other.get(other_id)
+        if prev is None or rank < prev[0]:
+            best_by_other[other_id] = (rank, st)
+
+    statuses = {}
+    for pid in target_ids:
+        entry = best_by_other.get(pid)
+        st = entry[1] if entry else None
+        if st in ("accepted", "connected"):
+            statuses[pid] = "connected"
+        elif st == "pending":
+            statuses[pid] = "requested"
+        else:
+            statuses[pid] = "connect"
+    return statuses
+
+
+def _batch_search_community_roles(cursor, community_rows, user_id):
+    """Batch-resolve user roles across already-fetched community records.
+
+    Preserves creator->owner, admin/moderator/member roles, legacy NULL membership
+    status as active, non-active exclusions (pending/rejected/left), and suspension
+    checks matching both community ID and case-insensitive legacy community name.
+    Suspended creators and members always resolve to None.
+    """
+    if not user_id or not community_rows:
+        return {}
+    lookup_keys = []
+    has_ids = False
+    for c in community_rows:
+        cid = c.get("id")
+        cname = c.get("name")
+        if cid:
+            has_ids = True
+            lookup_keys.append(cid)
+        if cname:
+            lookup_keys.append(cname)
+    lookup_keys = list(dict.fromkeys(lookup_keys))
+    if not has_ids:
+        return {}
+
+    suspended_raw = set()
+    suspended_lower = set()
+    cursor.execute(
+        "SELECT community_id FROM community_suspensions WHERE user_id = ?",
+        (user_id,),
+    )
+    for srow in cursor.fetchall():
+        val = srow[0]
+        if val:
+            val_s = str(val)
+            suspended_raw.add(val_s)
+            suspended_lower.add(val_s.strip().lower())
+
+    members_by_key = {}
+    ph = ",".join("?" for _ in lookup_keys)
+    cursor.execute(
+        f"""
+        SELECT community_id, role, status
+        FROM community_members
+        WHERE community_id IN ({ph}) AND user_id = ?
+        """,
+        (*lookup_keys, user_id),
+    )
+    for mrow in cursor.fetchall():
+        mcid = mrow[0]
+        raw_role = mrow[1]
+        m_status = mrow[2]
+        if m_status is not None and str(m_status).strip().lower() != "active":
+            continue
+        norm_role = (raw_role or "member").strip().lower()
+        if norm_role not in ("owner", "admin", "creator", "moderator", "member"):
+            norm_role = "member"
+        members_by_key[mcid] = norm_role
+
+    roles_by_cid = {}
+    for c in community_rows:
+        cid = c.get("id")
+        if not cid:
+            continue
+        cname = c.get("name") or ""
+        is_suspended = (
+            cid in suspended_raw
+            or str(cid).strip().lower() in suspended_lower
+            or (cname and (cname in suspended_raw or str(cname).strip().lower() in suspended_lower))
+        )
+        if is_suspended:
+            roles_by_cid[cid] = None
+            continue
+        creator_id = c.get("creator_id")
+        if creator_id and creator_id == user_id:
+            roles_by_cid[cid] = "owner"
+            continue
+        role = members_by_key.get(cid)
+        if role is None and cname:
+            role = members_by_key.get(cname)
+        roles_by_cid[cid] = role
+    return roles_by_cid
+
+
+def _batch_load_moment_reactions(cursor, moment_ids):
+    """Batch-load {post_id: {emoji: cnt}} reaction counts via one grouped query."""
+    if not moment_ids:
+        return {}
+    unique_ids = list(dict.fromkeys(mid for mid in moment_ids if mid))
+    if not unique_ids:
+        return {}
+    ph = ",".join("?" for _ in unique_ids)
+    cursor.execute(
+        f"SELECT post_id, emoji, COUNT(*) AS cnt FROM reactions WHERE post_id IN ({ph}) GROUP BY post_id, emoji",
+        tuple(unique_ids),
+    )
+    reactions_by_post = {mid: {} for mid in unique_ids}
+    for row in cursor.fetchall():
+        pid = row[0]
+        if pid in reactions_by_post:
+            reactions_by_post[pid][row[1]] = int(row[2] or 0)
+    return reactions_by_post
+
 def get_user_community_role(community_id, user_id, cursor):
     """
     Server-authoritative role resolution.
@@ -13107,9 +13279,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                       AND (moderation_status IS NULL OR LOWER(TRIM(moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
                     LIMIT 4
                 """)
-                for idx, pr in enumerate(cursor.fetchall(), 1):
-                    cursor.execute("SELECT COUNT(*) FROM posts WHERE campus = ? AND is_private = 0", (pr[0],))
-                    real_cnt = cursor.fetchone()[0]
+                place_rows = cursor.fetchall()
+                place_post_counts = _batch_count_public_posts_by_campus(
+                    cursor, [pr[0] for pr in place_rows]
+                )
+                for idx, pr in enumerate(place_rows, 1):
+                    real_cnt = place_post_counts.get(pr[0], 0)
                     sectors.append({
                         "id": f"s_{idx}",
                         "number": f"0{idx}",
@@ -13120,7 +13295,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     })
 
             # ---------- Tag frequencies from real posts ----------
-            cursor.execute("SELECT caption FROM posts WHERE is_private = 0 AND moderation_status != 'removed' AND caption IS NOT NULL")
+            cursor.execute(
+                "SELECT caption FROM posts WHERE is_private = 0 AND moderation_status != 'removed' AND caption IS NOT NULL AND caption LIKE ?",
+                ("%#%",),
+            )
             captions = [r[0] for r in cursor.fetchall()]
             tag_counts = {}
             for cap in captions:
@@ -13129,21 +13307,27 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         ct = w.upper()
                         tag_counts[ct] = tag_counts.get(ct, 0) + 1
 
+            # ---------- Active nodes & empty-tag fallback count (1 combined query) ----------
+            cursor.execute("""
+                SELECT COUNT(DISTINCT user_id) AS node_cnt,
+                       COUNT(*) AS total_real_posts,
+                       (SELECT COUNT(*) FROM users WHERE role != 'banned') AS user_cnt
+                FROM posts
+                WHERE is_private = 0
+            """)
+            summary_cnt_row = cursor.fetchone()
+            node_cnt = int(summary_cnt_row[0] or 0) if summary_cnt_row else 0
+            total_real_posts = int(summary_cnt_row[1] or 0) if summary_cnt_row else 0
+            user_cnt = int(summary_cnt_row[2] or 0) if summary_cnt_row else 0
+
             frequencies = []
             if tag_counts:
                 sorted_tags = sorted(tag_counts.items(), key=lambda x: x[1], reverse=True)[:4]
                 for idx, (t, c) in enumerate(sorted_tags, 1):
                     frequencies.append({"number": f"0{idx}", "tag": t, "postsCount": c})
             else:
-                cursor.execute("SELECT COUNT(*) FROM posts WHERE is_private = 0")
-                total_real_posts = cursor.fetchone()[0]
                 frequencies = [{"number": "01", "tag": "#CAMPUS", "postsCount": total_real_posts}]
 
-            # ---------- Active nodes ----------
-            cursor.execute("SELECT COUNT(DISTINCT user_id) FROM posts WHERE is_private = 0")
-            node_cnt = cursor.fetchone()[0]
-            cursor.execute("SELECT COUNT(*) FROM users WHERE role != 'banned'")
-            user_cnt = cursor.fetchone()[0]
             active_nodes = max(node_cnt, user_cnt, 3)
 
             people_results = []
@@ -13173,20 +13357,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 people_results = [dict(r) for r in cursor.fetchall()]
                 if user_id:
                     people_results = [p for p in people_results if p["id"] not in blocked_ids and p["id"] != user_id]
+                    friendship_statuses = _batch_load_friendship_statuses(
+                        cursor, user_id, [p["id"] for p in people_results]
+                    )
                     for p in people_results:
                         p["avatar_url"] = p.get("avatar_url") or ""
-                        cursor.execute("""
-                            SELECT status FROM friendships
-                            WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)
-                            ORDER BY CASE WHEN status IN ('accepted', 'connected') THEN 1 WHEN status = 'pending' THEN 2 ELSE 3 END
-                            LIMIT 1
-                        """, (user_id, p["id"], p["id"], user_id))
-                        f_row = cursor.fetchone()
-                        if f_row:
-                            st = f_row["status"]
-                            p["connection_status"] = "connected" if st in ("accepted", "connected") else ("requested" if st == "pending" else "connect")
-                        else:
-                            p["connection_status"] = "connect"
+                        p["connection_status"] = friendship_statuses.get(p["id"], "connect")
                         p["is_connected"] = (p["connection_status"] == "connected")
                         p["is_requested"] = (p["connection_status"] == "requested")
                 else:
@@ -13217,13 +13393,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                           AND (moderation_status IS NULL OR LOWER(TRIM(moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
                         ORDER BY members_count DESC LIMIT 10
                     """)
-                for crow in cursor.fetchall():
-                    c_dict = dict(crow)
-                    is_joined = False
-                    if user_id:
-                        user_role = get_user_community_role(c_dict["id"], user_id, cursor)
-                        is_joined = bool(user_role)
-                    c_dict["is_joined"] = is_joined
+                raw_communities = [dict(crow) for crow in cursor.fetchall()]
+                roles_by_cid = _batch_search_community_roles(cursor, raw_communities, user_id)
+                for c_dict in raw_communities:
+                    c_dict["is_joined"] = bool(roles_by_cid.get(c_dict["id"])) if user_id else False
                     c_dict["is_community"] = True
                     community_results.append(c_dict)
 
@@ -13241,10 +13414,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         SELECT id, name, city, state, country, verified
                         FROM campuses ORDER BY verified DESC, name ASC LIMIT 10
                     """)
-                for cr in cursor.fetchall():
-                    c_dict = dict(cr)
-                    cursor.execute("SELECT COUNT(*) FROM posts WHERE campus = ? AND is_private = 0", (c_dict["name"],))
-                    c_dict["moments_count"] = cursor.fetchone()[0]
+                raw_campuses = [dict(cr) for cr in cursor.fetchall()]
+                campus_post_counts = _batch_count_public_posts_by_campus(
+                    cursor, [c["name"] for c in raw_campuses]
+                )
+                for c_dict in raw_campuses:
+                    c_dict["moments_count"] = campus_post_counts.get(c_dict["name"], 0)
                     campus_results.append(c_dict)
 
             # ---------- 4. Search Places (from communities type=Place) ----------
@@ -13252,7 +13427,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if q:
                     places_results = [s for s in sectors if q in s["name"].lower() or q in s["area"].lower()]
                     cursor.execute("""
-                        SELECT DISTINCT campus as name, COUNT(*) as momentsCount FROM posts
+                        SELECT campus as name, COUNT(*) as momentsCount FROM posts
                         WHERE is_private = 0 AND moderation_status != 'removed' AND LOWER(campus) LIKE ?
                         GROUP BY campus
                     """, (f"%{q}%",))
@@ -13305,10 +13480,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 moments_results = [dict(r) for r in cursor.fetchall()]
                 if user_id and blocked_ids:
                     moments_results = [m for m in moments_results if m.get("user_id") not in blocked_ids]
+                reactions_by_post = _batch_load_moment_reactions(
+                    cursor, [m.get("id") for m in moments_results]
+                )
                 for m in moments_results:
                     _strip_private_location(m)
-                    cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (m["id"],))
-                    m["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
+                    m["realmojis"] = reactions_by_post.get(m.get("id"), {})
                     m["timeAgo"] = format_time_ago(m.get("created_at", ""))
 
             conn.close()
