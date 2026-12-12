@@ -7505,6 +7505,117 @@ def _is_expired_message_timestamp(value, now_utc):
     return parsed is not None and parsed <= now_utc
 
 
+_CHAT_OFFSET_RE = re.compile(r"([+-])(\d{2})(?::?(\d{2}))?$")
+
+
+def _parse_chat_utc_instant(value):
+    """Parse ISO-8601, SQLite naive UTC, or PostgreSQL offset timestamps into aware UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    text = str(value).strip()
+    if not text or len(text) > 64:
+        return None
+    if len(text) > 10 and text[10] not in ("T", " "):
+        return None
+    if len(text) >= 11 and text[10] == " ":
+        text = text[:10] + "T" + text[11:]
+    elif len(text) == 10 and text[4] == "-" and text[7] == "-":
+        text += "T00:00:00Z"
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    else:
+        m_off = _CHAT_OFFSET_RE.search(text)
+        # Ensure offset follows time component (not YYYY-MM or YYYY-MM-DD)
+        if m_off and m_off.start() >= 16:
+            hh = int(m_off.group(2))
+            mm = int(m_off.group(3) or "0")
+            if hh > 23 or mm > 59:
+                return None
+            text = text[:m_off.start()] + f"{m_off.group(1)}{hh:02d}:{mm:02d}"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_recent_last_active(last_active_val, now_naive=None, now_utc=None, window_seconds=120):
+    """Return True if users.last_active is within window_seconds.
+
+    Handles naive timestamps (`datetime.now().isoformat()`) as well as UTC/offset
+    timestamps without raising an aware-vs-naive subtraction TypeError.
+    """
+    if not last_active_val:
+        return False
+    try:
+        if isinstance(last_active_val, datetime):
+            la_dt = last_active_val
+        else:
+            raw = str(last_active_val).strip()
+            if not raw:
+                return False
+            m_off = _CHAT_OFFSET_RE.search(raw)
+            if raw.endswith(("Z", "z")) or (m_off and m_off.start() >= 16):
+                la_dt = _parse_chat_utc_instant(raw)
+            else:
+                la_dt = datetime.fromisoformat(raw)
+        if la_dt is None:
+            return False
+        if la_dt.tzinfo is not None:
+            ref_utc = now_utc if now_utc is not None else datetime.now(timezone.utc)
+            return (ref_utc - la_dt.astimezone(timezone.utc)).total_seconds() < window_seconds
+        ref_naive = now_naive if now_naive is not None else datetime.now()
+        return (ref_naive - la_dt).total_seconds() < window_seconds
+    except Exception:
+        return False
+
+
+def _select_latest_conversation_message(cursor, user_id, partner_id):
+    """Select the newest message row in a 1:1 thread by parsed UTC instant.
+
+    Avoids loading whole thread history by checking the newest indexed rows
+    plus (when >= 20 messages exist) the newest space-separated timestamps, which
+    sort behind 'T'-separated ISO strings on the same date prefix in SQLite/PG.
+    """
+    base_sql = """
+        SELECT id, sender_id, receiver_id, content, created_at, read_at, message_type, moment_id
+        FROM messages
+        WHERE ((sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?))
+    """
+    cursor.execute(
+        base_sql + " ORDER BY created_at DESC, id DESC LIMIT 20",
+        (user_id, partner_id, partner_id, user_id),
+    )
+    candidates = [dict(r) for r in cursor.fetchall()]
+    if len(candidates) >= 20:
+        seen_ids = {c.get("id") for c in candidates if c.get("id") is not None}
+        cursor.execute(
+            base_sql + " AND created_at LIKE '____-__-__ %' ORDER BY created_at DESC, id DESC LIMIT 20",
+            (user_id, partner_id, partner_id, user_id),
+        )
+        for r in cursor.fetchall():
+            d = dict(r)
+            if d.get("id") not in seen_ids:
+                candidates.append(d)
+                seen_ids.add(d.get("id"))
+    if not candidates:
+        return None
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    return max(
+        candidates,
+        key=lambda m: (
+            _parse_chat_utc_instant(m.get("created_at")) or epoch_min,
+            str(m.get("created_at") or ""),
+            str(m.get("id") or ""),
+        ),
+    )
+
+
 def _chat_sync_timestamp_ok(value):
     """True when `value` is a timestamp the server could have produced.
 
@@ -7514,8 +7625,16 @@ def _chat_sync_timestamp_ok(value):
     if not value or len(value) > 64:
         return False
     text = value.strip()
-    if text.endswith("Z"):
+    if text.endswith(("Z", "z")):
         text = text[:-1]
+    else:
+        m_off = _CHAT_OFFSET_RE.search(text)
+        if m_off and m_off.start() >= 16:
+            hh = int(m_off.group(2))
+            mm = int(m_off.group(3) or "0")
+            if hh > 23 or mm > 59:
+                return False
+            text = text[:m_off.start()]
     for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S",
                 "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
         try:
@@ -11889,16 +12008,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     return self.send_json(404, {"error": "User not found", "success": False})
 
                 target_user = dict(target_row)
-                now_dt = datetime.now()
-                is_online = False
-                if target_user.get("last_active"):
-                    try:
-                        la_dt = datetime.fromisoformat(target_user["last_active"])
-                        if (now_dt - la_dt).total_seconds() < 120:
-                            is_online = True
-                    except:
-                        pass
-                target_user["is_online"] = is_online
+                target_user["is_online"] = _is_recent_last_active(target_user.get("last_active"))
 
                 # Check bidirectional block between current_user and target_user
                 current_user = get_current_user(self.headers)
@@ -12067,6 +12177,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             convos = []
             now_dt = datetime.now()
+            now_utc = datetime.now(timezone.utc)
 
             for pid in unique_partner_ids:
                 # Check blocks
@@ -12087,26 +12198,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 partner = dict(p_row)
 
                 # Determine online status
-                is_online = False
-                if partner.get("last_active"):
-                    try:
-                        la_dt = datetime.fromisoformat(partner["last_active"])
-                        if (now_dt - la_dt).total_seconds() < 120:
-                            is_online = True
-                    except Exception:
-                        pass
+                is_online = _is_recent_last_active(partner.get("last_active"), now_naive=now_dt, now_utc=now_utc)
 
-                # Fetch latest message
-                cursor.execute("""
-                    SELECT id, sender_id, receiver_id, content, created_at, read_at, message_type, moment_id
-                    FROM messages
-                    WHERE (sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)
-                    ORDER BY created_at DESC LIMIT 1
-                """, (user_id, pid, pid, user_id))
-                last_m_row = cursor.fetchone()
-                if not last_m_row:
+                # Fetch latest message cleanly across mixed timestamp formats
+                last_m = _select_latest_conversation_message(cursor, user_id, pid)
+                if not last_m:
                     continue
-                last_m = dict(last_m_row)
 
                 # Format preview
                 m_type = last_m.get("message_type") or ("moment" if last_m.get("moment_id") else "text")
@@ -12166,8 +12263,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "is_online": is_online
                 })
 
-            # Sort by latest message timestamp descending
-            convos.sort(key=lambda x: x["last_message"]["created_at"] or "", reverse=True)
+            # Sort by latest message UTC instant descending
+            _epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+            convos.sort(
+                key=lambda x: _parse_chat_utc_instant((x.get("last_message") or {}).get("created_at")) or _epoch_min,
+                reverse=True,
+            )
 
             conn.close()
             return self.send_json(200, {"success": True, "conversations": convos})
@@ -12192,6 +12293,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             connections = []
             now_dt = datetime.now()
+            now_utc = datetime.now(timezone.utc)
             for cid in unique_ids:
                 # Check blocks
                 cursor.execute("""
@@ -12208,14 +12310,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if not row:
                     continue
                 u = dict(row)
-                is_online = False
-                if u.get("last_active"):
-                    try:
-                        la_dt = datetime.fromisoformat(u["last_active"])
-                        if (now_dt - la_dt).total_seconds() < 120:
-                            is_online = True
-                    except Exception:
-                        pass
+                is_online = _is_recent_last_active(u.get("last_active"), now_naive=now_dt, now_utc=now_utc)
                 u["is_online"] = is_online
                 connections.append({
                     "id": u["id"],
@@ -18803,7 +18898,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         return self.send_json(403, {"error": "Cannot share private moment from another user", "success": False})
 
                 msg_id = "m_" + secrets.token_hex(6)
-                created = datetime.now().isoformat()
+                created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
                 try:
                     conn.execute("""
                         INSERT INTO messages (id, sender_id, receiver_id, content, created_at, read_at, message_type, moment_id, media_url, reply_to_id, random_id)
@@ -18838,8 +18933,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             })
                     raise
                 
-                # Update last_active for sender
-                conn.execute("UPDATE users SET last_active = ? WHERE id = ?", (created, sender_id))
+                # Keep users.last_active in the existing naive format used by /api/chat/conversations,
+                # /api/chat/connections, /api/user/profile, /api/heartbeat, and get_current_user.
+                conn.execute("UPDATE users SET last_active = ? WHERE id = ?", (datetime.now().isoformat(), sender_id))
                 
                 actor_name = user.get("name", "Student")
                 actor_handle = user.get("handle", "user")
