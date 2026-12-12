@@ -6,7 +6,7 @@ Verifies:
   1-3.   API responses stay non-cacheable (no-store, never public).
   4-6.   Static assets (.js/.css/.svg) get public, max-age=86400.
   7.     /manifest.json stays publicly accessible (PWA requirement).
-  8.     /uploads/* gets public, max-age=31536000, immutable.
+  8.     /uploads/* gets short revalidating cache (not 1-year immutable).
   9-12.  Secrets/docs are blocked: .env, .env.example, scratch/*.md, scratch/*.html.
   13-15. Directory requests return 403 (no directory listing).
   16.    Existing protections still hold: .py, .db, /data/.
@@ -143,7 +143,7 @@ class StaticCacheAndExposureTest(unittest.TestCase):
         self.assertIn("public", headers.get("cache-control", ""))
         self.assertGreater(len(body), 0)
 
-    # ---------------- 8: uploads are immutable ----------------
+    # ---------------- 8: uploads are non-immutable and revalidate ----------------
     def test_08_uploads_are_immutable(self):
         if not self.upload_file:
             self.skipTest("no uploads present in this workspace")
@@ -152,8 +152,11 @@ class StaticCacheAndExposureTest(unittest.TestCase):
         self.assertGreater(len(body), 0)
         cache = headers.get("cache-control", "")
         self.assertIn("public", cache)
-        self.assertIn("max-age=31536000", cache)
-        self.assertIn("immutable", cache)
+        self.assertIn("max-age=300", cache)
+        self.assertIn("s-maxage=0", cache)
+        self.assertIn("must-revalidate", cache)
+        self.assertNotIn("immutable", cache)
+        self.assertNotIn("max-age=31536000", cache)
 
     # ---------------- 9-12: secrets and docs are blocked ----------------
     def test_09_backend_env_is_blocked(self):
