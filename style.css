@@ -915,3 +915,59 @@ video,
     transition: none;
   }
 }
+
+/* ---------------------------------------------------------------------
+   Compact Perspective pill (community moment footer)
+   Viewfinder + Eye SVG icon and dynamic count only.
+   --------------------------------------------------------------------- */
+.perspective-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.30);
+  color: #F59E0B;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+
+.perspective-pill-btn:hover {
+  background: rgba(245, 158, 11, 0.20);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #FBBF24;
+}
+
+.perspective-pill-btn:active {
+  transform: scale(0.95);
+}
+
+.perspective-pill-btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.perspective-pill-count {
+  font-size: 11px;
+  line-height: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .perspective-pill-btn {
+    transition: none;
+  }
+  .perspective-pill-btn:active {
+    transform: none;
+  }
+}

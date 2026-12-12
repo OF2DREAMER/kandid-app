@@ -243,10 +243,10 @@ context.apiRequest = async (url) => {
   const privHtml = containerPrivMem.children.map(c => c.innerHTML || '').join('');
 
   results.test8 = {
-    unknownHasPerspective: unkHtml.includes('Perspective'),
+    unknownHasPerspective: unkHtml.includes('perspective-pill-btn') || unkHtml.includes('openMomentClusterModal'),
     unknownHasIWasThere: unkHtml.includes('I WAS THERE'),
-    pubHasPerspective: pubHtml.includes('Perspective'),
-    privMemHasPerspective: privHtml.includes('Perspective')
+    pubHasPerspective: pubHtml.includes('perspective-pill-btn') && pubHtml.includes('openMomentClusterModal'),
+    privMemHasPerspective: privHtml.includes('perspective-pill-btn') && privHtml.includes('openMomentClusterModal')
   };
 
   // =========================================================================
