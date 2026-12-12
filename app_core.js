@@ -12028,6 +12028,11 @@ async function switchUserAccount(handle) {
       if (res.user.id) localStorage.setItem('kandid_active_uid', res.user.id);
       state.currentUser = res.user;
     }
+    // Card references belong to the account that painted them. Pending guards
+    // are kept so switching back cannot repeat an unsettled accept.
+    if (typeof _clearAcceptCardsForOtherAccounts === 'function') {
+      _clearAcceptCardsForOtherAccounts();
+    }
     if (typeof _prepareFeedTabForAuthTransition === 'function') {
       _prepareFeedTabForAuthTransition();
     }
@@ -14895,15 +14900,65 @@ function handleLiveNotificationClick() {
 }
 window.handleLiveNotificationClick = handleLiveNotificationClick;
 
-// Accept taps are guarded per requester, not per button. The 3s notification
-// poll re-renders this list, so a card that starts a POST can be replaced
-// while the POST is still pending. The guard and the newest card for each
-// requester live here, outside the DOM, so a replacement card cannot POST
-// the same request again.
+// Accept and decline taps are guarded per signed-in account and per requester,
+// not per button. The 3s notification poll re-renders this list, so a card that
+// starts a POST can be replaced while the POST is still pending. The guards and
+// the newest card for each request live here, outside the DOM, so a replacement
+// card cannot POST the same request again and a pending request on one account
+// cannot disable the same requester's card on another account.
 var _acceptInFlightUserIds = {};
 var _acceptRequestCards = {};
+var _declineInFlightUserIds = {};
+
+function _acceptAccountId() {
+  try {
+    return String((typeof getActiveUserId === 'function' && getActiveUserId()) || '');
+  } catch (e) {
+    return '';
+  }
+}
+
+function _acceptKeyFor(accountId, requesterId) {
+  return String(accountId || '') + '|' + String(requesterId);
+}
+
+// Drop card references that belong to an account that is no longer signed in.
+// The in-flight guards stay: they belong to the account that started the POST
+// and still protect it if the user switches back before that POST settles.
+function _clearAcceptCardsForOtherAccounts() {
+  var prefix = _acceptAccountId() + '|';
+  Object.keys(_acceptRequestCards).forEach(function(k) {
+    if (k.indexOf(prefix) !== 0) delete _acceptRequestCards[k];
+  });
+}
+
+function _pruneAcceptCardsForAccount(accountId, keepKeys) {
+  var prefix = String(accountId || '') + '|';
+  Object.keys(_acceptRequestCards).forEach(function(k) {
+    if (k.indexOf(prefix) === 0 && (!keepKeys || !keepKeys[k])) delete _acceptRequestCards[k];
+  });
+}
+
+function _restoreRequestCard(reqKey, fallbackItem) {
+  var liveCard = _acceptRequestCards[reqKey];
+  if (!liveCard || !liveCard.isConnected) {
+    liveCard = (fallbackItem && fallbackItem.isConnected) ? fallbackItem : null;
+  }
+  if (!liveCard) return;
+  liveCard.style.opacity = '';
+  var acceptBtn = liveCard.querySelector('.accept-btn');
+  if (acceptBtn) {
+    acceptBtn.disabled = false;
+    delete acceptBtn.dataset.inFlight;
+    acceptBtn.style.opacity = '';
+  }
+  var declineBtn = liveCard.querySelector('.decline-btn');
+  if (declineBtn && !_declineInFlightUserIds[reqKey]) declineBtn.disabled = false;
+}
 
 async function loadConnectionRequests() {
+  var accountId = _acceptAccountId();
+  var renderedKeys = {};
   var sec = document.getElementById('notificationsRequestsSection');
   var container = document.getElementById('notificationsRequestsContainer');
   var header = document.getElementById('notificationsRequestsHeader');
@@ -14930,6 +14985,7 @@ async function loadConnectionRequests() {
     if (reqs.length === 0) {
       sec.style.display = 'none';
       container.innerHTML = '';
+      _pruneAcceptCardsForAccount(accountId, null);
       return;
     }
 
@@ -14963,15 +15019,19 @@ async function loadConnectionRequests() {
           '<button class="decline-btn px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-400 hover:text-white font-extrabold text-[10px] font-mono-tag rounded-xl shadow-sm uppercase active:scale-95 cursor-pointer">✕</button>' +
         '</div>';
 
-      var reqKey = String(r.id);
+      var reqKey = _acceptKeyFor(accountId, r.id);
       _acceptRequestCards[reqKey] = item;
-      if (_acceptInFlightUserIds[reqKey]) {
-        // This requester's Accept is still pending: keep the new button
-        // disabled so a repaint cannot start a second POST.
-        var pendingBtn = item.querySelector('.accept-btn');
-        pendingBtn.disabled = true;
-        pendingBtn.dataset.inFlight = '1';
-        pendingBtn.style.opacity = '0.6';
+      renderedKeys[reqKey] = true;
+      if (_acceptInFlightUserIds[reqKey] || _declineInFlightUserIds[reqKey]) {
+        // This request is still pending: keep the new buttons disabled so a
+        // repaint cannot start a second POST.
+        if (_acceptInFlightUserIds[reqKey]) {
+          var pendingBtn = item.querySelector('.accept-btn');
+          pendingBtn.disabled = true;
+          pendingBtn.dataset.inFlight = '1';
+          pendingBtn.style.opacity = '0.6';
+        }
+        if (_declineInFlightUserIds[reqKey]) item.querySelector('.decline-btn').disabled = true;
         item.style.opacity = '0.5';
       }
 
@@ -14980,60 +15040,78 @@ async function loadConnectionRequests() {
         var btn = (e && (e.currentTarget || e.target)) || item.querySelector('.accept-btn');
         if (!btn) return;
         if (!btn.dataset) btn.dataset = {};
-        var reqKey = String(r.id);
-        // One POST per requester, across card replacements. The check and the
-        // set happen before any await, so a second tap cannot get through.
-        if (_acceptInFlightUserIds[reqKey] || btn.disabled) return;
+        // A card painted for a different account must not act under this one.
+        if (reqKey.indexOf(_acceptAccountId() + '|') !== 0) return;
+        // One POST per account and requester, across card replacements and
+        // account switches. The check and the set happen before any await.
+        if (_acceptInFlightUserIds[reqKey] || _declineInFlightUserIds[reqKey] || btn.disabled) return;
+        var declineBtn = item.querySelector('.decline-btn');
         _acceptInFlightUserIds[reqKey] = true;
         btn.dataset.inFlight = '1';
         btn.disabled = true;
         btn.style.opacity = '0.6';
+        if (declineBtn) declineBtn.disabled = true;
         item.style.opacity = '0.5';
-        playTactileFeedback('xp');
-        showToast('Accepting request from @' + handle + '...');
-        var acceptRes = await apiRequest('/api/friend/accept', { method: 'POST', body: { target_user_id: r.id } });
-        delete _acceptInFlightUserIds[reqKey];
-        if (acceptRes && acceptRes.success) {
-          // A refresh may have replaced this card while the POST was in
-          // flight; touch it only while it is still the live one.
-          if (item.isConnected) item.remove();
-          showToast('Connected with ' + name + '! ✦ +25 XP');
-          // Reconcile the list only while the notifications screen is still
-          // the live context (the user may have left or logged out).
-          if (state.activeScreen === 'notifications') {
-            await loadConnectionRequests();
-          }
-        } else {
-          // The card may have been re-rendered while the POST was pending, so
-          // restore the newest card for this requester instead of the old one.
-          var liveCard = _acceptRequestCards[reqKey];
-          if (!liveCard || !liveCard.isConnected) liveCard = item.isConnected ? item : null;
-          if (liveCard) {
-            liveCard.style.opacity = '';
-            var liveBtn = liveCard.querySelector('.accept-btn');
-            if (liveBtn) {
-              liveBtn.disabled = false;
-              delete liveBtn.dataset.inFlight;
-              liveBtn.style.opacity = '';
+        try {
+          playTactileFeedback('xp');
+          showToast('Accepting request from @' + handle + '...');
+          var acceptRes = await apiRequest('/api/friend/accept', { method: 'POST', body: { target_user_id: r.id } });
+          delete _acceptInFlightUserIds[reqKey];
+          // A response for a previous account must not touch this screen.
+          if (_acceptAccountId() !== accountId) return;
+          if (acceptRes && acceptRes.success) {
+            // A refresh may have replaced this card while the POST was in
+            // flight; touch it only while it is still the live one.
+            if (item.isConnected) item.remove();
+            showToast('Connected with ' + name + '! \u2726 +25 XP');
+            // Reconcile the list only while the notifications screen is still
+            // the live context (the user may have left or logged out).
+            if (state.activeScreen === 'notifications') {
+              await loadConnectionRequests();
             }
+          } else {
+            // The card may have been re-rendered while the POST was pending, so
+            // restore the newest card for this request instead of the old one.
+            _restoreRequestCard(reqKey, item);
+            showToast((acceptRes && acceptRes.error) ? acceptRes.error : 'Could not accept request. Please try again.');
           }
-          showToast((acceptRes && acceptRes.error) ? acceptRes.error : 'Could not accept request. Please try again.');
+        } catch (err) {
+          // An unexpected failure must not leave the request disabled.
+          _restoreRequestCard(reqKey, item);
+          showToast('Could not accept request. Please try again.');
+          if (typeof console !== 'undefined' && console.error) console.error('[accept] request failed', err);
+        } finally {
+          // Every exit path releases the guard, including the throw path.
+          delete _acceptInFlightUserIds[reqKey];
         }
       });
 
       item.querySelector('.decline-btn').addEventListener('click', async function(e) {
         e.stopPropagation();
         if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
+        if (reqKey.indexOf(_acceptAccountId() + '|') !== 0) return;
+        // A request cannot be accepted and declined at the same time.
+        if (_acceptInFlightUserIds[reqKey] || _declineInFlightUserIds[reqKey]) return;
+        var acceptBtn = item.querySelector('.accept-btn');
+        _declineInFlightUserIds[reqKey] = true;
+        if (acceptBtn) acceptBtn.disabled = true;
         item.style.opacity = '0.5';
-        await apiRequest('/api/friend/reject', { method: 'POST', body: { target_user_id: r.id } });
-        if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
-        showToast('Request declined.');
-        item.remove();
-        await loadConnectionRequests();
+        try {
+          await apiRequest('/api/friend/reject', { method: 'POST', body: { target_user_id: r.id } });
+          if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
+          showToast('Request declined.');
+          item.remove();
+          await loadConnectionRequests();
+        } finally {
+          delete _declineInFlightUserIds[reqKey];
+          _restoreRequestCard(reqKey, item);
+        }
       });
 
       container.appendChild(item);
     });
+    // Forget cards for requests that are no longer in this account's list.
+    _pruneAcceptCardsForAccount(accountId, renderedKeys);
   }
 }
 window.loadConnectionRequests = loadConnectionRequests;

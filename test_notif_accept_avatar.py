@@ -74,10 +74,11 @@ function makeEl(tag) {
 
 function makeHarness(cfg) {
   cfg = cfg || {};
-  const toasts = [], posts = [], getCalls = [];
+  const toasts = [], posts = [], getCalls = [], rejects = [];
   const requestsQueue = (cfg.requests || []).slice();
   const acceptQueue = (cfg.accepts || []).slice();
-  const pendingAccepts = [];
+  const pendingAccepts = [], pendingDeclines = [];
+  let account = cfg.account || 'u_me';
   let guard = true;
   let guardCalls = 0;
   let gen = 0;
@@ -89,8 +90,12 @@ function makeHarness(cfg) {
 
   const sandbox = {
     state: { pendingRequestsCount: 0, activeScreen: 'notifications', currentUser: { id: 'u_me' } },
+    getActiveUserId: () => account,
     console,
-    showToast: m => toasts.push(String(m)),
+    showToast: m => {
+      toasts.push(String(m));
+      if (cfg.toastThrowsAt && toasts.length === cfg.toastThrowsAt) throw new Error('toast DOM failure');
+    },
     playTactileFeedback: () => {},
     openUserProfile: () => {},
     _beginScopedAsyncRequest: () => ({ bucket: 'scoped', channel: 'connectionRequests', requestGen: ++gen }),
@@ -104,6 +109,15 @@ function makeHarness(cfg) {
           });
         }
         return acceptQueue.length ? acceptQueue.shift() : { success: true };
+      }
+      if (endpoint === '/api/friend/reject') {
+        rejects.push({ endpoint, method: opts && opts.method, body: opts && opts.body });
+        if (cfg.manualDeclines) {
+          return new Promise(function(resolve) {
+            pendingDeclines.push({ body: opts && opts.body, resolve: resolve });
+          });
+        }
+        return { success: true };
       }
       getCalls.push(endpoint);
       const next = requestsQueue.length ? requestsQueue.shift() : [];
@@ -127,7 +141,8 @@ function makeHarness(cfg) {
   vm.runInContext(ESC + '\n' + AVATAR + '\n' + LOADER, sandbox);
 
   return {
-    sandbox, containerEl, sectionEl, toasts, posts, getCalls, pendingAccepts,
+    sandbox, containerEl, sectionEl, toasts, posts, getCalls, pendingAccepts, pendingDeclines, rejects,
+    setAccount(id) { account = id; },
     setGuard(v) { guard = v; },
     resetGuard() { guardCalls = 0; },
     guardCalls: () => guardCalls
@@ -330,6 +345,127 @@ function clickAccept(item) {
       guardSize: Object.keys(h8.sandbox._acceptInFlightUserIds || {}).length
     };
 
+
+    // T9: an exception after the guard is set must release it.
+    const req9 = { id: 'u_req9', name: 'AB', handle: 'ab', campus: 'C' };
+    const h9 = makeHarness({ requests: [[req9], [req9]], manualAccepts: true, toastThrowsAt: 1 });
+    await h9.sandbox.loadConnectionRequests();
+    const item9 = h9.containerEl.children[0];
+    await clickAccept(item9).p;
+    out.t9_exception = {
+      posts: h9.posts.length,
+      guardSize: Object.keys(h9.sandbox._acceptInFlightUserIds || {}).length,
+      acceptEnabled: item9.querySelector('.accept-btn').disabled === false,
+      lastToast: h9.toasts.length ? h9.toasts[h9.toasts.length - 1] : ''
+    };
+    await h9.sandbox.loadConnectionRequests();
+    const newItem9 = h9.containerEl.children[h9.containerEl.children.length - 1];
+    const newBtn9 = newItem9.querySelector('.accept-btn');
+    out.t9_after_repaint = { enabled: newBtn9.disabled === false };
+    const c9b = clickAccept(newItem9);
+    await tick(0);
+    out.t9_retry_started = { posts: h9.posts.length };
+    h9.pendingAccepts[0].resolve({ success: true });
+    await c9b.p;
+    out.t9_retry_done = { posts: h9.posts.length, cardsLeft: h9.containerEl.children.length };
+
+    // T10: account A's pending accept must not disable account B's card, and
+    // switching back to A while its POST is pending must not allow a repeat.
+    const req10 = { id: 'u_req10', name: 'AB', handle: 'ab', campus: 'C' };
+    const h10 = makeHarness({ requests: [[req10], [req10], [req10], [req10]], manualAccepts: true, account: 'u_acctA' });
+    await h10.sandbox.loadConnectionRequests();
+    const c10 = clickAccept(h10.containerEl.children[0]);
+    await tick(0);
+    h10.setAccount('u_acctB');
+    h10.sandbox._clearAcceptCardsForOtherAccounts();
+    const keysAfterDrop = Object.keys(h10.sandbox._acceptRequestCards || {});
+    await h10.sandbox.loadConnectionRequests();
+    const bCardKeys = Object.keys(h10.sandbox._acceptRequestCards || {});
+    const bCard = h10.containerEl.children[h10.containerEl.children.length - 1];
+    const bBtn = bCard.querySelector('.accept-btn');
+    const bCardEnabled = bBtn.disabled === false;
+    const cb10 = clickAccept(bCard);
+    await tick(0);
+    const postsAfterB = h10.posts.length;
+    h10.setAccount('u_acctA');
+    h10.sandbox._clearAcceptCardsForOtherAccounts();
+    await h10.sandbox.loadConnectionRequests();
+    const aCard2 = h10.containerEl.children[h10.containerEl.children.length - 1];
+    const aBtn2 = aCard2.querySelector('.accept-btn');
+    const aDisabledOnReturn = aBtn2.disabled === true;
+    clickAccept(aCard2);
+    await tick(0);
+    out.t10_account_switch = {
+      cardKeysAfterDrop: keysAfterDrop,
+      cardKeysAfterSwitch: bCardKeys,
+      postsAfterA: 1,
+      bCardEnabled: bCardEnabled,
+      postsAfterB: postsAfterB,
+      aCardDisabledOnReturn: aDisabledOnReturn,
+      postsAfterReturnTap: h10.posts.length,
+      ids: h10.pendingAccepts.map(function(p) { return p.body && p.body.target_user_id; }),
+      guardSize: Object.keys(h10.sandbox._acceptInFlightUserIds || {}).length
+    };
+
+    // T11: a late response from account A must not touch account B's screen.
+    const req11 = { id: 'u_req11', name: 'AB', handle: 'ab', campus: 'C' };
+    const h11 = makeHarness({ requests: [[req11], [req11]], manualAccepts: true, account: 'u_acctA' });
+    await h11.sandbox.loadConnectionRequests();
+    const c11 = clickAccept(h11.containerEl.children[0]);
+    await tick(0);
+    h11.setAccount('u_acctB');
+    h11.sandbox._clearAcceptCardsForOtherAccounts();
+    await h11.sandbox.loadConnectionRequests();
+    const bCard11 = h11.containerEl.children[h11.containerEl.children.length - 1];
+    const toastsBefore = h11.toasts.length;
+    h11.pendingAccepts[0].resolve({ success: true });
+    await c11.p;
+    await tick(0);
+    out.t11_late_response = {
+      posts: h11.posts.length,
+      bCardConnected: bCard11.isConnected === true,
+      bButtonEnabled: bCard11.querySelector('.accept-btn').disabled === false,
+      newToasts: h11.toasts.length - toastsBefore,
+      guardSize: Object.keys(h11.sandbox._acceptInFlightUserIds || {}).length
+    };
+
+    // T12: a pending accept blocks decline on the same card.
+    const req12 = { id: 'u_req12', name: 'AB', handle: 'ab', campus: 'C' };
+    const h12 = makeHarness({ requests: [[req12]], manualAccepts: true, manualDeclines: true });
+    await h12.sandbox.loadConnectionRequests();
+    const card12 = h12.containerEl.children[0];
+    const c12 = clickAccept(card12);
+    await tick(0);
+    const dBtn12 = card12.querySelector('.decline-btn');
+    const declineDisabled = dBtn12.disabled === true;
+    await dBtn12._listeners.click({ stopPropagation() {} });
+    out.t12_decline_blocked = {
+      rejects: h12.rejects.length,
+      declineDisabled: declineDisabled,
+      acceptPosts: h12.posts.length
+    };
+    h12.pendingAccepts[0].resolve({ success: true });
+    await c12.p;
+
+    // T13: a pending decline blocks accept on the same card.
+    const h13 = makeHarness({ requests: [[req12]], manualAccepts: true, manualDeclines: true });
+    await h13.sandbox.loadConnectionRequests();
+    const card13 = h13.containerEl.children[0];
+    const dBtn13 = card13.querySelector('.decline-btn');
+    const d13 = dBtn13._listeners.click({ stopPropagation() {} });
+    await tick(0);
+    const aBtn13 = card13.querySelector('.accept-btn');
+    const acceptDisabled = aBtn13.disabled === true;
+    await aBtn13._listeners.click({ stopPropagation() {}, currentTarget: aBtn13 });
+    await tick(0);
+    out.t13_accept_blocked = {
+      posts: h13.posts.length,
+      declines: h13.rejects.length,
+      acceptDisabled: acceptDisabled
+    };
+    h13.pendingDeclines[0].resolve({ success: true });
+    await d13;
+
     out.profileAcceptUntouched = /target_user_id: state\.activePeerUserId/.test(src);
   } catch (e) {
     out.fatal = 'exception: ' + (e && e.stack ? e.stack : e);
@@ -501,6 +637,55 @@ class TestAcceptAcrossRepaints(NotificationAcceptAvatarBase):
         a = self.out["t8_after"]
         self.assertEqual(a["posts"], 2, "no extra POST after both complete")
         self.assertEqual(a["guardSize"], 0, "both guards must be cleared")
+
+
+
+class TestGuardLifecycle(NotificationAcceptAvatarBase):
+    def test_24_exception_after_guard_releases_and_allows_retry(self):
+        t = self.out["t9_exception"]
+        self.assertEqual(t["posts"], 0, "the POST must not start when the toast throws")
+        self.assertEqual(t["guardSize"], 0, "the guard must be released after an exception")
+        self.assertTrue(t["acceptEnabled"], "the card must be usable again")
+        self.assertIn("Could not accept", t["lastToast"])
+        self.assertTrue(self.out["t9_after_repaint"]["enabled"], "a repainted card must be enabled")
+        r = self.out["t9_retry_started"]
+        self.assertEqual(r["posts"], 1, "the retry must send exactly one POST")
+        d = self.out["t9_retry_done"]
+        self.assertEqual(d["posts"], 1, "no second POST after the retry completes")
+        self.assertEqual(d["cardsLeft"], 0)
+
+    def test_25_pending_accept_does_not_disable_another_account(self):
+        t = self.out["t10_account_switch"]
+        self.assertEqual(t["cardKeysAfterDrop"], [],
+                         "the previous account's card reference must be dropped")
+        self.assertEqual(t["cardKeysAfterSwitch"], ["u_acctB|u_req10"],
+                         "only the current account's card reference is kept")
+        self.assertTrue(t["bCardEnabled"], "account B's card must stay usable")
+        self.assertEqual(t["postsAfterB"], 2, "account B must be able to accept its own request")
+        self.assertTrue(t["aCardDisabledOnReturn"], "switching back must not allow a repeat tap")
+        self.assertEqual(t["postsAfterReturnTap"], 2, "no third POST after switching back")
+        self.assertEqual(t["ids"], ["u_req10", "u_req10"])
+        self.assertEqual(t["guardSize"], 2, "each account keeps its own pending guard")
+
+    def test_26_late_response_does_not_touch_the_other_account(self):
+        t = self.out["t11_late_response"]
+        self.assertEqual(t["posts"], 1)
+        self.assertTrue(t["bCardConnected"], "account B's card must stay on screen")
+        self.assertTrue(t["bButtonEnabled"])
+        self.assertEqual(t["newToasts"], 0, "no toast from the previous account")
+        self.assertEqual(t["guardSize"], 0, "the settled guard must be released")
+
+    def test_27_pending_accept_blocks_decline(self):
+        t = self.out["t12_decline_blocked"]
+        self.assertTrue(t["declineDisabled"], "the decline button must be disabled")
+        self.assertEqual(t["rejects"], 0, "no reject POST while the accept is pending")
+        self.assertEqual(t["acceptPosts"], 1)
+
+    def test_28_pending_decline_blocks_accept(self):
+        t = self.out["t13_accept_blocked"]
+        self.assertTrue(t["acceptDisabled"], "the accept button must be disabled")
+        self.assertEqual(t["posts"], 0, "no accept POST while the decline is pending")
+        self.assertEqual(t["declines"], 1)
 
 
 if __name__ == "__main__":
