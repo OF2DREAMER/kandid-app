@@ -420,6 +420,65 @@ def get_user_joined_communities(cursor, user_id, public_only=False):
     """, (user_id, user_id, user_id))
     return [dict(r) for r in cursor.fetchall()]
 
+def _load_community_discover_post_counts(cursor, community_names, seven_days_ago_iso):
+    """Batch-load (recent_moments_count, total_moments_count) per exact community name.
+
+    Equivalent to executing the per-community COUNT(*) queries with:
+      WHERE (campus = cname OR circle = cname)
+        AND is_private = 0
+        AND (moderation_status IS NULL OR moderation_status NOT IN ('hidden', 'removed', 'suspended'))
+        [AND created_at >= seven_days_ago_iso]
+
+    Grouping by (campus, circle) guarantees a row with campus == circle == cname
+    is counted once, while a row with distinct campus and circle values credits each
+    matching community once.
+    """
+    target_names = sorted({n for n in community_names if n is not None})
+    if not target_names:
+        return {}
+
+    counts_by_name = {cname: [0, 0] for cname in target_names}
+    target_set = set(target_names)
+
+    base_sql = """
+        SELECT campus,
+               circle,
+               SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS recent_cnt,
+               COUNT(*) AS total_cnt
+        FROM posts
+        WHERE is_private = 0
+          AND (moderation_status IS NULL OR moderation_status NOT IN ('hidden', 'removed', 'suspended'))
+    """
+    if len(target_names) <= 400:
+        placeholders = ",".join("?" for _ in target_names)
+        sql = (
+            base_sql
+            + f"  AND (campus IN ({placeholders}) OR circle IN ({placeholders}))\n"
+            + "GROUP BY campus, circle"
+        )
+        params = [seven_days_ago_iso] + target_names + target_names
+    else:
+        sql = base_sql + "GROUP BY campus, circle"
+        params = [seven_days_ago_iso]
+
+    cursor.execute(sql, tuple(params))
+    for row in cursor.fetchall():
+        p_campus = row[0]
+        p_circle = row[1]
+        r_cnt = int(row[2] or 0)
+        t_cnt = int(row[3] or 0)
+
+        matched = set()
+        if p_campus in target_set:
+            matched.add(p_campus)
+        if p_circle in target_set:
+            matched.add(p_circle)
+        for cname in matched:
+            counts_by_name[cname][0] += r_cnt
+            counts_by_name[cname][1] += t_cnt
+
+    return {cname: (vals[0], vals[1]) for cname, vals in counts_by_name.items()}
+
 def get_user_community_role(community_id, user_id, cursor):
     """
     Server-authoritative role resolution.
@@ -9806,7 +9865,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             """)
             all_raw = [dict(r) for r in cursor.fetchall()]
 
-            scored_communities = []
+            eligible_communities = []
             for c in all_raw:
                 cid = c["id"]
                 creator_id = c.get("creator_id", "")
@@ -9840,28 +9899,23 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     if req_q not in c_name and req_q not in c_desc and req_q not in c_city and req_q not in c_type:
                         continue
 
+                eligible_communities.append((c, is_member))
+
+            seven_days_ago_campus = (datetime.now() - timedelta(days=7)).isoformat()
+            discover_post_counts = _load_community_discover_post_counts(
+                cursor,
+                [c.get("name", "") for c, _ in eligible_communities],
+                seven_days_ago_campus,
+            )
+
+            scored_communities = []
+            for c, is_member in eligible_communities:
+                cid = c["id"]
+
                 # Drops activity (Drops disabled in V1)
                 upcoming_drops_count = 0
 
-                # Recent moments within 7 days
-                seven_days_ago_campus = (datetime.now() - timedelta(days=7)).isoformat()
-                cursor.execute("""
-                    SELECT COUNT(*) FROM posts 
-                    WHERE (campus = ? OR circle = ?)
-                      AND is_private = 0
-                      AND (moderation_status IS NULL OR moderation_status NOT IN ('hidden', 'removed', 'suspended'))
-                      AND created_at >= ?
-                """, (c.get("name", ""), c.get("name", ""), seven_days_ago_campus))
-                recent_moments_count = cursor.fetchone()[0]
-
-                # Total moments count
-                cursor.execute("""
-                    SELECT COUNT(*) FROM posts 
-                    WHERE (campus = ? OR circle = ?)
-                      AND is_private = 0
-                      AND (moderation_status IS NULL OR moderation_status NOT IN ('hidden', 'removed', 'suspended'))
-                """, (c.get("name", ""), c.get("name", "")))
-                total_moments_count = cursor.fetchone()[0]
+                recent_moments_count, total_moments_count = discover_post_counts.get(c.get("name", ""), (0, 0))
 
                 # Activity State Resolution
                 if upcoming_drops_count > 0:
