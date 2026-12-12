@@ -5944,8 +5944,15 @@ function _normalizePublishGeoFix(rawFix) {
 function _getFreshPublishGeoFix() {
     if (!state || !state.currentGeoCoords) return null;
     var check = _normalizePublishGeoFix(state.currentGeoCoords);
-    if (!check.ok || !check.fix) return null;
+    if (!check.ok || !check.fix) {
+        state.currentGeoCoords = null;
+        return null;
+    }
     if (check.fix.at !== null && (Date.now() - check.fix.at) >= _PUBLISH_GEO_MAX_AGE_MS) {
+        state.currentGeoCoords = null;
+        if (state.currentGeoStatus === 'ready') {
+            state.currentGeoStatus = 'idle';
+        }
         return null;
     }
     return check.fix;
@@ -5993,6 +6000,7 @@ function _acquirePublishGeoFix(opts) {
     var timeoutMs = (typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0) ? opts.timeoutMs : _PUBLISH_GEO_TIMEOUT_MS;
     var watchdogMs = (typeof opts.watchdogMs === 'number' && opts.watchdogMs > timeoutMs) ? opts.watchdogMs : (timeoutMs + 500);
 
+    var settledSync = false;
     var p = new Promise(function(resolve) {
         var settled = false;
         var timer = setTimeout(function() {
@@ -6013,6 +6021,7 @@ function _acquirePublishGeoFix(opts) {
         function finishSuccess(pos) {
             if (settled) return;
             settled = true;
+            settledSync = true;
             if (timer) clearTimeout(timer);
             clearInFlightIfOwner();
             if (!isCurrentEpoch()) {
@@ -6052,6 +6061,7 @@ function _acquirePublishGeoFix(opts) {
         function finishFailure(reason) {
             if (settled) return;
             settled = true;
+            settledSync = true;
             if (timer) clearTimeout(timer);
             clearInFlightIfOwner();
             if (!isCurrentEpoch()) {
@@ -6095,7 +6105,9 @@ function _acquirePublishGeoFix(opts) {
         }
     });
 
-    state._geoInFlightPromise = p;
+    if (!settledSync && state._geoInFlightSeq === seq && state._geoInFlightEpoch === epoch) {
+        state._geoInFlightPromise = p;
+    }
     return p;
 }
 
@@ -6114,10 +6126,12 @@ function _awaitPublishGeoFix() {
         var guardTimer = setTimeout(function() {
             if (guardDone) return;
             guardDone = true;
-            if (!state.currentGeoCoords && state.currentGeoStatus === 'pending') {
+            var freshFix = _getFreshPublishGeoFix();
+            if (!freshFix && state.currentGeoStatus === 'pending') {
+                state.currentGeoCoords = null;
                 state.currentGeoStatus = 'timeout';
             }
-            resolve(Boolean(_getFreshPublishGeoFix()));
+            resolve(Boolean(freshFix));
         }, _PUBLISH_GEO_WATCHDOG_MS);
 
         Promise.resolve(active).then(function(ok) {
@@ -9176,123 +9190,135 @@ function playFeedAudio(audioUrl) {
 window.playFeedAudio = playFeedAudio;
 
 async function publishCapturedMoment() {
+  if (state._publishMomentInFlight) return;
+  var pubBtn = document.querySelector('button[onclick="publishCapturedMoment()"]');
+  if (pubBtn && pubBtn.disabled) return;
+  state._publishMomentInFlight = true;
+
   var mutEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
   var mutToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
   var captionInput = document.getElementById('reviewCaptionInput');
   var caption = captionInput ? captionInput.value.trim() : '';
   if (!caption) caption = 'Late evening. Finally quiet.';
 
-  showToast('Publishing your unfiltered moment... 🚀');
-
-  var approxLocName = state.currentGeoApprox ?
-    (state.currentGeoApprox.startsWith('Near ') ? state.currentGeoApprox : ('Near ' + state.currentGeoApprox)) :
-    (state.currentUser ? ('Near Quad · ' + (state.currentUser.campus || 'Supaul')) : 'Near Quad · Supaul');
-
-  // Ensure the existing 3.0s ambient recording (started at shutter, running in the
-  // background) is attached before building the payload. Publish is the ONLY place
-  // the visual capture path waits for audio, and only when Publish is tapped.
-  if (window.KandidCameraEngine && typeof KandidCameraEngine.awaitPendingAudio === 'function') {
-    await KandidCameraEngine.awaitPendingAudio();
-  }
-
-  var reviewCtx = state.reviewCameraContext || state.cameraContext;
-  var isPerspective = Boolean(reviewCtx && reviewCtx.mode === 'PERSPECTIVE' && reviewCtx.clusterId);
+  var origText = pubBtn ? pubBtn.innerHTML : '';
+  var data = null;
   var payload;
+  var isPerspective = false;
+  var reviewCtx = null;
+  var geoUnavailable = false;
 
-  if (isPerspective) {
-    var perspClusterId = reviewCtx.clusterId;
-    var perspCommId = (reviewCtx && reviewCtx.communityId) || '';
-    var perspLoc = (reviewCtx && reviewCtx.clusterName) || approxLocName;
-    payload = {
-      caption: caption,
-      circle: 'campus',
-      region: 'all',
-      locationCity: approxLocName,
-      community: '',
-      community_id: perspCommId,
-      primary_community_id: perspCommId,
-      context_community_id: '',
-      context_location: perspLoc,
-      mainImg: state.capturedMomentData ? state.capturedMomentData.mainImg : '',
-      pipImg: state.capturedMomentData ? state.capturedMomentData.pipImg : '',
-      audioData: state.capturedMomentData ? state.capturedMomentData.audioData : '',
-      audioDuration: '3.0s',
-      iso: 'ISO 400',
-      aperture: 'f/2.8',
-      shutter: '1/250s',
-      is_daily_mission: false,
-      event_id: state.activeEventId || '',
-      cluster_id: perspClusterId
-    };
-  } else {
-    var selectedJoinedCommunity = state.reviewDestinationMode === 'community' ? getReviewSelectedCommunity() : null;
-    if (state.reviewDestinationMode === 'community' && !selectedJoinedCommunity) {
-      showToast('That community is no longer available. Choose a destination.');
-      return;
+  try {
+    showToast('Publishing your unfiltered moment... 🚀');
+
+    var approxLocName = state.currentGeoApprox ?
+      (state.currentGeoApprox.startsWith('Near ') ? state.currentGeoApprox : ('Near ' + state.currentGeoApprox)) :
+      (state.currentUser ? ('Near Quad · ' + (state.currentUser.campus || 'Supaul')) : 'Near Quad · Supaul');
+
+    // Ensure the existing 3.0s ambient recording (started at shutter, running in the
+    // background) is attached before building the payload. Publish is the ONLY place
+    // the visual capture path waits for audio, and only when Publish is tapped.
+    if (window.KandidCameraEngine && typeof KandidCameraEngine.awaitPendingAudio === 'function') {
+      await KandidCameraEngine.awaitPendingAudio();
     }
 
-    var isPersonalFeed = !selectedJoinedCommunity;
-    var chosenCommunity = isPersonalFeed ? 'Personal (Feed)' : selectedJoinedCommunity.name;
-    var chosenCommId = isPersonalFeed ? '' : selectedJoinedCommunity.id;
-    var finalCommId = isPersonalFeed ? '' : chosenCommId;
-    var finalPrimaryComm = isPersonalFeed ? '' : chosenCommId;
+    reviewCtx = state.reviewCameraContext || state.cameraContext;
+    isPerspective = Boolean(reviewCtx && reviewCtx.mode === 'PERSPECTIVE' && reviewCtx.clusterId);
 
-    payload = {
-      caption: caption,
-      circle: state.activeCircle || 'campus',
-      region: 'all',
-      locationCity: approxLocName,
-      community: chosenCommunity,
-      community_id: finalCommId,
-      primary_community_id: finalPrimaryComm,
-      context_community_id: '',
-      context_location: approxLocName,
-      mainImg: state.capturedMomentData ? state.capturedMomentData.mainImg : '',
-      pipImg: state.capturedMomentData ? state.capturedMomentData.pipImg : '',
-      audioData: state.capturedMomentData ? state.capturedMomentData.audioData : '',
-      audioDuration: '3.0s',
-      iso: 'ISO 400',
-      aperture: 'f/2.8',
-      shutter: '1/250s',
-      is_daily_mission: (state.activeScreen === 'mission'),
-      event_id: state.activeEventId || '',
-      cluster_id: ''
-    };
-  }
+    if (isPerspective) {
+      var perspClusterId = reviewCtx.clusterId;
+      var perspCommId = (reviewCtx && reviewCtx.communityId) || '';
+      var perspLoc = (reviewCtx && reviewCtx.clusterName) || approxLocName;
+      payload = {
+        caption: caption,
+        circle: 'campus',
+        region: 'all',
+        locationCity: approxLocName,
+        community: '',
+        community_id: perspCommId,
+        primary_community_id: perspCommId,
+        context_community_id: '',
+        context_location: perspLoc,
+        mainImg: state.capturedMomentData ? state.capturedMomentData.mainImg : '',
+        pipImg: state.capturedMomentData ? state.capturedMomentData.pipImg : '',
+        audioData: state.capturedMomentData ? state.capturedMomentData.audioData : '',
+        audioDuration: '3.0s',
+        iso: 'ISO 400',
+        aperture: 'f/2.8',
+        shutter: '1/250s',
+        is_daily_mission: false,
+        event_id: state.activeEventId || '',
+        cluster_id: perspClusterId
+      };
+    } else {
+      var selectedJoinedCommunity = state.reviewDestinationMode === 'community' ? getReviewSelectedCommunity() : null;
+      if (state.reviewDestinationMode === 'community' && !selectedJoinedCommunity) {
+        showToast('That community is no longer available. Choose a destination.');
+        return;
+      }
 
-  var hasFreshFix = (typeof _getFreshPublishGeoFix === 'function')
-    ? Boolean(_getFreshPublishGeoFix())
-    : Boolean(state.currentGeoCoords);
-  if (!hasFreshFix) {
-    // Wait for any active camera-open GPS request (or run one bounded attempt)
-    // so a capture made straight after opening the camera still carries a fix.
-    // A denial or timeout is safe: the moment publishes normally without
-    // coordinates and is explicitly excluded from distance-based Nearby.
-    try { await _awaitPublishGeoFix(); } catch (e) {}
-  }
-  Object.assign(payload, _publishGeoFields());
-  var geoUnavailable = !payload.locationCoords;
-  if (geoUnavailable) {
-    console.warn('[KandidGeo] Publishing moment without Nearby coordinates (status=' + String(state.currentGeoStatus || 'unavailable') + ')');
-  }
+      var isPersonalFeed = !selectedJoinedCommunity;
+      var chosenCommunity = isPersonalFeed ? 'Personal (Feed)' : selectedJoinedCommunity.name;
+      var chosenCommId = isPersonalFeed ? '' : selectedJoinedCommunity.id;
+      var finalCommId = isPersonalFeed ? '' : chosenCommId;
+      var finalPrimaryComm = isPersonalFeed ? '' : chosenCommId;
 
-  var pubBtn = document.querySelector('button[onclick="publishCapturedMoment()"]');
-  var origText = pubBtn ? pubBtn.innerHTML : '';
-  if (pubBtn) {
-    pubBtn.disabled = true;
-    pubBtn.innerHTML = '<span class="inline-block animate-pulse">🚀</span> PUBLISHING...';
-    pubBtn.classList.add('opacity-70', 'cursor-not-allowed');
-  }
+      payload = {
+        caption: caption,
+        circle: state.activeCircle || 'campus',
+        region: 'all',
+        locationCity: approxLocName,
+        community: chosenCommunity,
+        community_id: finalCommId,
+        primary_community_id: finalPrimaryComm,
+        context_community_id: '',
+        context_location: approxLocName,
+        mainImg: state.capturedMomentData ? state.capturedMomentData.mainImg : '',
+        pipImg: state.capturedMomentData ? state.capturedMomentData.pipImg : '',
+        audioData: state.capturedMomentData ? state.capturedMomentData.audioData : '',
+        audioDuration: '3.0s',
+        iso: 'ISO 400',
+        aperture: 'f/2.8',
+        shutter: '1/250s',
+        is_daily_mission: (state.activeScreen === 'mission'),
+        event_id: state.activeEventId || '',
+        cluster_id: ''
+      };
+    }
 
-  var data = await apiRequest('/api/moments/capture', {
-    method: 'POST',
-    body: JSON.stringify(payload)
-  });
+    if (pubBtn) {
+      pubBtn.disabled = true;
+      pubBtn.innerHTML = '<span class="inline-block animate-pulse">🚀</span> PUBLISHING...';
+      pubBtn.classList.add('opacity-70', 'cursor-not-allowed');
+    }
 
-  if (pubBtn) {
-    pubBtn.disabled = false;
-    pubBtn.innerHTML = origText;
-    pubBtn.classList.remove('opacity-70', 'cursor-not-allowed');
+    var hasFreshFix = (typeof _getFreshPublishGeoFix === 'function')
+      ? Boolean(_getFreshPublishGeoFix())
+      : Boolean(state.currentGeoCoords);
+    if (!hasFreshFix) {
+      // Wait for any active camera-open GPS request (or run one bounded attempt)
+      // so a capture made straight after opening the camera still carries a fix.
+      // A denial or timeout is safe: the moment publishes normally without
+      // coordinates and is explicitly excluded from distance-based Nearby.
+      try { await _awaitPublishGeoFix(); } catch (e) {}
+    }
+    Object.assign(payload, _publishGeoFields());
+    geoUnavailable = !payload.locationCoords;
+    if (geoUnavailable) {
+      console.warn('[KandidGeo] Publishing moment without Nearby coordinates (status=' + String(state.currentGeoStatus || 'unavailable') + ')');
+    }
+
+    data = await apiRequest('/api/moments/capture', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  } finally {
+    state._publishMomentInFlight = false;
+    if (pubBtn) {
+      pubBtn.disabled = false;
+      pubBtn.innerHTML = origText;
+      pubBtn.classList.remove('opacity-70', 'cursor-not-allowed');
+    }
   }
 
   if (data && data.success) {

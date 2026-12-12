@@ -675,6 +675,146 @@ async function run() {
       /unsupported/.test(lastToast));
   }
 
+  // 9.10 Synchronous denial/timeout/unavailable allows subsequent retry & camera reopen recovery,
+  //      and expired TTL triggers fresh acquisition or clean timeout without leaking in-flight Promise.
+  {
+    for (const syncErr of [
+      { code: 1, name: "denial" },
+      { code: 3, name: "timeout" },
+      { code: 2, name: "unavailable" },
+    ]) {
+      let allowFix = false;
+      const env = makeCaptureEnv({
+        onGetCurrentPosition: function (req) {
+          if (!allowFix) {
+            req.failure({ code: syncErr.code, message: syncErr.name });
+          } else {
+            req.success({ coords: { latitude: 12.9719, longitude: 77.5949, accuracy: 15 } });
+          }
+        },
+      });
+      await env.sandbox.openCameraStudio();
+      check("9.10a sync " + syncErr.name + " clears _geoInFlightPromise", env.sandbox.state._geoInFlightPromise === null);
+      allowFix = true;
+      await env.sandbox.publishCapturedMoment();
+      const sent = env.calls.publishPayloads[0] || {};
+      check("9.10a sync " + syncErr.name + " recovers on publish retry (" + env.calls.geoRequests.length + " calls)",
+        env.calls.geoRequests.length === 2 && sent.locationCoords === "12.9719,77.5949" && env.sandbox.state.currentGeoStatus === "ready",
+        String(sent.locationCoords) + " calls=" + env.calls.geoRequests.length);
+    }
+
+    // Reopen camera after earlier failure recovers cleanly and updates coords
+    let phase = "fail";
+    const envReopen = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        if (phase === "fail") {
+          req.failure({ code: 3, message: "sync timeout" });
+        } else {
+          req.success({ coords: { latitude: 12.9822, longitude: 77.6022, accuracy: 12 } });
+        }
+      },
+    });
+    await envReopen.sandbox.openCameraStudio();
+    check("9.10b first open leaves null coords & clears inFlight", envReopen.sandbox.state.currentGeoCoords === null && envReopen.sandbox.state._geoInFlightPromise === null);
+    envReopen.sandbox.KandidCameraEngine.stop();
+    phase = "succeed";
+    await envReopen.sandbox.openCameraStudio();
+    await envReopen.sandbox.publishCapturedMoment();
+    check("9.10b reopen acquires coordinates and publishes them",
+      envReopen.calls.geoRequests.length === 2 &&
+      envReopen.calls.publishPayloads[0] &&
+      envReopen.calls.publishPayloads[0].locationCoords === "12.9822,77.6022");
+
+    // Expired synchronous fix triggers fresh acquisition after TTL expiry
+    let stepIdx = 0;
+    const envTtl = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        stepIdx++;
+        if (stepIdx === 1) {
+          req.success({ coords: { latitude: 12.91, longitude: 77.51, accuracy: 20 } });
+        } else {
+          req.success({ coords: { latitude: 12.995, longitude: 77.615, accuracy: 11 } });
+        }
+      },
+    });
+    await envTtl.sandbox.captureCurrentGeoLocation();
+    check("9.10c sync success clears _geoInFlightPromise", envTtl.sandbox.state._geoInFlightPromise === null);
+    envTtl.sandbox.state.currentGeoCoords.at = Date.now() - 350000;
+    await envTtl.sandbox.publishCapturedMoment();
+    const sentTtl = envTtl.calls.publishPayloads[0] || {};
+    check("9.10c expired cached fix reacquires fresh coordinates",
+      envTtl.calls.geoRequests.length === 2 && sentTtl.locationCoords === "12.995,77.615",
+      String(sentTtl.locationCoords));
+
+    // Expired cached fix followed by hung request clears expired coords and sets timeout status
+    const envExpiredHang = makeCaptureEnv({ manualTimers: true });
+    envExpiredHang.sandbox.state.currentGeoCoords = { lat: 12.9, lon: 77.5, accuracy: 10, at: Date.now() - 350000 };
+    envExpiredHang.sandbox.state.currentGeoStatus = "ready";
+    const hungPub = envExpiredHang.sandbox.publishCapturedMoment();
+    await new Promise(function (r) { setImmediate(r); });
+    envExpiredHang.fireTimers(8000);
+    await hungPub;
+    const sentHung = envExpiredHang.calls.publishPayloads[0] || {};
+    check("9.10d expired hung publish clears stale coords and marks timeout",
+      envExpiredHang.sandbox.state.currentGeoCoords === null &&
+      envExpiredHang.sandbox.state.currentGeoStatus === "timeout" &&
+      sentHung.locationCoords === undefined &&
+      /timed out/.test(envExpiredHang.calls.toasts[envExpiredHang.calls.toasts.length - 1] || ""));
+
+    // Stale late success from an earlier seq must NOT overwrite a newer valid fix
+    const envStaleSuccess = makeCaptureEnv({ manualTimers: true });
+    const reqOldP = envStaleSuccess.sandbox.captureCurrentGeoLocation();
+    const oldReq = envStaleSuccess.calls.geoRequests[0];
+    envStaleSuccess.sandbox.state._geoInFlightPromise = null;
+    const reqNewP = envStaleSuccess.sandbox.captureCurrentGeoLocation();
+    const newReq = envStaleSuccess.calls.geoRequests[1];
+    newReq.success({ coords: { latitude: 13.01, longitude: 77.71, accuracy: 10 } });
+    await reqNewP;
+    oldReq.success({ coords: { latitude: 12.01, longitude: 76.01, accuracy: 30 } });
+    await reqOldP;
+    check("9.10e stale late success cannot overwrite newer valid fix",
+      envStaleSuccess.sandbox.state.currentGeoCoords && envStaleSuccess.sandbox.state.currentGeoCoords.lat === 13.01);
+  }
+
+  // 9.11 Duplicate publish prevented while awaiting pending GPS, and button state always restored.
+  {
+    const env = makeCaptureEnv({ manualTimers: true });
+    const pubBtn = env.sandbox.document.getElementById("publishBtn");
+    pubBtn.disabled = false;
+    pubBtn.innerHTML = "SHARE MOMENT";
+    await env.sandbox.openCameraStudio();
+
+    const pFirst = env.sandbox.publishCapturedMoment();
+    await new Promise(function (r) { setImmediate(r); });
+    check("9.11 pubBtn disabled immediately while awaiting GPS", pubBtn.disabled === true && /PUBLISHING/.test(pubBtn.innerHTML));
+    const pSecond = env.sandbox.publishCapturedMoment();
+    env.calls.geoRequests[0].success({ coords: { latitude: 12.976, longitude: 77.596, accuracy: 14 } });
+    await Promise.all([pFirst, pSecond]);
+    check("9.11 duplicate publish prevented during GPS await", env.calls.publishPayloads.length === 1);
+    check("9.11 pubBtn restored after success", pubBtn.disabled === false && pubBtn.innerHTML === "SHARE MOMENT");
+
+    // Verify button state restored on failed POST /api/moments/capture too
+    const envErr = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        req.success({ coords: { latitude: 12.977, longitude: 77.597, accuracy: 14 } });
+      },
+    });
+    const errBtn = envErr.sandbox.document.getElementById("publishBtn");
+    errBtn.disabled = false;
+    errBtn.innerHTML = "SHARE MOMENT";
+    envErr.sandbox.apiRequest = async function () {
+      throw new Error("network boom");
+    };
+    let threw = false;
+    try {
+      await envErr.sandbox.publishCapturedMoment();
+    } catch (e) {
+      threw = true;
+    }
+    check("9.11 pubBtn & in-flight flag restored even on request error",
+      threw === true && errBtn.disabled === false && errBtn.innerHTML === "SHARE MOMENT" && envErr.sandbox.state._publishMomentInFlight === false);
+  }
+
   console.log("\n" + (failures === 0 ? "OK" : "FAILED") + " - " + checks + " checks, " + failures + " failure(s)");
   process.exit(failures === 0 ? 0 : 1);
 }
