@@ -7771,6 +7771,8 @@ def _chat_expiration_worker():
 
 
 class KandidHandler(SimpleHTTPRequestHandler):
+    _ASSET_VERSION_QUERY_RE = re.compile(r"^v=[0-9a-f]{12}$")
+
     # Static assets that may be cached by browsers/CDNs (API responses never are).
     STATIC_CACHEABLE_EXTS = (
         ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp",
@@ -7843,6 +7845,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # Request boundary: nothing request-scoped may survive into the next
             # request served by this handler instance.
             self._nearby_location_body = None
+            self._is_invite_request = False
+            self._manual_cache_control_sent = False
             # B1: deterministic release of any pooled connection left open by
             # this request thread. Guarded so a release error can never mask
             # the response already sent above.
@@ -7878,15 +7882,107 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return None
         return '"%x-%x"' % (int(st.st_mtime), st.st_size)
 
+    @staticmethod
+    def _is_safe_restrictive_cache_override(value):
+        """True only when an explicit override enforces no-store using restrictive directives only."""
+        if not isinstance(value, str):
+            return False
+        raw_parts = [part.strip().lower() for part in value.split(",") if part.strip()]
+        if not raw_parts:
+            return False
+        allowed_directives = {"no-store", "no-cache", "private", "must-revalidate"}
+        directives = set()
+        for part in raw_parts:
+            if "=" in part or part not in allowed_directives:
+                return False
+            directives.add(part)
+        return "no-store" in directives
+
+    def _is_valid_versioned_code_asset(self, req_path, raw_query):
+        """True only when raw_query is one canonical v=<12-hex> matching on-disk bytes."""
+        if not raw_query or not self._ASSET_VERSION_QUERY_RE.fullmatch(raw_query):
+            return False
+        try:
+            parsed_qs = parse_qs(raw_query, keep_blank_values=True, strict_parsing=True)
+        except ValueError:
+            return False
+        v_vals = parsed_qs.get("v")
+        if list(parsed_qs.keys()) != ["v"] or not v_vals or len(v_vals) != 1:
+            return False
+        static_root = os.path.realpath(STATIC_DIR)
+        fs_path = os.path.realpath(self.translate_path(req_path))
+        try:
+            if os.path.commonpath([static_root, fs_path]) != static_root:
+                return False
+        except ValueError:
+            return False
+        if not os.path.isfile(fs_path):
+            return False
+        expected_v = release_identity.get_asset_version(fs_path)
+        return bool(expected_v and v_vals[0] == expected_v)
+
+    def _classify_response_policy(self, req_path, raw_query, status, method, is_api, is_admin, cache_override):
+        """Explicitly classify response cache policy, CORS emission, and Vary: Origin."""
+        req_lower = (req_path or "").lower()
+        is_private_attachment = "chat_attachments" in req_lower
+        has_auth_header = bool((self.headers.get("Authorization") or "").strip())
+
+        # Security overrides may only tighten to no-store (never grant public cacheability).
+        if cache_override:
+            if self._is_safe_restrictive_cache_override(cache_override):
+                return ("explicit_override", cache_override, True, True)
+            return ("rejected_unsafe_override", "no-cache, no-store, must-revalidate", True, True)
+
+        if status not in (200, 304):
+            return ("non_cacheable_status", "no-cache, no-store, must-revalidate", True, True)
+
+        if is_api or is_admin or is_private_attachment or method == "OPTIONS":
+            return ("api_admin_private_preflight", "no-cache, no-store, must-revalidate", True, True)
+
+        if req_lower.startswith("/uploads/"):
+            # Upload filenames are non-content-addressed random hex and can be unlinked/re-used.
+            return ("upload_media", "public, max-age=300, s-maxage=0, must-revalidate", True, True)
+
+        if req_lower == "/sw.js":
+            return ("service_worker", "no-cache, no-store, must-revalidate", False, False)
+
+        if req_lower in ("/", "/index.html"):
+            if raw_query or has_auth_header:
+                return ("dynamic_or_auth_html", "no-cache, no-store, must-revalidate", True, True)
+            return ("shell_html", "public, max-age=0, must-revalidate", True, True)
+
+        if req_lower.endswith((".js", ".css")):
+            if self._is_valid_versioned_code_asset(req_path, raw_query):
+                return ("versioned_code_asset", "public, max-age=31536000, immutable", False, False)
+            if not raw_query:
+                return ("unversioned_code_asset", "public, max-age=86400, s-maxage=0", False, False)
+            return ("invalid_version_code_asset", "no-cache, no-store, must-revalidate", False, False)
+
+        if req_lower == "/manifest.json" or req_lower.endswith(self.STATIC_CACHEABLE_EXTS):
+            if req_lower.endswith((".html", ".htm")):
+                if has_auth_header:
+                    return ("auth_static_page", "no-cache, no-store, must-revalidate", True, True)
+                return ("public_static_page", "public, max-age=300, must-revalidate", False, False)
+            return ("public_static_asset", "public, max-age=86400, s-maxage=300", False, False)
+
+        return ("default_uncacheable", "no-cache, no-store, must-revalidate", True, True)
+
     def end_headers(self):
-        # ---- Cache policy: API responses stay non-cacheable; uploads immutable; static assets cacheable ----
+        # ---- Explicit response cache & CORS policy classification ----
+        import posixpath
         parsed_url = urlparse(self.path)
-        req_path = parsed_url.path
+        raw_path = re.sub(r"/+", "/", urllib.parse.unquote(parsed_url.path or "/"))
+        norm_path = posixpath.normpath(raw_path)
+        if raw_path.endswith("/") and norm_path != "/":
+            norm_path = norm_path + "/"
+        req_path = norm_path
+        req_lower = req_path.lower()
         status = getattr(self, "_response_status", 0)
-        is_api = req_path.startswith(("/api", "/health"))
-        is_admin = req_path in ("/admin", "/admin/", "/admin.html", "/admin.js") or req_path.startswith("/admin/")
-        is_invite = req_path.startswith(("/invite/", "/i/"))
-        is_cacheable_status = status in (200, 304)
+        is_api = req_lower == "/api" or req_lower.startswith(("/api/", "/health"))
+        is_admin = req_lower in ("/admin", "/admin/", "/admin.html", "/admin.js") or req_lower.startswith("/admin/")
+        is_invite_override = getattr(self, "_is_invite_request", False)
+        self._is_invite_request = False
+        is_invite = bool(is_invite_override or req_lower.startswith(("/invite/", "/i/")))
         # One-response override, set by send_json(headers=...); cleared so it
         # cannot leak into a later response handled by this connection.
         cache_override = getattr(self, "_cache_control_override", None)
@@ -7895,57 +7991,61 @@ class KandidHandler(SimpleHTTPRequestHandler):
         # metadata ETag would describe bytes this response did not serve.
         skip_static_etag = getattr(self, "_skip_static_etag", False)
         self._skip_static_etag = False
+        manual_cc_sent = getattr(self, "_manual_cache_control_sent", False)
+        self._manual_cache_control_sent = False
 
-        if cache_override:
-            cache_control = cache_override
-        elif is_cacheable_status and not is_api and not is_admin and req_path.startswith("/uploads/"):
-            cache_control = "public, max-age=31536000, immutable"
-        elif is_cacheable_status and not is_api and not is_admin and req_path == "/" and not parsed_url.query:
-            cache_control = "public, max-age=300, must-revalidate"
-        elif is_cacheable_status and not is_api and not is_admin and (req_path == "/manifest.json" or req_path.lower().endswith(self.STATIC_CACHEABLE_EXTS)):
-            cache_control = "public, max-age=86400"
-        else:
-            cache_control = "no-cache, no-store, must-revalidate"
+        _resp_class, cache_control, emit_cors, emit_vary_origin = self._classify_response_policy(
+            req_path,
+            parsed_url.query,
+            status,
+            getattr(self, "command", ""),
+            is_api,
+            is_admin,
+            cache_override,
+        )
 
-        if not is_admin:
+        is_manual_admin_shell = bool(manual_cc_sent and not cache_override)
+        if not is_manual_admin_shell:
             self.send_header("Cache-Control", cache_control)
             if cache_control.startswith("no-cache"):
                 self.send_header("Pragma", "no-cache")
                 self.send_header("Expires", "0")
-            elif status == 200 and not skip_static_etag:
+            elif status == 200 and not skip_static_etag and "no-store" not in cache_control.lower():
                 etag_path = "/index.html" if req_path == "/" else req_path
                 etag = self._static_asset_etag(self.translate_path(etag_path))
                 if etag:
                     self.send_header("ETag", etag)
 
-        if is_api or is_admin or is_invite or "chat_attachments" in req_path:
+        if is_api or is_admin or is_invite or "chat_attachments" in req_lower:
             self.send_header("X-Robots-Tag", "noindex, nofollow")
 
         # CORS Origin Control
-        origin = self.headers.get("Origin", "").strip()
-        self.send_header("Vary", "Origin")
+        if emit_vary_origin:
+            self.send_header("Vary", "Origin")
 
-        if is_production_env():
-            allowed_origins = [
-                APP_URL,
-                "https://kindid.in",
-                "https://www.kindid.in",
-                "https://kandid-app-1.onrender.com",
-                "https://kandid.app",
-                "https://kandid.in",
-                "https://www.kandid.in",
-            ]
-            allowed_origins = [o.strip() for o in allowed_origins if o and o.strip()]
-            if origin in allowed_origins:
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Access-Control-Allow-Credentials", "true")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-User-Id")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        else:
-            if origin:
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-User-Id")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        if emit_cors:
+            origin = self.headers.get("Origin", "").strip()
+            if is_production_env():
+                allowed_origins = [
+                    APP_URL,
+                    "https://kindid.in",
+                    "https://www.kindid.in",
+                    "https://kandid-app-1.onrender.com",
+                    "https://kandid.app",
+                    "https://kandid.in",
+                    "https://www.kandid.in",
+                ]
+                allowed_origins = [o.strip() for o in allowed_origins if o and o.strip()]
+                if origin in allowed_origins:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Access-Control-Allow-Credentials", "true")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-User-Id")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+            else:
+                if origin:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-User-Id")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 
         # HTTP Security Headers
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -8062,10 +8162,25 @@ class KandidHandler(SimpleHTTPRequestHandler):
             pass
         return super().send_head()
 
+    def _rewrite_invite_path(self, req_path, raw_query):
+        """Preserve invite classification and query string before rewriting to static target."""
+        if not (req_path.startswith("/invite/") or req_path.startswith("/i/")):
+            return False
+        self._is_invite_request = True
+        asset_match = re.search(r"/(?:invite|i)/([^/]+\.(css|js|svg|png|jpg|jpeg|ico|json|woff2?|ttf))$", req_path)
+        candidate = "/" + asset_match.group(1) if asset_match else None
+        if candidate and not is_blocked_static_path(candidate.lower()):
+            target = candidate
+        else:
+            target = "/index.html"
+        self.path = f"{target}?{raw_query}" if raw_query else target
+        return True
+
     def do_HEAD(self):
         import posixpath
         from urllib.parse import unquote
-        norm_path = posixpath.normpath(unquote(urlparse(self.path).path))
+        parsed_head = urlparse(self.path)
+        norm_path = posixpath.normpath(unquote(parsed_head.path))
         if is_blocked_static_path(norm_path):
             self.send_response(403)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -8124,6 +8239,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return super().do_HEAD()
         if norm_path in ["/terms", "/terms/"]:
             self.path = "/terms.html"
+            return super().do_HEAD()
+        if self._rewrite_invite_path(parsed_head.path, parsed_head.query):
             return super().do_HEAD()
         return super().do_HEAD()
 
@@ -8221,6 +8338,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
                 self.send_header("Pragma", "no-cache")
                 self.send_header("Expires", "0")
+                self._manual_cache_control_sent = True
                 self.end_headers()
                 self.wfile.write(content)
                 return
@@ -8237,6 +8355,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
                 self.send_header("Pragma", "no-cache")
                 self.send_header("Expires", "0")
+                self._manual_cache_control_sent = True
                 self.end_headers()
                 self.wfile.write(content)
                 return
@@ -9001,12 +9120,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "time": datetime.now().isoformat()
             })
 
-        if path.startswith("/invite/") or path.startswith("/i/"):
-            asset_match = re.search(r"/(?:invite|i)/([^/]+\.(css|js|svg|png|jpg|jpeg|ico|json|woff2?|ttf))$", path)
-            if asset_match:
-                self.path = "/" + asset_match.group(1)
-                return super().do_GET()
-            self.path = "/index.html"
+        if self._rewrite_invite_path(path, parsed.query):
             return super().do_GET()
 
         if path in ["/about", "/about/"]:
@@ -12689,7 +12803,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", att.get("mime_type", "image/jpeg"))
                 self.send_header("Content-Length", str(len(content)))
-                self.send_header("Cache-Control", "private, no-transform, max-age=86400")
                 self.end_headers()
                 self.wfile.write(content)
                 return
