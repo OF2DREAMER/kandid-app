@@ -53,6 +53,9 @@ jobs:
             test_build_identity \
             test_asset_cache_busting \
             test_connection_accept_xp \
+            test_connection_request_card_affiliation \
+            test_search_query_normalization \
+            test_search_user_exact \
             test_verify_deploy_script \
             test_environment_secret_matrix 2>&1 | tee unittest-py314.log
 
@@ -76,3 +79,43 @@ jobs:
             exit 1
           fi
           echo "All Python 3.14.3 tests executed and passed (test_connection_accept_xp: $ran)."
+
+      - name: Require connection-request and search suites to execute
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -s unittest-py314.log ]; then
+            echo "::error::unittest-py314.log is missing or empty; the tests did not run."
+            exit 1
+          fi
+          if grep -Eq "skipped=[1-9]|skipped '" unittest-py314.log; then
+            echo "::error::A connection-request or search test was skipped."
+            grep -nE "skipped=[1-9]|skipped '" unittest-py314.log
+            exit 1
+          fi
+          if grep -Eq "^(FAIL|ERROR):|FAILED \(" unittest-py314.log; then
+            echo "::error::Test failures or errors recorded in unittest-py314.log."
+            grep -nE "^(FAIL|ERROR):|FAILED \(" unittest-py314.log
+            exit 1
+          fi
+          total=0
+          check_suite() {
+            local suite="$1" expected="$2" ran
+            ran=$(grep -cE "\\(${suite}\\.[A-Za-z0-9_]+\\.test_[A-Za-z0-9_]+\\)" unittest-py314.log || true)
+            if [ "$ran" -ne "$expected" ]; then
+              echo "::error::Expected $expected $suite tests to execute, found $ran."
+              grep -nE "${suite}\\." unittest-py314.log || true
+              exit 1
+            fi
+            echo "$suite: $ran/$expected tests executed."
+            total=$((total + ran))
+          }
+          check_suite test_connection_request_card_affiliation 6
+          check_suite test_search_query_normalization 5
+          check_suite test_search_user_exact 11
+          if [ "$total" -ne 22 ]; then
+            echo "::error::Expected 22 connection-request and search tests to execute, found $total."
+            exit 1
+          fi
+          echo "All 22 connection-request and search tests executed, passed, and none were skipped."
