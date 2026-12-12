@@ -56,6 +56,7 @@ function makeElement(id) {
     style: {},
     className: "",
     textContent: "",
+    value: "",
     dataset: {},
     children: [],
     classList: makeClassList(),
@@ -66,6 +67,7 @@ function makeElement(id) {
       }
       return null;
     },
+    querySelectorAll: function () { return []; },
     appendChild: function (child) { el.children.push(child); return child; },
   };
   let html = "";
@@ -333,6 +335,345 @@ async function run() {
   let openedSurface = null;
   vm.runInNewContext(communityFn + "\nopenCommunitySurface();", { selectSubTab: function (c) { openedSurface = c; } });
   check("openCommunitySurface helper routes to the Community tab", openedSurface === "campus", String(openedSurface));
+
+  // 9. End-to-end capture geolocation coordinator & publish payload regressions.
+  const CAPTURE_GEO_BLOCK = sliceBetween("state.currentGeoApprox = '';", "// =====================================================================\n// COUNT-FREE COLLECTIVE REACTIONS");
+  const CAMERA_ENGINE_SLICE = sliceBetween("const KandidCameraEngine = {", "window.KandidCameraEngine = KandidCameraEngine;").replace(/^const KandidCameraEngine/, "var KandidCameraEngine");
+  const OPEN_CAMERA_FN = sliceBetween("// Legacy Adapter Bindings\nasync function openCameraStudio(source, communityId) {", "window.openCameraStudio = openCameraStudio;");
+  const NATIVE_CAPTURE_FN = sliceBetween("function handleNativeFileCapture(event) {", "window.handleNativeFileCapture = handleNativeFileCapture;");
+  const PUBLISH_FN = sliceBetween("async function publishCapturedMoment() {", "window.publishCapturedMoment = publishCapturedMoment;");
+  const LOGOUT_FN = sliceBetween("function logoutUser() {", "window.logoutUser = logoutUser;");
+
+  function makeCaptureEnv(opts) {
+    opts = opts || {};
+    const byId = new Map();
+    const calls = { geoRequests: [], geoOptions: [], publishPayloads: [], toasts: [], warns: [] };
+    const document = {
+      getElementById: function (id) {
+        if (!byId.has(id)) byId.set(id, makeElement(id));
+        return byId.get(id);
+      },
+      createElement: function (tag) { return makeElement(tag); },
+      querySelector: function (sel) {
+        if (sel === 'button[onclick="publishCapturedMoment()"]') return document.getElementById("publishBtn");
+        return null;
+      },
+      querySelectorAll: function () { return []; },
+      addEventListener: function () {},
+    };
+
+    const fakeTimers = [];
+    let timerId = 1;
+    const setTimeoutFn = opts.manualTimers
+      ? function (fn, ms) {
+          const rec = { id: timerId++, fn: fn, ms: ms, cleared: false };
+          fakeTimers.push(rec);
+          return rec.id;
+        }
+      : setTimeout;
+    const clearTimeoutFn = opts.manualTimers
+      ? function (id) {
+          const found = fakeTimers.find(function (t) { return t.id === id; });
+          if (found) found.cleared = true;
+        }
+      : clearTimeout;
+
+    const navigatorObj = opts.unsupported
+      ? {}
+      : {
+          geolocation: {
+            getCurrentPosition: function (success, failure, options) {
+              calls.geoOptions.push(options || {});
+              const req = {
+                index: calls.geoRequests.length,
+                success: success,
+                failure: failure,
+              };
+              calls.geoRequests.push(req);
+              if (typeof opts.onGetCurrentPosition === "function") {
+                opts.onGetCurrentPosition(req, calls);
+              }
+            },
+          },
+        };
+
+    const sandbox = {
+      console: {
+        log: function () {},
+        warn: function () { calls.warns.push(Array.prototype.slice.call(arguments).join(" ")); },
+        error: console.error,
+      },
+      setTimeout: setTimeoutFn,
+      clearTimeout: clearTimeoutFn,
+      setInterval: function () { return 1; },
+      clearInterval: function () {},
+      Date: Date,
+      Promise: Promise,
+      JSON: JSON,
+      Math: Math,
+      Object: Object,
+      Array: Array,
+      String: String,
+      Number: Number,
+      Boolean: Boolean,
+      isFinite: isFinite,
+      isNaN: isNaN,
+      document: document,
+      navigator: navigatorObj,
+      localStorage: { getItem: function () { return null; }, setItem: function () {}, removeItem: function () {} },
+      location: { reload: function () {} },
+      clearChatCachesForUser: function () {},
+      cameraModalHideTimer: null,
+      FileReader: function () {
+        this.onload = null;
+        this.readAsDataURL = function () {
+          if (this.onload) this.onload({ target: { result: "data:image/jpeg;base64,NATIVE" } });
+        };
+      },
+      state: {
+        activeScreen: "feed",
+        activeCircle: "foryou",
+        cameraContext: { mode: "NORMAL", clusterId: null, clusterName: null, communityId: null, source: "feed" },
+        reviewDestinationMode: "personal",
+        reviewJoinedCommunities: [],
+        capturedMomentData: { mainImg: "data:image/jpeg;base64,MAIN", pipImg: "data:image/jpeg;base64,PIP", audioData: "" },
+        currentUser: { id: "u_1", campus: "Delhi", location_city: "Bengaluru" },
+        feedState: {},
+        momentCache: {},
+        _feedSessionEpoch: 0,
+      },
+      showToast: function (msg) { calls.toasts.push(String(msg || "")); },
+      markDailyAlertCompleted: function () {},
+      closeMomentReview: function () {},
+      loadFeedMoments: async function () {},
+      loadCampusScreen: async function () {},
+      loadYouScreen: async function () {},
+      stopHardwareCameraStreams: function () {},
+      closeCameraStudio: function () {},
+      openMomentReview: function () {},
+      getReviewSelectedCommunity: function () { return null; },
+      _getFeedSessionEpoch: function () { return sandbox.state._feedSessionEpoch || 0; },
+      _getActiveAuthTokenValue: function () { return "tok_test"; },
+      apiRequest: async function (url, reqOpts) {
+        if (url === "/api/moments/capture") {
+          const parsed = typeof reqOpts.body === "string" ? JSON.parse(reqOpts.body) : reqOpts.body;
+          calls.publishPayloads.push(parsed);
+          return { success: true, post: { id: "p_cap_" + calls.publishPayloads.length } };
+        }
+        return { success: true };
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(
+      CAPTURE_GEO_BLOCK + "\n" + CAMERA_ENGINE_SLICE + "\n" + OPEN_CAMERA_FN + "\n" + NATIVE_CAPTURE_FN + "\n" + PUBLISH_FN + "\n" + LOGOUT_FN,
+      sandbox
+    );
+    sandbox.KandidCameraEngine.startMainPreview = async function () { return true; };
+    sandbox.KandidCameraEngine.discoverHardwareDevices = async function () {};
+    return {
+      sandbox: sandbox,
+      calls: calls,
+      byId: byId,
+      fireTimers: function (minMs) {
+        for (const t of fakeTimers.slice()) {
+          if (!t.cleared && (minMs === undefined || t.ms >= minMs)) {
+            t.cleared = true;
+            t.fn();
+          }
+        }
+      },
+    };
+  }
+
+  // 9.1 GPS success before camera opens preserves valid coordinates on publish.
+  {
+    const env = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        req.success({ coords: { latitude: 12.9716, longitude: 77.5946, accuracy: 14 } });
+      },
+    });
+    await env.sandbox.captureCurrentGeoLocation();
+    await env.sandbox.openCameraStudio();
+    await env.sandbox.publishCapturedMoment();
+    const sent = env.calls.publishPayloads[0] || {};
+    check("9.1 pre-camera GPS success sends locationCoords", sent.locationCoords === "12.9716,77.5946", sent.locationCoords);
+    check("9.1 pre-camera GPS success sends locationAccuracy", sent.locationAccuracy === 14, String(sent.locationAccuracy));
+    check("9.1 status is ready", env.sandbox.state.currentGeoStatus === "ready", env.sandbox.state.currentGeoStatus);
+  }
+
+  // 9.2 GPS success while camera is open carries coordinates into publish payload.
+  {
+    const env = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        setTimeout(function () {
+          req.success({ coords: { latitude: 12.975, longitude: 77.601, accuracy: 22 } });
+        }, 15);
+      },
+    });
+    await env.sandbox.openCameraStudio();
+    await new Promise(function (r) { setTimeout(r, 35); });
+    await env.sandbox.publishCapturedMoment();
+    const sent = env.calls.publishPayloads[0] || {};
+    check("9.2 in-camera GPS success attaches locationCoords", sent.locationCoords === "12.975,77.601", sent.locationCoords);
+    check("9.2 in-camera GPS success attaches locationAccuracy", sent.locationAccuracy === 22, String(sent.locationAccuracy));
+  }
+
+  // 9.3 Publish tapped while camera-open GPS request is still pending awaits the same request.
+  {
+    const env = makeCaptureEnv({ manualTimers: true });
+    await env.sandbox.openCameraStudio();
+    check("9.3 camera open starts one pending geo request", env.calls.geoRequests.length === 1);
+    check("9.3 coordinates still null while pending", env.sandbox.state.currentGeoCoords === null);
+    let publishDone = false;
+    const pubPromise = env.sandbox.publishCapturedMoment().then(function () { publishDone = true; });
+    await new Promise(function (r) { setImmediate(r); });
+    check("9.3 publish waits rather than spawning a second GPS call", env.calls.geoRequests.length === 1 && !publishDone);
+    env.calls.geoRequests[0].success({ coords: { latitude: 12.9811, longitude: 77.6122, accuracy: 9 } });
+    await pubPromise;
+    const sent = env.calls.publishPayloads[0] || {};
+    check("9.3 pending request resolved before publish POST", env.calls.publishPayloads.length === 1);
+    check("9.3 publish receives pending request coords", sent.locationCoords === "12.9811,77.6122", sent.locationCoords);
+    check("9.3 publish receives pending request accuracy", sent.locationAccuracy === 9, String(sent.locationAccuracy));
+  }
+
+  // 9.4 GPS permission denied clears stale cache, publishes photo safely, and surfaces failure.
+  {
+    const env = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        req.failure({ code: 1, message: "User denied Geolocation" });
+      },
+    });
+    env.sandbox.state.currentGeoCoords = { lat: 12.9, lon: 77.5, accuracy: 10, at: Date.now() };
+    await env.sandbox.captureCurrentGeoLocation();
+    check("9.4 denied clears cached coordinates", env.sandbox.state.currentGeoCoords === null);
+    check("9.4 denied sets explicit status", env.sandbox.state.currentGeoStatus === "denied");
+    env.sandbox.state.currentGeoApprox = "Bengaluru";
+    await env.sandbox.publishCapturedMoment();
+    const sent = env.calls.publishPayloads[0] || {};
+    const lastToast = env.calls.toasts[env.calls.toasts.length - 1] || "";
+    check("9.4 photo publishes without coordinates on denial", env.calls.publishPayloads.length === 1 && sent.locationCoords === undefined && sent.locationAccuracy === undefined);
+    check("9.4 city label never produces fabricated coords", sent.locationCity === "Near Bengaluru" && !("locationCoords" in sent));
+    check("9.4 explicit denial reason shown in publish toast", /permission denied/.test(lastToast), lastToast);
+    check("9.4 explicit warning logged without coords", env.calls.warns.some(function (w) { return /status=denied/.test(w) && !/12\.9/.test(w); }));
+  }
+
+  // 9.5 GPS timeout via watchdog settles publish safely and stale timeout never clobbers a newer fix.
+  {
+    const env = makeCaptureEnv({ manualTimers: true });
+    const pTimeout = env.sandbox.publishCapturedMoment();
+    await new Promise(function (r) { setImmediate(r); });
+    check("9.5 publish launches GPS attempt when none active", env.calls.geoRequests.length === 1);
+    env.fireTimers(8000);
+    await pTimeout;
+    const sent = env.calls.publishPayloads[0] || {};
+    const lastToast = env.calls.toasts[env.calls.toasts.length - 1] || "";
+    check("9.5 watchdog timeout allows photo publish to finish", env.calls.publishPayloads.length === 1);
+    check("9.5 timeout sends no coords", sent.locationCoords === undefined && env.sandbox.state.currentGeoStatus === "timeout");
+    check("9.5 explicit timeout feedback surfaced", /timed out/.test(lastToast), lastToast);
+
+    // Stale timeout from older sequence must NOT overwrite newer valid fix.
+    const raceEnv = makeCaptureEnv({ manualTimers: true });
+    const req1Promise = raceEnv.sandbox.captureCurrentGeoLocation();
+    const staleReq = raceEnv.calls.geoRequests[0];
+    // Simulate a newer session/attempt completing before req1 fails
+    raceEnv.sandbox.state._geoInFlightPromise = null;
+    const req2Promise = raceEnv.sandbox.captureCurrentGeoLocation();
+    const freshReq = raceEnv.calls.geoRequests[1];
+    freshReq.success({ coords: { latitude: 12.99, longitude: 77.66, accuracy: 11 } });
+    await req2Promise;
+    staleReq.failure({ code: 3, message: "late timeout" });
+    await req1Promise;
+    check("9.5 stale timeout does not wipe newer valid fix", raceEnv.sandbox.state.currentGeoCoords && raceEnv.sandbox.state.currentGeoCoords.lat === 12.99);
+    check("9.5 stale timeout does not overwrite ready status", raceEnv.sandbox.state.currentGeoStatus === "ready");
+  }
+
+  // 9.6 Client-side invalid coordinates never enter payload or get fabricated.
+  for (const badCoord of [
+    { latitude: NaN, longitude: 77.59, accuracy: 10 },
+    { latitude: 999, longitude: 77.59, accuracy: 10 },
+    { latitude: 12.97, longitude: -999, accuracy: 10 },
+  ]) {
+    const env = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        req.success({ coords: badCoord });
+      },
+    });
+    await env.sandbox.captureCurrentGeoLocation();
+    await env.sandbox.publishCapturedMoment();
+    const sent = env.calls.publishPayloads[0] || {};
+    check("9.6 invalid browser coord rejected cleanly (" + String(badCoord.latitude) + "," + String(badCoord.longitude) + ")",
+      env.sandbox.state.currentGeoCoords === null &&
+      env.sandbox.state.currentGeoStatus === "invalid_coords" &&
+      env.calls.publishPayloads.length === 1 &&
+      sent.locationCoords === undefined);
+  }
+
+  // 9.7 Client-side invalid/coarse accuracy (>5000m, negative, NaN) does not poison upload.
+  for (const badAcc of [-1, 5001, 15000, NaN]) {
+    const env = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        req.success({ coords: { latitude: 12.9716, longitude: 77.5946, accuracy: badAcc } });
+      },
+    });
+    await env.sandbox.captureCurrentGeoLocation();
+    await env.sandbox.publishCapturedMoment();
+    const sent = env.calls.publishPayloads[0] || {};
+    const lastToast = env.calls.toasts[env.calls.toasts.length - 1] || "";
+    check("9.7 invalid accuracy (" + String(badAcc) + ") rejected cleanly & publish succeeds",
+      env.sandbox.state.currentGeoCoords === null &&
+      env.sandbox.state.currentGeoStatus === "invalid_accuracy" &&
+      env.calls.publishPayloads.length === 1 &&
+      sent.locationCoords === undefined &&
+      /accuracy >5km/.test(lastToast));
+  }
+
+  // 9.8 Simultaneous GPS requests deduplicate to one call; logout invalidates in-flight callback; native file capture warms GPS.
+  {
+    const env = makeCaptureEnv({ manualTimers: true });
+    const p1 = env.sandbox.captureCurrentGeoLocation();
+    const p2 = env.sandbox.captureCurrentGeoLocation();
+    const p3 = env.sandbox._awaitPublishGeoFix();
+    check("9.8 concurrent callers share single getCurrentPosition request", env.calls.geoRequests.length === 1);
+    env.calls.geoRequests[0].success({ coords: { latitude: 12.96, longitude: 77.58, accuracy: 16 } });
+    const res = await Promise.all([p1, p2, p3]);
+    check("9.8 all concurrent callers resolve true", res[0] === true && res[1] === true && res[2] === true);
+
+    // Cross-session race: pending geo callback resolves AFTER logoutUser()
+    const envLogout = makeCaptureEnv({ manualTimers: true });
+    const pendingBeforeLogout = envLogout.sandbox.captureCurrentGeoLocation();
+    envLogout.sandbox.logoutUser();
+    envLogout.calls.geoRequests[0].success({ coords: { latitude: 12.95, longitude: 77.55, accuracy: 10 } });
+    const okAfterLogout = await pendingBeforeLogout;
+    check("9.8 pre-logout geo ignored after logoutUser", okAfterLogout === false && envLogout.sandbox.state.currentGeoCoords === null);
+
+    // Native file capture warms GPS
+    const envNative = makeCaptureEnv({
+      onGetCurrentPosition: function (req) {
+        req.success({ coords: { latitude: 12.94, longitude: 77.54, accuracy: 12 } });
+      },
+    });
+    envNative.sandbox.handleNativeFileCapture({ target: { files: [{ name: "cam.jpg" }] } });
+    check("9.8 handleNativeFileCapture invokes geolocation acquisition", envNative.calls.geoRequests.length === 1);
+  }
+
+  // 9.9 Unsupported browser publishes safely with explicit reason and no fabricated coords.
+  {
+    const env = makeCaptureEnv({ unsupported: true });
+    env.sandbox.state.currentGeoApprox = "Mumbai";
+    await env.sandbox.openCameraStudio();
+    await env.sandbox.publishCapturedMoment();
+    const sent = env.calls.publishPayloads[0] || {};
+    const lastToast = env.calls.toasts[env.calls.toasts.length - 1] || "";
+    check("9.9 unsupported navigator.geolocation publishes without coords",
+      env.calls.publishPayloads.length === 1 &&
+      sent.locationCoords === undefined &&
+      sent.locationAccuracy === undefined &&
+      sent.locationCity === "Near Mumbai" &&
+      env.sandbox.state.currentGeoStatus === "unsupported" &&
+      /unsupported/.test(lastToast));
+  }
 
   console.log("\n" + (failures === 0 ? "OK" : "FAILED") + " - " + checks + " checks, " + failures + " failure(s)");
   process.exit(failures === 0 ? 0 : 1);

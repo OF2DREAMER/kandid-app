@@ -5048,7 +5048,11 @@ function _resetFeedSessionState() {
     state.activeDetailMoment = null;
     state.currentViewingCluster = null;
     state.activeClusterMomentId = null;
-    state.currentGeoCoords = null;
+    if (typeof _resetPublishGeoState === 'function') {
+      _resetPublishGeoState();
+    } else {
+      state.currentGeoCoords = null;
+    }
     state._nearbyPagination = null;
     if (typeof _nearbyGeoFixCache !== 'undefined' && _nearbyGeoFixCache) {
       _nearbyGeoFixCache = { lat: null, lon: null, accuracy: 0, at: 0 };
@@ -5860,56 +5864,273 @@ state.currentGeoApprox = '';
 // never logged, never rendered. A moment publishes without it if the user has
 // not granted location -- it simply stays out of distance-based Nearby.
 state.currentGeoCoords = null;
+state.currentGeoStatus = 'idle';
+state._geoFixEpoch = 0;
+state._geoRequestSeq = 0;
+state._geoLatestValidSeq = 0;
+state._geoInFlightPromise = null;
+state._geoInFlightSeq = 0;
+state._geoInFlightEpoch = 0;
 
 function captureCurrentGeoLocation() {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition(function(pos) {
-        state.currentGeoCoords = {
-            lat: pos.coords.latitude,
-            lon: pos.coords.longitude,
-            accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : 0
-        };
-        // City-level naming is the server's job. No third-party reverse
-        // geocoder is used, so a blocked or unavailable geocoder can never
-        // degrade the feed (and the CSP does not permit one).
-        if (!state.currentGeoApprox && state.currentUser && state.currentUser.location_city) {
-            state.currentGeoApprox = state.currentUser.location_city;
-        }
-    }, function() {
-        state.currentGeoCoords = null;
-    }, { timeout: 5000, maximumAge: 300000 });
+    if (typeof _acquirePublishGeoFix === 'function') {
+        return _acquirePublishGeoFix({ source: 'camera_open' });
+    }
+    return Promise.resolve(false);
 }
 
 function _publishGeoFields() {
-    var fix = state.currentGeoCoords;
-    if (!fix || typeof fix.lat !== 'number' || typeof fix.lon !== 'number') return {};
+    var fix = (typeof _getFreshPublishGeoFix === 'function')
+        ? _getFreshPublishGeoFix()
+        : state.currentGeoCoords;
+    if (!fix || typeof fix.lat !== 'number' || !isFinite(fix.lat) || typeof fix.lon !== 'number' || !isFinite(fix.lon)) {
+        return {};
+    }
     return {
         locationCoords: fix.lat + ',' + fix.lon,
-        locationAccuracy: typeof fix.accuracy === 'number' ? fix.accuracy : 0
+        locationAccuracy: (typeof fix.accuracy === 'number' && isFinite(fix.accuracy)) ? fix.accuracy : 0
     };
 }
 
-function _awaitPublishGeoFix() {
-    if (typeof navigator === 'undefined' || !navigator.geolocation) return Promise.resolve(false);
-    return new Promise(function(resolve) {
+var _PUBLISH_GEO_MAX_AGE_MS = 300000;
+var _PUBLISH_GEO_MAX_ACCURACY_M = 5000;
+var _PUBLISH_GEO_TIMEOUT_MS = 8000;
+var _PUBLISH_GEO_WATCHDOG_MS = 8500;
+
+function _resetPublishGeoState() {
+    state.currentGeoCoords = null;
+    state.currentGeoStatus = 'idle';
+    state._geoFixEpoch = (state._geoFixEpoch || 0) + 1;
+    state._geoInFlightPromise = null;
+    state._geoInFlightSeq = 0;
+    state._geoInFlightEpoch = state._geoFixEpoch;
+    state._geoLatestValidSeq = state._geoRequestSeq || 0;
+}
+
+function _normalizePublishGeoFix(rawFix) {
+    if (!rawFix || typeof rawFix !== 'object') {
+        return { ok: false, reason: 'invalid_coords', fix: null };
+    }
+    var src = rawFix.coords && typeof rawFix.coords === 'object' ? rawFix.coords : rawFix;
+    var lat = (typeof src.latitude === 'number') ? src.latitude : src.lat;
+    var lon = (typeof src.longitude === 'number') ? src.longitude : src.lon;
+    if (typeof lat !== 'number' || !isFinite(lat) || lat < -90 || lat > 90) {
+        return { ok: false, reason: 'invalid_coords', fix: null };
+    }
+    if (typeof lon !== 'number' || !isFinite(lon) || lon < -180 || lon > 180) {
+        return { ok: false, reason: 'invalid_coords', fix: null };
+    }
+    var rawAcc = src.accuracy;
+    var accuracy = 0;
+    if (rawAcc !== null && rawAcc !== undefined) {
+        if (typeof rawAcc !== 'number' || !isFinite(rawAcc) || rawAcc < 0 || rawAcc > _PUBLISH_GEO_MAX_ACCURACY_M) {
+            return { ok: false, reason: 'invalid_accuracy', fix: null };
+        }
+        accuracy = rawAcc;
+    }
+    var capturedAt = (typeof rawFix.at === 'number' && isFinite(rawFix.at)) ? rawFix.at : null;
+    return {
+        ok: true,
+        reason: 'ready',
+        fix: {
+            lat: lat,
+            lon: lon,
+            accuracy: accuracy,
+            at: capturedAt
+        }
+    };
+}
+
+function _getFreshPublishGeoFix() {
+    if (!state || !state.currentGeoCoords) return null;
+    var check = _normalizePublishGeoFix(state.currentGeoCoords);
+    if (!check.ok || !check.fix) return null;
+    if (check.fix.at !== null && (Date.now() - check.fix.at) >= _PUBLISH_GEO_MAX_AGE_MS) {
+        return null;
+    }
+    return check.fix;
+}
+
+function _publishGeoFailureSuffix(status) {
+    switch (status) {
+        case 'denied':
+            return ' (location permission denied — excluded from Nearby)';
+        case 'timeout':
+            return ' (GPS timed out — excluded from Nearby)';
+        case 'unsupported':
+            return ' (location unsupported — excluded from Nearby)';
+        case 'invalid_accuracy':
+            return ' (location accuracy >5km — excluded from Nearby)';
+        case 'invalid_coords':
+            return ' (invalid location coordinates — excluded from Nearby)';
+        default:
+            return ' (location unavailable — excluded from Nearby)';
+    }
+}
+
+function _acquirePublishGeoFix(opts) {
+    opts = opts || {};
+    var geoApi = (typeof navigator !== 'undefined' && navigator && navigator.geolocation) ? navigator.geolocation : null;
+    if (!geoApi || typeof geoApi.getCurrentPosition !== 'function') {
+        state.currentGeoCoords = null;
+        state.currentGeoStatus = 'unsupported';
+        return Promise.resolve(false);
+    }
+
+    var epoch = state._geoFixEpoch || 0;
+    if (state._geoInFlightPromise && state._geoInFlightEpoch === epoch) {
+        return state._geoInFlightPromise;
+    }
+
+    var seq = (state._geoRequestSeq || 0) + 1;
+    state._geoRequestSeq = seq;
+    state._geoInFlightSeq = seq;
+    state._geoInFlightEpoch = epoch;
+    if (!_getFreshPublishGeoFix()) {
+        state.currentGeoStatus = 'pending';
+    }
+
+    var timeoutMs = (typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0) ? opts.timeoutMs : _PUBLISH_GEO_TIMEOUT_MS;
+    var watchdogMs = (typeof opts.watchdogMs === 'number' && opts.watchdogMs > timeoutMs) ? opts.watchdogMs : (timeoutMs + 500);
+
+    var p = new Promise(function(resolve) {
         var settled = false;
-        var timer = setTimeout(function() { if (!settled) { settled = true; resolve(false); } }, 4500);
-        navigator.geolocation.getCurrentPosition(function(pos) {
+        var timer = setTimeout(function() {
+            finishFailure('timeout');
+        }, watchdogMs);
+
+        function isCurrentEpoch() {
+            return (state._geoFixEpoch || 0) === epoch;
+        }
+
+        function clearInFlightIfOwner() {
+            if (state._geoInFlightSeq === seq && state._geoInFlightEpoch === epoch) {
+                state._geoInFlightPromise = null;
+                state._geoInFlightSeq = 0;
+            }
+        }
+
+        function finishSuccess(pos) {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
+            clearInFlightIfOwner();
+            if (!isCurrentEpoch()) {
+                resolve(false);
+                return;
+            }
+            if (seq < (state._geoLatestValidSeq || 0)) {
+                resolve(Boolean(_getFreshPublishGeoFix()));
+                return;
+            }
+            var parsed = _normalizePublishGeoFix(pos);
+            if (!parsed.ok || !parsed.fix) {
+                if (seq === state._geoRequestSeq && !_getFreshPublishGeoFix()) {
+                    state.currentGeoCoords = null;
+                    state.currentGeoStatus = parsed.reason;
+                }
+                resolve(false);
+                return;
+            }
+            state._geoLatestValidSeq = seq;
             state.currentGeoCoords = {
-                lat: pos.coords.latitude,
-                lon: pos.coords.longitude,
-                accuracy: typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : 0
+                lat: parsed.fix.lat,
+                lon: parsed.fix.lon,
+                accuracy: parsed.fix.accuracy,
+                at: Date.now()
             };
+            state.currentGeoStatus = 'ready';
+            // City-level naming is the server's job. No third-party reverse
+            // geocoder is used, so a blocked or unavailable geocoder can never
+            // degrade the feed (and the CSP does not permit one).
+            if (!state.currentGeoApprox && state.currentUser && state.currentUser.location_city) {
+                state.currentGeoApprox = state.currentUser.location_city;
+            }
             resolve(true);
-        }, function() {
+        }
+
+        function finishFailure(reason) {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
+            clearInFlightIfOwner();
+            if (!isCurrentEpoch()) {
+                resolve(false);
+                return;
+            }
+            // Ignore late error/timeout from an older request once a newer
+            // request was launched or a newer valid fix already landed.
+            if (seq !== state._geoRequestSeq || seq < (state._geoLatestValidSeq || 0)) {
+                resolve(Boolean(_getFreshPublishGeoFix()));
+                return;
+            }
+            if (reason === 'denied') {
+                state.currentGeoCoords = null;
+                state.currentGeoStatus = 'denied';
+                resolve(false);
+                return;
+            }
+            if (_getFreshPublishGeoFix()) {
+                state.currentGeoStatus = 'ready';
+                resolve(true);
+                return;
+            }
+            state.currentGeoCoords = null;
+            state.currentGeoStatus = reason;
             resolve(false);
-        }, { enableHighAccuracy: false, timeout: 4000, maximumAge: 300000 });
+        }
+
+        try {
+            geoApi.getCurrentPosition(
+                finishSuccess,
+                function(err) {
+                    var code = err && typeof err.code === 'number' ? err.code : 2;
+                    var reason = code === 1 ? 'denied' : (code === 3 ? 'timeout' : 'unavailable');
+                    finishFailure(reason);
+                },
+                { enableHighAccuracy: false, timeout: timeoutMs, maximumAge: _PUBLISH_GEO_MAX_AGE_MS }
+            );
+        } catch (err) {
+            finishFailure('unavailable');
+        }
+    });
+
+    state._geoInFlightPromise = p;
+    return p;
+}
+
+function _awaitPublishGeoFix() {
+    if (_getFreshPublishGeoFix()) {
+        state.currentGeoStatus = 'ready';
+        return Promise.resolve(true);
+    }
+    var epoch = state._geoFixEpoch || 0;
+    var active = (state._geoInFlightPromise && state._geoInFlightEpoch === epoch)
+        ? state._geoInFlightPromise
+        : _acquirePublishGeoFix({ source: 'publish', timeoutMs: _PUBLISH_GEO_TIMEOUT_MS, watchdogMs: _PUBLISH_GEO_WATCHDOG_MS });
+
+    return new Promise(function(resolve) {
+        var guardDone = false;
+        var guardTimer = setTimeout(function() {
+            if (guardDone) return;
+            guardDone = true;
+            if (!state.currentGeoCoords && state.currentGeoStatus === 'pending') {
+                state.currentGeoStatus = 'timeout';
+            }
+            resolve(Boolean(_getFreshPublishGeoFix()));
+        }, _PUBLISH_GEO_WATCHDOG_MS);
+
+        Promise.resolve(active).then(function(ok) {
+            if (guardDone) return;
+            guardDone = true;
+            if (guardTimer) clearTimeout(guardTimer);
+            resolve(Boolean(ok && _getFreshPublishGeoFix()));
+        }, function() {
+            if (guardDone) return;
+            guardDone = true;
+            if (guardTimer) clearTimeout(guardTimer);
+            resolve(false);
+        });
     });
 }
 
@@ -8443,6 +8664,10 @@ function handleNativeFileCapture(event) {
   var file = event.target.files && event.target.files[0];
   if (!file) return;
 
+  if (typeof captureCurrentGeoLocation === 'function') {
+    captureCurrentGeoLocation();
+  }
+
   var reader = new FileReader();
   reader.onload = function(e) {
     var dataUrl = e.target.result;
@@ -9035,13 +9260,21 @@ async function publishCapturedMoment() {
     };
   }
 
-  if (!state.currentGeoCoords) {
-    // One short attempt so a capture made straight after opening the camera
-    // still carries a fix. A denial or timeout is safe: the moment publishes
-    // normally and is simply excluded from distance-based Nearby.
+  var hasFreshFix = (typeof _getFreshPublishGeoFix === 'function')
+    ? Boolean(_getFreshPublishGeoFix())
+    : Boolean(state.currentGeoCoords);
+  if (!hasFreshFix) {
+    // Wait for any active camera-open GPS request (or run one bounded attempt)
+    // so a capture made straight after opening the camera still carries a fix.
+    // A denial or timeout is safe: the moment publishes normally without
+    // coordinates and is explicitly excluded from distance-based Nearby.
     try { await _awaitPublishGeoFix(); } catch (e) {}
   }
   Object.assign(payload, _publishGeoFields());
+  var geoUnavailable = !payload.locationCoords;
+  if (geoUnavailable) {
+    console.warn('[KandidGeo] Publishing moment without Nearby coordinates (status=' + String(state.currentGeoStatus || 'unavailable') + ')');
+  }
 
   var pubBtn = document.querySelector('button[onclick="publishCapturedMoment()"]');
   var origText = pubBtn ? pubBtn.innerHTML : '';
@@ -9088,7 +9321,10 @@ async function publishCapturedMoment() {
         window.KandidObservability.captureEvent('post_publish_success', { is_perspective: false, circle: String(payload.circle || 'campus') });
       }
       var chosenName = payload.community || 'Feed';
-      showToast('Moment shared to ' + chosenName + '! 🔥 +50 XP');
+      var geoNote = (geoUnavailable && !payload.primary_community_id && typeof _publishGeoFailureSuffix === 'function')
+        ? _publishGeoFailureSuffix(state.currentGeoStatus)
+        : '';
+      showToast('Moment shared to ' + chosenName + '! 🔥 +50 XP' + geoNote);
       closeMomentReview();
     }
 
@@ -14758,7 +14994,11 @@ function logoutUser() {
   if (feedStreamEl) feedStreamEl.innerHTML = '';
   var nearbyStreamEl = typeof document !== 'undefined' && document ? document.getElementById('nearbyMomentsContainer') : null;
   if (nearbyStreamEl) nearbyStreamEl.innerHTML = '';
-  state.currentGeoCoords = null;
+  if (typeof _resetPublishGeoState === 'function') {
+    _resetPublishGeoState();
+  } else {
+    state.currentGeoCoords = null;
+  }
   state._nearbyPagination = null;
   if (typeof _nearbyGeoFixCache !== 'undefined' && _nearbyGeoFixCache) {
     _nearbyGeoFixCache = { lat: null, lon: null, accuracy: 0, at: 0 };

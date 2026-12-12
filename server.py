@@ -17446,11 +17446,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # malformed or out-of-range pair is rejected outright rather than
             # stored and later trusted. Absent coordinates are allowed: the
             # post simply stays out of distance-based Nearby.
-            raw_location_coords = body.get("locationCoords", body.get("location_coords", ""))
+            raw_location_coords = body.get("locationCoords")
+            if raw_location_coords is None:
+                raw_location_coords = body.get("location_coords", "")
+            raw_location_accuracy = body.get("locationAccuracy")
+            if raw_location_accuracy is None:
+                raw_location_accuracy = body.get("location_accuracy")
             try:
                 published_location = nearby_geo.parse_publish_coordinates(
                     raw_location_coords,
-                    body.get("locationAccuracy", body.get("location_accuracy")),
+                    raw_location_accuracy,
                 )
             except nearby_geo.InvalidLocation:
                 return self.send_json(400, {"success": False, "error": "Invalid location coordinates"})
