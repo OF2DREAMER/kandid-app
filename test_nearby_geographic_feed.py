@@ -1641,6 +1641,89 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertEqual(fresh["radius_km"], 1.0)
         self.assertTrue(fresh["has_more"])
 
+    def test_62_capture_rejects_invalid_accuracy_and_never_fabricates_without_gps(self):
+        # 1. Invalid accuracy values must fail with HTTP 400 and never persist.
+        for bad_acc in (-5, 5001, "nan", "bad"):
+            payload = {
+                "caption": "Bad accuracy capture",
+                "circle": "foryou",
+                "mainImg": "data:image/png;base64,AAAA",
+                "pipImg": "data:image/png;base64,BBBB",
+                "locationCoords": "12.9720,77.5950",
+                "locationAccuracy": bad_acc,
+            }
+            with patch("server.save_base64_image", return_value="/uploads/near_bad_acc.png"):
+                status, body, _ = self._request(
+                    "/api/moments/capture", method="POST", token=TOKEN_VIEWER, body=payload
+                )
+            self.assertEqual(status, 400, f"bad_acc={bad_acc}: {body}")
+
+        # 2. Explicit null camelCase still falls back cleanly to snake_case.
+        with patch("server.save_base64_image", return_value="/uploads/near_snake.png"):
+            st_fb, b_fb, _ = self._request(
+                "/api/moments/capture",
+                method="POST",
+                token=TOKEN_VIEWER,
+                body={
+                    "caption": "Snake fallback capture",
+                    "circle": "foryou",
+                    "mainImg": "data:image/png;base64,AAAA",
+                    "pipImg": "data:image/png;base64,BBBB",
+                    "locationCoords": None,
+                    "location_coords": "12.9720,77.5950",
+                    "locationAccuracy": None,
+                    "location_accuracy": 14,
+                },
+            )
+        self.assertEqual(st_fb, 201, b_fb)
+        fb_id = b_fb["post"]["id"]
+
+        # 3. Publishing without GPS still succeeds even with city/edge hints,
+        #    and never fabricates lat/lon/accuracy.
+        with patch("server.save_base64_image", return_value="/uploads/near_no_gps.png"):
+            st_no, b_no, _ = self._request(
+                "/api/moments/capture",
+                method="POST",
+                token=TOKEN_VIEWER,
+                city="Bengaluru",
+                headers_extra={"CF-Region": "KA"},
+                body={
+                    "caption": "No GPS capture",
+                    "circle": "foryou",
+                    "locationCity": "Near Bengaluru",
+                    "mainImg": "data:image/png;base64,AAAA",
+                    "pipImg": "data:image/png;base64,BBBB",
+                },
+            )
+        self.assertEqual(st_no, 201, b_no)
+        no_id = b_no["post"]["id"]
+
+        conn = server.get_db()
+        try:
+            fb_row = conn.execute(
+                "SELECT location_lat, location_lon, location_accuracy, location_coords "
+                "FROM posts WHERE id = ?",
+                (fb_id,),
+            ).fetchone()
+            no_row = conn.execute(
+                "SELECT location_lat, location_lon, location_accuracy, location_coords, location_city "
+                "FROM posts WHERE id = ?",
+                (no_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+
+        self.assertAlmostEqual(fb_row[0], 12.9720)
+        self.assertAlmostEqual(fb_row[1], 77.5950)
+        self.assertAlmostEqual(fb_row[2], 14.0)
+        self.assertEqual(fb_row[3], "12.972000,77.595000")
+
+        self.assertIsNone(no_row[0])
+        self.assertIsNone(no_row[1])
+        self.assertIsNone(no_row[2])
+        self.assertEqual(no_row[3], "")
+        self.assertEqual(no_row[4], "Near Bengaluru")
+
 
 class NearbyGeographicFeedPostgresTest(unittest.TestCase):
     """Real isolated PostgreSQL verification for Nearby geography & exclusion."""
