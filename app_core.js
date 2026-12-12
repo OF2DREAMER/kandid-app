@@ -10639,15 +10639,46 @@ async function togglePeerConnection() {
 }
 window.togglePeerConnection = togglePeerConnection;
 
+var _declinePeerConnectionInFlight = false;
+
 async function declinePeerConnection() {
   if (!state.activePeerUserId) return;
-  updatePeerConnectionUI('none');
-  state.activePeerConnectionStatus = 'none';
-  showToast('Connection request declined.');
-  await apiRequest('/api/friend/reject', {
-    method: 'POST',
-    body: { target_user_id: state.activePeerUserId }
-  });
+  if (_declinePeerConnectionInFlight) return;
+  var targetId = state.activePeerUserId;
+  var accountId = (typeof _acceptAccountId === 'function') ? _acceptAccountId() : '';
+  var prevStatus = state.activePeerConnectionStatus || 'pending_received';
+  _declinePeerConnectionInFlight = true;
+  try {
+    var res = await apiRequest('/api/friend/reject', {
+      method: 'POST',
+      body: { target_user_id: targetId }
+    });
+    // A late answer must not touch a different profile or account.
+    if (state.activePeerUserId !== targetId) return;
+    if (accountId && typeof _acceptAccountId === 'function' && _acceptAccountId() !== accountId) return;
+    if (res && res.success) {
+      updatePeerConnectionUI('none');
+      state.activePeerConnectionStatus = 'none';
+      showToast('Connection request declined.');
+      if (typeof loadConnectionRequests === 'function' && state.activeScreen === 'notifications') {
+        loadConnectionRequests();
+      }
+    } else if (res && (res.code === 'NOT_PENDING' || res.code === 'NO_REQUEST')) {
+      updatePeerConnectionUI('none');
+      state.activePeerConnectionStatus = 'none';
+      showToast(res.error || 'This request is no longer available.');
+    } else {
+      updatePeerConnectionUI(prevStatus);
+      state.activePeerConnectionStatus = prevStatus;
+      showToast((res && res.error) ? res.error : 'Could not decline request. Please try again.');
+    }
+  } catch (err) {
+    updatePeerConnectionUI(prevStatus);
+    state.activePeerConnectionStatus = prevStatus;
+    showToast('Could not decline request. Please try again.');
+  } finally {
+    _declinePeerConnectionInFlight = false;
+  }
 }
 window.declinePeerConnection = declinePeerConnection;
 window.declinePeerConnection = declinePeerConnection;
@@ -15236,7 +15267,11 @@ function _restoreRequestCard(reqKey, fallbackItem) {
     acceptBtn.style.opacity = '';
   }
   var declineBtn = liveCard.querySelector('.decline-btn');
-  if (declineBtn && !_declineInFlightUserIds[reqKey]) declineBtn.disabled = false;
+  if (declineBtn && !_declineInFlightUserIds[reqKey]) {
+    declineBtn.disabled = false;
+    if (declineBtn.dataset) delete declineBtn.dataset.inFlight;
+    declineBtn.style.opacity = '';
+  }
 }
 
 async function loadConnectionRequests() {
@@ -15370,20 +15405,52 @@ async function loadConnectionRequests() {
 
       item.querySelector('.decline-btn').addEventListener('click', async function(e) {
         e.stopPropagation();
-        if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
+        var btn = (e && (e.currentTarget || e.target)) || item.querySelector('.decline-btn');
+        if (!btn) return;
+        if (!btn.dataset) btn.dataset = {};
+        // A card painted for a different account must not act under this one.
         if (reqKey.indexOf(_acceptAccountId() + '|') !== 0) return;
         // A request cannot be accepted and declined at the same time.
-        if (_acceptInFlightUserIds[reqKey] || _declineInFlightUserIds[reqKey]) return;
+        if (_acceptInFlightUserIds[reqKey] || _declineInFlightUserIds[reqKey] || btn.disabled) return;
         var acceptBtn = item.querySelector('.accept-btn');
         _declineInFlightUserIds[reqKey] = true;
+        btn.dataset.inFlight = '1';
+        btn.disabled = true;
+        btn.style.opacity = '0.6';
         if (acceptBtn) acceptBtn.disabled = true;
         item.style.opacity = '0.5';
         try {
-          await apiRequest('/api/friend/reject', { method: 'POST', body: { target_user_id: r.id } });
-          if (!_isScopedAsyncRequestCurrent(reqCtx)) return;
-          showToast('Request declined.');
-          item.remove();
-          await loadConnectionRequests();
+          // No load-generation guard here: a list refresh that started after
+          // this card was painted must not swallow the tap.
+          var declineRes = await apiRequest('/api/friend/reject', { method: 'POST', body: { target_user_id: r.id } });
+          delete _declineInFlightUserIds[reqKey];
+          // A response for a previous account must not touch this screen.
+          if (_acceptAccountId() !== accountId) return;
+          if (declineRes && declineRes.success) {
+            // A refresh may have replaced this card while the POST was in
+            // flight; touch it only while it is still the live one.
+            if (item.isConnected) item.remove();
+            showToast('Request declined.');
+            if (state.activeScreen === 'notifications') {
+              await loadConnectionRequests();
+            }
+          } else if (declineRes && (declineRes.code === 'NOT_PENDING' || declineRes.code === 'NO_REQUEST')) {
+            // The server no longer has this request, so the card is stale.
+            showToast(declineRes.error || 'This request is no longer available.');
+            if (state.activeScreen === 'notifications') {
+              await loadConnectionRequests();
+            } else {
+              _restoreRequestCard(reqKey, item);
+            }
+          } else {
+            // The request is still pending: keep the card and say why.
+            _restoreRequestCard(reqKey, item);
+            showToast((declineRes && declineRes.error) ? declineRes.error : 'Could not decline request. Please try again.');
+          }
+        } catch (err) {
+          _restoreRequestCard(reqKey, item);
+          showToast('Could not decline request. Please try again.');
+          if (typeof console !== 'undefined' && console.error) console.error('[decline] request failed', err);
         } finally {
           delete _declineInFlightUserIds[reqKey];
           _restoreRequestCard(reqKey, item);
@@ -15487,11 +15554,30 @@ function updatePendingRequestsUI(count, reqs) {
 
         row.querySelector('.inline-decline').addEventListener('click', async function(e) {
           e.stopPropagation();
+          var btn = (e && (e.currentTarget || e.target)) || row.querySelector('.inline-decline');
+          if (!btn || btn.disabled || row.dataset.inFlight) return;
+          row.dataset.inFlight = '1';
+          btn.disabled = true;
           row.style.opacity = '0.5';
-          await apiRequest('/api/friend/reject', { method: 'POST', body: { target_user_id: r.id } });
-          showToast('Request declined.');
-          row.remove();
-          if (typeof loadYouScreen === 'function') loadYouScreen();
+          try {
+            var res = await apiRequest('/api/friend/reject', { method: 'POST', body: { target_user_id: r.id } });
+            if (res && res.success) {
+              if (row.isConnected) row.remove();
+              showToast('Request declined.');
+              if (typeof loadYouScreen === 'function') loadYouScreen();
+            } else if (res && (res.code === 'NOT_PENDING' || res.code === 'NO_REQUEST')) {
+              showToast(res.error || 'This request is no longer available.');
+              if (typeof loadYouScreen === 'function') loadYouScreen();
+            } else {
+              showToast((res && res.error) ? res.error : 'Could not decline request. Please try again.');
+            }
+          } catch (err) {
+            showToast('Could not decline request. Please try again.');
+          } finally {
+            delete row.dataset.inFlight;
+            btn.disabled = false;
+            row.style.opacity = '';
+          }
         });
 
         inlineList.appendChild(row);
