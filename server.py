@@ -12785,7 +12785,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return self.send_json(200, {"success": True, "blocked": blocked})
 
         if path == "/api/search":
-            q = query.get("q", [""])[0].strip().lower()[:80]
+            # One normal form for every result list: trim, collapse internal
+            # whitespace, lowercase, and drop a leading @ so "@handle" and
+            # "handle" search the same user. Share/moment author handles are
+            # matched with the same normalized text.
+            q = " ".join(query.get("q", [""])[0].strip().lower().split())[:80]
+            if q.startswith("@"):
+                q = q.lstrip("@").strip()
             type_param = query.get("type", ["all"])[0].lower()
             user = get_current_user(self.headers)
             user_id = user["id"] if user else ""
@@ -12894,8 +12900,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         WHERE (LOWER(handle) LIKE ? OR LOWER(name) LIKE ? OR LOWER(campus) LIKE ?
                             OR LOWER(handle) LIKE ? OR LOWER(name) LIKE ? OR LOWER(campus) LIKE ?)
                           AND (role IS NULL OR role != 'banned')
-                        ORDER BY name ASC LIMIT 20
-                    """, (f"%{q_clean}%", f"%{q_clean}%", f"%{q_clean}%", f"%{q_alt}%", f"%{q_alt}%", f"%{q_alt}%"))
+                        ORDER BY CASE WHEN LOWER(handle) = ? THEN 0 ELSE 1 END, name ASC LIMIT 20
+                    """, (f"%{q_clean}%", f"%{q_clean}%", f"%{q_clean}%", f"%{q_alt}%", f"%{q_alt}%", f"%{q_alt}%", q_clean))
                 else:
                     cursor.execute("""
                         SELECT id, name, handle, avatar_url, avatar_letter, campus, bio FROM users
