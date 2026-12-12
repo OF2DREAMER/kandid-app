@@ -5109,6 +5109,9 @@ function _resetFeedSessionState() {
   if (typeof _resetMomentDetailState === 'function') {
     _resetMomentDetailState();
   }
+  if (typeof _syncChatInboxCacheOwner === 'function') {
+    _syncChatInboxCacheOwner({ clearActiveThread: true, force: true });
+  }
 }
 
 function _syncFeedSessionOwner(currentOwnerId, hasAuthToken, syncOpts) {
@@ -12338,6 +12341,9 @@ async function switchUserAccount(handle) {
       if (res.user.id) localStorage.setItem('kandid_active_uid', res.user.id);
       state.currentUser = res.user;
     }
+    if (typeof _syncChatInboxCacheOwner === 'function') {
+      _syncChatInboxCacheOwner({ clearActiveThread: true, force: true });
+    }
     // Card references belong to the account that painted them. Pending guards
     // are kept so switching back cannot repeat an unsettled accept.
     if (typeof _clearAcceptCardsForOtherAccounts === 'function') {
@@ -15092,7 +15098,11 @@ function logoutUser() {
   localStorage.removeItem('kandid_onboarded');
   localStorage.removeItem('kandid_user');
   localStorage.removeItem('kandid_active_uid');
-  localStorage.removeItem('kandid_cached_chat_conversations');
+  if (typeof _clearAllChatConversationCaches === 'function') {
+    _clearAllChatConversationCaches();
+  } else {
+    localStorage.removeItem('kandid_cached_chat_conversations');
+  }
   clearChatCachesForUser();
   state.chatPendingSends = {};
   state.chatLastReadReceipt = null;
@@ -15144,6 +15154,9 @@ async function sendSharedMomentReply() {
   });
 
   if (res && res.success) {
+    if (typeof _syncSentChatMessageToInbox === 'function' && res.message) {
+      _syncSentChatMessageToInbox(state.activeChatUser, res.message, state.activeChatPartner);
+    }
     switchScreenView('chat-conversation');
     await loadChatMessages(state.activeChatUser);
   }
@@ -15945,10 +15958,17 @@ function clearChatCachesForUser() {
 }
 
 function normalizeChatTimestamp(createdAtStr) {
-  var v = createdAtStr || '';
-  if (v && !v.endsWith('Z') && v.indexOf('+') === -1 && v.lastIndexOf('-') <= 10) {
-    v += 'Z';
+  if (!createdAtStr) return '';
+  if (typeof normalizeMomentTimestampZone === 'function') {
+    return normalizeMomentTimestampZone(createdAtStr);
   }
+  var v = String(createdAtStr).trim();
+  if (!v) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(v)) return v + 'T00:00:00Z';
+  if (/^\d{4}-\d{2}-\d{2} /.test(v)) v = v.replace(' ', 'T');
+  v = v.replace(/([T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})$/, '$1$2:00')
+       .replace(/([T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})(\d{2})$/, '$1$2:$3');
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(v)) v += 'Z';
   return v;
 }
 
@@ -16190,17 +16210,104 @@ function isUserOnline(lastActive) {
 }
 window.isUserOnline = isUserOnline;
 
-// Local cache of fetched conversations and connections
-var cachedChatConversations = (function() {
-  try {
-    var stored = localStorage.getItem('kandid_cached_chat_conversations');
-    return stored ? JSON.parse(stored) : [];
-  } catch(e) {
-    return [];
-  }
-})();
+// Local cache of fetched conversations and connections, isolated per account.
+var cachedChatConversations = [];
+var CHAT_CONVO_CACHE_PREFIX = 'kandid_cached_chat_conversations_v2_';
+var _cachedChatConversationsOwnerKey = null;
 var cachedChatConnections = [];
 var chatHomeCurrentState = 'populated'; // 'populated', 'empty', 'newmsg'
+
+function _getChatConvoCacheOwnerKey() {
+  var uid = (typeof getActiveUserId === 'function') ? getActiveUserId() : '';
+  if (!uid && typeof state !== 'undefined' && state && state.currentUser && state.currentUser.id) {
+    uid = state.currentUser.id;
+  }
+  if (!uid && typeof localStorage !== 'undefined' && localStorage) {
+    try {
+      var saved = localStorage.getItem('kandid_user');
+      if (saved) {
+        var parsedUser = JSON.parse(saved);
+        if (parsedUser && parsedUser.id) uid = parsedUser.id;
+      }
+      if (!uid) uid = localStorage.getItem('kandid_active_uid') || '';
+    } catch (e) {}
+  }
+  return uid ? String(uid).toLowerCase() : '';
+}
+
+function _chatConvoCacheStorageKey(ownerKey) {
+  var k = ownerKey !== undefined ? ownerKey : _getChatConvoCacheOwnerKey();
+  return k ? (CHAT_CONVO_CACHE_PREFIX + encodeURIComponent(k)) : '';
+}
+
+function _syncChatInboxCacheOwner(opts) {
+  opts = opts || {};
+  var ownerKey = _getChatConvoCacheOwnerKey();
+  if (!opts.force && _cachedChatConversationsOwnerKey === ownerKey) {
+    return false;
+  }
+  _cachedChatConversationsOwnerKey = ownerKey;
+  cachedChatConversations = [];
+  if (opts.clearActiveThread) cachedChatConnections = [];
+  if (typeof _stopChatTimestampTicker === 'function') _stopChatTimestampTicker();
+  if (typeof state !== 'undefined' && state) {
+    state.chatInboxLoadToken = (state.chatInboxLoadToken || 0) + 1;
+    state._chatInboxResyncQueued = false;
+    state._lastChatUnreadBadgeCount = undefined;
+    if (opts.clearActiveThread) {
+      state.activeChatUser = null;
+      state.activeChatPartner = null;
+      state.chatLoadedMessages = [];
+      state.chatOlderMessages = [];
+    }
+  }
+  if (typeof document !== 'undefined' && document) {
+    var listEl = document.getElementById('chatConversationsList');
+    if (listEl) {
+      listEl.innerHTML = '';
+      listEl._chatRows = {};
+      listEl._chatOrderKey = null;
+    }
+  }
+  if (!opts.skipRead && ownerKey && typeof localStorage !== 'undefined' && localStorage) {
+    try {
+      var stored = localStorage.getItem(_chatConvoCacheStorageKey(ownerKey));
+      var parsed = stored ? JSON.parse(stored) : [];
+      cachedChatConversations = Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      cachedChatConversations = [];
+    }
+  }
+  return true;
+}
+
+function _clearAllChatConversationCaches() {
+  _cachedChatConversationsOwnerKey = '';
+  cachedChatConversations = [];
+  cachedChatConnections = [];
+  if (typeof _stopChatTimestampTicker === 'function') _stopChatTimestampTicker();
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      localStorage.removeItem('kandid_cached_chat_conversations');
+      var keys = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(CHAT_CONVO_CACHE_PREFIX) === 0) keys.push(k);
+      }
+      keys.forEach(function(k) { localStorage.removeItem(k); });
+    }
+  } catch (e) {}
+  if (typeof document !== 'undefined' && document) {
+    var listEl = document.getElementById('chatConversationsList');
+    if (listEl) {
+      listEl.innerHTML = '';
+      listEl._chatRows = {};
+      listEl._chatOrderKey = null;
+    }
+  }
+}
+
+_syncChatInboxCacheOwner({ clearActiveThread: false });
 
 function getChatSkeletonHTML() {
   return '<div class="space-y-4 py-2 px-1 animate-pulse">' +
@@ -16239,19 +16346,42 @@ function getChatSkeletonHTML() {
 
 function formatChatTime(isoString) {
   if (!isoString) return '';
-  var d = new Date(isoString);
-  if (isNaN(d.getTime())) return '';
+  var d = null;
+  if (isoString instanceof Date) {
+    d = isNaN(isoString.getTime()) ? null : isoString;
+  } else if (typeof parseMomentTimestamp === 'function') {
+    d = parseMomentTimestamp(isoString);
+  } else {
+    var s = String(isoString).trim();
+    if (!s) return '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) s += 'T00:00:00Z';
+    else if (/^\d{4}-\d{2}-\d{2} /.test(s)) s = s.replace(' ', 'T');
+    s = s.replace(/([T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})$/, '$1$2:00')
+         .replace(/([T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})(\d{2})$/, '$1$2:$3');
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(s)) s += 'Z';
+    var parsed = new Date(s);
+    d = isNaN(parsed.getTime()) ? null : parsed;
+  }
+  if (!d) return '';
+
   var now = new Date();
-  var diffSec = Math.floor((now - d) / 1000);
-  if (diffSec < 60) return 'Just now';
+  var diffSec = Math.floor((now.getTime() - d.getTime()) / 1000);
+  if (diffSec < 60) return 'now';
   var diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return diffMin + 'm';
   var diffHr = Math.floor(diffMin / 60);
   if (diffHr < 24) return diffHr + 'h';
-  var diffDays = Math.floor(diffHr / 24);
-  if (diffDays === 1) return 'Yesterday';
-  if (diffDays < 7) return diffDays + 'd';
-  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+  var nowCalUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  var msgCalUtc = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  var calDays = Math.round((nowCalUtc - msgCalUtc) / 86400000);
+  if (calDays <= 0) return Math.min(diffHr, 23) + 'h';
+  if (calDays === 1) return 'Yesterday';
+
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  var md = MONTHS[d.getMonth()] + ' ' + d.getDate();
+  if (d.getFullYear() === now.getFullYear()) return md;
+  return md + ', ' + d.getFullYear();
 }
 
 function setChatHomeState(targetState) {
@@ -16285,6 +16415,11 @@ async function checkChatUnreadBadge() {
     var data = await apiRequest('/api/chat/unread-count');
     var badge = document.getElementById('chatUnreadBadge');
     var count = (data && data.success) ? (data.count || 0) : 0;
+    var prevUnreadCount = state._lastChatUnreadBadgeCount;
+    state._lastChatUnreadBadgeCount = count;
+    if (prevUnreadCount !== undefined && count !== prevUnreadCount && String(state.activeScreen || '').toLowerCase() === 'chat-home' && typeof loadChatConversations === 'function') {
+      loadChatConversations(true);
+    }
     if (badge) {
       if (count > 0) {
         badge.textContent = count > 99 ? '99+' : count;
@@ -16363,8 +16498,15 @@ async function loadChatConversations(isSilent = false) {
   var searchInput = document.getElementById('chatSearchInput');
   var query = searchInput ? searchInput.value.trim().toLowerCase() : '';
 
+  if (typeof _syncChatInboxCacheOwner === 'function') {
+    _syncChatInboxCacheOwner();
+  }
+
   // 1. Cache-First: Render immediately from localStorage if available (0ms delay)
   if (cachedChatConversations && cachedChatConversations.length > 0) {
+    if (typeof _dedupeAndSortChatConversations === 'function') {
+      cachedChatConversations = _dedupeAndSortChatConversations(cachedChatConversations);
+    }
     if (chatHomeCurrentState !== 'newmsg') {
       setChatHomeState('populated');
       renderChatConversations(cachedChatConversations, query);
@@ -16389,14 +16531,26 @@ async function loadChatConversations(isSilent = false) {
     data = null;
   } finally {
     _chatPollState.inboxInFlight = false;
+    if (state._chatInboxResyncQueued) {
+      state._chatInboxResyncQueued = false;
+      Promise.resolve().then(function() { loadChatConversations(true); });
+    }
   }
   // A newer inbox load already owns the list; drop this stale response.
   if (state.chatInboxLoadToken !== loadToken) return;
   if (data && data.success && Array.isArray(data.conversations)) {
-    var convos = data.conversations;
+    var convos = (typeof _dedupeAndSortChatConversations === 'function')
+      ? _dedupeAndSortChatConversations(data.conversations)
+      : data.conversations;
     cachedChatConversations = convos;
     try {
-      localStorage.setItem('kandid_cached_chat_conversations', JSON.stringify(convos));
+      if (typeof _chatConvoCacheStorageKey === 'function') {
+        var cacheKey = _chatConvoCacheStorageKey();
+        if (cacheKey) localStorage.setItem(cacheKey, JSON.stringify(convos));
+        localStorage.removeItem('kandid_cached_chat_conversations');
+      } else {
+        localStorage.setItem('kandid_cached_chat_conversations', JSON.stringify(convos));
+      }
     } catch(e) {}
 
     if (chatHomeCurrentState !== 'newmsg') {
@@ -16410,6 +16564,267 @@ async function loadChatConversations(isSilent = false) {
   }
 }
 window.loadChatConversations = loadChatConversations;
+
+function _parseChatConvoInstantMs(ts) {
+  if (!ts) return 0;
+  var d = (typeof parseMomentTimestamp === 'function') ? parseMomentTimestamp(ts) : new Date(ts);
+  if (!d || isNaN(d.getTime())) return 0;
+  return d.getTime();
+}
+
+function _dedupeAndSortChatConversations(convos) {
+  if (!Array.isArray(convos)) return [];
+  var byPartner = {};
+  var order = [];
+  convos.forEach(function(c) {
+    if (!c) return;
+    var pid = (c.participant && c.participant.id) || c.id;
+    if (!pid) return;
+    var key = String(pid);
+    var ts = _parseChatConvoInstantMs((c.last_message && c.last_message.created_at) || c.lastTimestamp || '');
+    if (!Object.prototype.hasOwnProperty.call(byPartner, key)) {
+      byPartner[key] = { item: c, ts: ts };
+      order.push(key);
+    } else if (ts >= byPartner[key].ts) {
+      byPartner[key] = { item: c, ts: ts };
+    }
+  });
+  var out = order.map(function(k, idx) {
+    return { item: byPartner[k].item, ts: byPartner[k].ts, idx: idx };
+  });
+  out.sort(function(a, b) {
+    if (b.ts !== a.ts) return b.ts - a.ts;
+    return a.idx - b.idx;
+  });
+  return out.map(function(entry) { return entry.item; });
+}
+
+function _formatChatConvoPreview(msg, existingPreview) {
+  if (!msg) return existingPreview || '';
+  if (msg.is_deleted_for_everyone === 1 || msg.content === 'This message was deleted') {
+    return 'This message was deleted';
+  }
+  var mType = msg.message_type || msg.type || (msg.moment_id ? 'moment' : 'text');
+  if (mType === 'moment' || msg.moment_id) {
+    if (existingPreview && existingPreview.indexOf('Shared a Moment · ') === 0 && msg.content === 'Shared a Moment') {
+      return existingPreview;
+    }
+    return 'Shared a Moment · Campus';
+  }
+  if (mType === 'photo') return 'Sent a photo';
+  if (mType === 'reaction') return msg.content || msg.preview || 'Reacted to your Moment';
+  return (msg.preview !== undefined) ? msg.preview : (msg.content || '');
+}
+
+function _upsertChatConversationPreview(partnerId, msg, opts) {
+  opts = opts || {};
+  if (!partnerId || !msg || !msg.created_at) return false;
+  if (typeof _syncChatInboxCacheOwner === 'function') {
+    _syncChatInboxCacheOwner();
+  }
+  var normPid = String(partnerId);
+  var msgMs = _parseChatConvoInstantMs(msg.created_at);
+  if (!msgMs) return false;
+
+  var list = Array.isArray(cachedChatConversations) ? cachedChatConversations : [];
+  var existing = null;
+  var others = [];
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    if (!c) continue;
+    var pid = (c.participant && c.participant.id) || c.id;
+    if (String(pid) === normPid) {
+      if (!existing) existing = c;
+    } else {
+      others.push(c);
+    }
+  }
+
+  var existingLast = (existing && existing.last_message) || {};
+  var existingMs = existing ? _parseChatConvoInstantMs(existingLast.created_at || existing.lastTimestamp || '') : 0;
+  if (existing && existingMs > msgMs && !opts.force) {
+    return false;
+  }
+  var sameMsg = existing && existingLast.id && msg.id && String(existingLast.id) === String(msg.id);
+  var pInfo = opts.partnerInfo || ((typeof state !== 'undefined' && state && state.activeChatPartner && String(state.activeChatPartner.id) === normPid) ? state.activeChatPartner : null) || {};
+  var exP = (existing && existing.participant) || {};
+  var previewText = _formatChatConvoPreview(msg, sameMsg ? (existingLast.preview || existing.lastMessage) : '');
+  var mType = msg.message_type || msg.type || (msg.moment_id ? 'moment' : 'text');
+  var senderId = msg.sender_id || (typeof getActiveUserId === 'function' ? getActiveUserId() : '');
+
+  if (sameMsg && (existingLast.preview || existing.lastMessage || '') === previewText && (existingLast.created_at || existing.lastTimestamp || '') === msg.created_at) {
+    return false;
+  }
+
+  var nextUnread = opts.resetUnread
+    ? 0
+    : ((existing && (existing.unread_count !== undefined ? existing.unread_count : existing.unreadCount)) || 0);
+  var rawHandle = (exP.handle || (existing && existing.handle) || pInfo.handle || 'user').replace(/^@/, '');
+  var participantObj = {
+    id: exP.id || (existing && existing.id) || normPid,
+    name: exP.name || (existing && existing.name) || pInfo.name || 'Student',
+    handle: rawHandle,
+    avatar_url: exP.avatar_url || (existing && existing.avatar_url) || pInfo.avatarUrl || pInfo.avatar_url || '',
+    campus: exP.campus || (existing && existing.campus) || pInfo.campus || '',
+    is_online: (exP.is_online !== undefined) ? exP.is_online : ((existing && existing.is_online !== undefined) ? existing.is_online : !!pInfo.isOnline)
+  };
+  var updated = {
+    id: participantObj.id,
+    name: participantObj.name,
+    handle: participantObj.handle,
+    avatar_url: participantObj.avatar_url,
+    campus: participantObj.campus,
+    is_online: participantObj.is_online,
+    participant: participantObj,
+    last_message: {
+      id: msg.id || existingLast.id || '',
+      type: mType,
+      preview: previewText,
+      created_at: msg.created_at,
+      sender_id: senderId,
+      read_at: msg.read_at !== undefined ? msg.read_at : null
+    },
+    lastMessage: previewText,
+    lastTimestamp: msg.created_at,
+    lastSenderId: senderId,
+    unread_count: nextUnread,
+    unreadCount: nextUnread,
+    unread: nextUnread > 0
+  };
+
+  cachedChatConversations = _dedupeAndSortChatConversations([updated].concat(others));
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (typeof _chatConvoCacheStorageKey === 'function') {
+        var cacheKey = _chatConvoCacheStorageKey();
+        if (cacheKey) localStorage.setItem(cacheKey, JSON.stringify(cachedChatConversations));
+        localStorage.removeItem('kandid_cached_chat_conversations');
+      } else {
+        localStorage.setItem('kandid_cached_chat_conversations', JSON.stringify(cachedChatConversations));
+      }
+    }
+  } catch (e) {}
+
+  if (opts.bumpInboxToken === true || !existing || msgMs > existingMs) {
+    if (opts.bumpInboxToken !== false && typeof state !== 'undefined' && state) {
+      state.chatInboxLoadToken = (state.chatInboxLoadToken || 0) + 1;
+    }
+  }
+
+  var listContainer = (typeof document !== 'undefined') ? document.getElementById('chatConversationsList') : null;
+  var notComposingNew = (typeof chatHomeCurrentState === 'undefined' || chatHomeCurrentState !== 'newmsg');
+  if (listContainer && notComposingNew && typeof renderChatConversations === 'function') {
+    var searchInp = document.getElementById('chatSearchInput');
+    var query = searchInp ? searchInp.value.trim().toLowerCase() : '';
+    if (typeof setChatHomeState === 'function') setChatHomeState('populated');
+    renderChatConversations(cachedChatConversations, query);
+  }
+
+  if (opts.refreshServer && typeof loadChatConversations === 'function') {
+    if (typeof _chatPollState !== 'undefined' && _chatPollState && _chatPollState.inboxInFlight && typeof state !== 'undefined' && state) {
+      state._chatInboxResyncQueued = true;
+    } else {
+      loadChatConversations(true);
+    }
+  }
+  return true;
+}
+
+function _syncSentChatMessageToInbox(partnerId, msg, partnerInfo) {
+  if (!partnerId || !msg || !msg.created_at) return false;
+  return _upsertChatConversationPreview(partnerId, msg, {
+    partnerInfo: partnerInfo,
+    resetUnread: true,
+    refreshServer: true,
+    bumpInboxToken: true
+  });
+}
+
+function _syncChatThreadToInbox(partnerId, messages, partnerInfo) {
+  if (!partnerId || !Array.isArray(messages) || messages.length === 0) return false;
+  var latestMsg = messages[messages.length - 1];
+  if (!latestMsg || !latestMsg.created_at) return false;
+  return _upsertChatConversationPreview(partnerId, latestMsg, {
+    partnerInfo: partnerInfo,
+    resetUnread: false,
+    refreshServer: false
+  });
+}
+
+var _chatTimestampTimer = null;
+var _CHAT_TIMESTAMP_TICK_MS = 10000;
+var _chatTimestampLifecycleBound = false;
+
+function _stopChatTimestampTicker() {
+  if (_chatTimestampTimer !== null) {
+    clearInterval(_chatTimestampTimer);
+    _chatTimestampTimer = null;
+  }
+}
+
+function updateChatConversationTimestamps() {
+  if (typeof document === 'undefined' || document.hidden) return;
+  if (typeof state !== 'undefined' && state && state.activeScreen && state.activeScreen !== 'chat-home') {
+    _stopChatTimestampTicker();
+    return;
+  }
+  var listContainer = document.getElementById('chatConversationsList');
+  if (!listContainer || typeof listContainer.querySelectorAll !== 'function') {
+    _stopChatTimestampTicker();
+    return;
+  }
+  var nodes = listContainer.querySelectorAll('[data-chat-convo-time][data-created-at]');
+  if (!nodes || nodes.length === 0) {
+    _stopChatTimestampTicker();
+    return;
+  }
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    var raw = el.getAttribute('data-created-at');
+    if (!raw) continue;
+    var nextLabel = formatChatTime(raw);
+    if (el.textContent !== nextLabel) {
+      el.textContent = nextLabel;
+      var row = (typeof el.closest === 'function') ? el.closest('article') : null;
+      if (row && row._chatViewForClick) {
+        var v = row._chatViewForClick;
+        v.timeFormatted = nextLabel;
+        row._chatSig = [
+          v.partnerId, v.name, v.campus, v.initialLetter, v.avatarSrc,
+          String(v.isOnline), v.lastMsgText, String(v.isMoment),
+          v.timeFormatted, String(v.hasUnread)
+        ].join('|');
+      }
+    }
+  }
+}
+
+function _ensureChatTimestampTicker() {
+  if (typeof document === 'undefined') return;
+  if (!_chatTimestampLifecycleBound && typeof document.addEventListener === 'function') {
+    _chatTimestampLifecycleBound = true;
+    document.addEventListener('visibilitychange', function() {
+      if (document.hidden) {
+        _stopChatTimestampTicker();
+      } else {
+        updateChatConversationTimestamps();
+        var listContainer = document.getElementById('chatConversationsList');
+        if (listContainer && typeof listContainer.querySelectorAll === 'function' &&
+            listContainer.querySelectorAll('[data-chat-convo-time][data-created-at]').length > 0 &&
+            !(typeof state !== 'undefined' && state && state.activeScreen && state.activeScreen !== 'chat-home')) {
+          _ensureChatTimestampTicker();
+        }
+      }
+    });
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pagehide', _stopChatTimestampTicker);
+    }
+  }
+  if (document.hidden) return;
+  if (_chatTimestampTimer === null) {
+    _chatTimestampTimer = setInterval(updateChatConversationTimestamps, _CHAT_TIMESTAMP_TICK_MS);
+  }
+}
 
 function _chatConversationView(c) {
   var p = (c && c.participant) || {};
@@ -16425,7 +16840,8 @@ function _chatConversationView(c) {
   var lastMsgObj = c.last_message || {};
   var lastMsgText = lastMsgObj.preview || c.lastMessage || 'Tap to chat';
   var isMoment = lastMsgObj.type === 'moment' || lastMsgObj.moment_id || lastMsgText.includes('Shared a Moment');
-  var timeFormatted = formatChatTime(lastMsgObj.created_at || c.lastTimestamp || '');
+  var lastCreatedAt = lastMsgObj.created_at || c.lastTimestamp || '';
+  var timeFormatted = formatChatTime(lastCreatedAt);
   var unreadCnt = (c.unread_count !== undefined) ? c.unread_count : (c.unreadCount || 0);
   var hasUnread = (c.unread === true) || (unreadCnt > 0);
 
@@ -16441,6 +16857,7 @@ function _chatConversationView(c) {
     initialLetter: escapeHtml((rawName || rawHandle || 'U').charAt(0).toUpperCase()),
     lastMsgText: escapeHtml(lastMsgText),
     isMoment: isMoment,
+    createdAt: lastCreatedAt,
     timeFormatted: timeFormatted,
     hasUnread: hasUnread
   };
@@ -16485,7 +16902,7 @@ function _chatConversationRowHTML(v) {
       '</div>' +
     '</div>' +
     '<div class="flex flex-col items-end flex-shrink-0 pl-2">' +
-      '<span class="text-[10px] font-mono-meta ' + (v.hasUnread ? 'text-amber-400 font-bold' : 'text-gray-500') + '">' + v.timeFormatted + '</span>' +
+      '<span class="text-[10px] font-mono-meta ' + (v.hasUnread ? 'text-amber-400 font-bold' : 'text-gray-500') + '"' + (v.createdAt ? ' data-chat-convo-time="1" data-created-at="' + escapeHtml(String(v.createdAt)) + '"' : '') + '>' + v.timeFormatted + '</span>' +
       (v.hasUnread ? '<span class="w-1.5 h-1.5 bg-amber-500 rounded-full mt-1.5" aria-label="Unread message"></span>' : '') +
     '</div>';
 }
@@ -16516,6 +16933,7 @@ function renderChatConversations(convos, filterQuery = '') {
     }
     listContainer._chatRows = {};
     listContainer._chatOrderKey = null;
+    if (typeof _stopChatTimestampTicker === 'function') _stopChatTimestampTicker();
     return;
   }
 
@@ -16542,6 +16960,7 @@ function renderChatConversations(convos, filterQuery = '') {
   filtered.forEach(function(c) {
     var view = _chatConversationView(c);
     var key = String(view.partnerId);
+    if (inOrder[key]) return;
     order.push(key);
     inOrder[key] = true;
 
@@ -16582,6 +17001,7 @@ function renderChatConversations(convos, filterQuery = '') {
       listContainer.appendChild(rows[order[i]]);
     }
   }
+  if (typeof _ensureChatTimestampTicker === 'function') _ensureChatTimestampTicker();
 }
 
 async function startNewChatFromConnections() {
@@ -16596,6 +17016,7 @@ function exitChatNewMsgState() {
   var clearBtn = document.getElementById('chatSearchClearBtn');
   if (clearBtn) clearBtn.classList.add('hidden');
 
+  if (typeof _syncChatInboxCacheOwner === 'function') _syncChatInboxCacheOwner();
   if (cachedChatConversations.length > 0) {
     setChatHomeState('populated');
     renderChatConversations(cachedChatConversations);
@@ -16714,6 +17135,7 @@ function handleChatSearchInput(e) {
   if (chatHomeCurrentState === 'newmsg') {
     renderChatConnections(cachedChatConnections, query);
   } else {
+    if (typeof _syncChatInboxCacheOwner === 'function') _syncChatInboxCacheOwner();
     // If user has conversations, filter them
     if (cachedChatConversations.length > 0) {
       renderChatConversations(cachedChatConversations, query);
@@ -16744,6 +17166,7 @@ function clearChatSearch() {
   if (chatHomeCurrentState === 'newmsg') {
     renderChatConnections(cachedChatConnections, '');
   } else {
+    if (typeof _syncChatInboxCacheOwner === 'function') _syncChatInboxCacheOwner();
     if (cachedChatConversations.length > 0) {
       setChatHomeState('populated');
       renderChatConversations(cachedChatConversations, '');
@@ -17292,6 +17715,9 @@ async function handleChatPhotoSelected(event) {
       });
 
       if (sendRes && sendRes.success) {
+        if (typeof _syncSentChatMessageToInbox === 'function' && sendRes.message) {
+          _syncSentChatMessageToInbox(state.activeChatUser, sendRes.message, state.activeChatPartner);
+        }
         showToast('Photo sent 🔒');
         await loadChatMessages(state.activeChatUser, false);
       } else {
@@ -17372,6 +17798,9 @@ async function shareMomentToActiveChat(momentId) {
       })
     });
     if (res && res.success) {
+      if (typeof _syncSentChatMessageToInbox === 'function' && res.message) {
+        _syncSentChatMessageToInbox(state.activeChatUser, res.message, state.activeChatPartner);
+      }
       showToast('Moment shared to conversation ✨');
       await loadChatMessages(state.activeChatUser, false);
     } else {
@@ -17808,6 +18237,10 @@ async function loadChatMessages(userId, isSilent = false) {
 
       applyChatScrollTarget();
 
+      if (typeof _syncChatThreadToInbox === 'function') {
+        _syncChatThreadToInbox(userId, state.chatLoadedMessages, state.activeChatPartner);
+      }
+
       writeChatCache(userId, state.chatLoadedMessages, state.chatHiddenIds);
       markActiveChatRead(userId, state.chatLoadedMessages);
       return;
@@ -17859,6 +18292,9 @@ async function loadChatMessages(userId, isSilent = false) {
       container.dataset.receiptSig = chatReceiptSignature(state.chatLoadedMessages);
       restorePendingChatBubbles(container);
       applyChatScrollTarget();
+      if (typeof _syncChatThreadToInbox === 'function') {
+        _syncChatThreadToInbox(userId, state.chatLoadedMessages, state.activeChatPartner);
+      }
       writeChatCache(userId, state.chatLoadedMessages, state.chatHiddenIds);
       markActiveChatRead(userId, state.chatLoadedMessages);
       return;
@@ -17946,6 +18382,10 @@ async function loadChatMessages(userId, isSilent = false) {
     restorePendingChatBubbles(container);
 
     applyChatScrollTarget();
+
+    if (typeof _syncChatThreadToInbox === 'function') {
+      _syncChatThreadToInbox(userId, data.messages, state.activeChatPartner);
+    }
 
     writeChatCache(userId, data.messages);
     markActiveChatRead(userId, data.messages);
@@ -18767,6 +19207,10 @@ async function deliverChatMessage(pending) {
     delete state.chatPendingSends[pending.randomId];
     pending.status = 'sent';
 
+    if (typeof _syncSentChatMessageToInbox === 'function' && res.message) {
+      _syncSentChatMessageToInbox(pending.receiverId, res.message, state.activeChatPartner);
+    }
+
     if (sameConversation) {
       loadChatMessages(pending.receiverId, true);
     }
@@ -18889,6 +19333,7 @@ function _chatForegroundRefresh() {
   if (state.activeScreen === 'chat-conversation' && state.activeChatUser) {
     loadChatMessages(state.activeChatUser, true);
   } else if (_chatScreenName() === 'chat-home') {
+    if (typeof updateChatConversationTimestamps === 'function') updateChatConversationTimestamps();
     loadChatConversations(true);
   }
 }
@@ -20256,6 +20701,9 @@ async function connectWithClusterMember(targetUserId, targetHandle) {
       })
     });
     if (res && res.success) {
+      if (typeof _syncSentChatMessageToInbox === 'function' && res.message) {
+        _syncSentChatMessageToInbox((res.message && res.message.receiver_id) || targetUserId, res.message);
+      }
       showToast('Connected with @' + targetHandle + '! Check Direct Messages.');
       var connArea = document.getElementById('momentClusterConnectionArea');
       if (connArea) connArea.style.display = 'none';
