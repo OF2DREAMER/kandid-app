@@ -2053,8 +2053,16 @@ function renderCommunityCards(moments, container, mode) {
           }
         }
       } else {
-        perspectiveBtnHtml = '<button type="button" onclick="event.stopPropagation(); openMomentClusterModal(\'' + jsAttr(m.cluster_id || '') + '\', \'' + postIdAttr + '\')" class="inline-flex items-center justify-center h-6 px-2.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 text-[9px] font-semibold tracking-tight cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm" style="text-transform:lowercase;" title="View or add perspective">' +
-          '<span>Perspective</span>' +
+        perspectiveBtnHtml = '<button type="button" onclick="event.stopPropagation(); openMomentClusterModal(\'' + jsAttr(m.cluster_id || '') + '\', \'' + postIdAttr + '\')" class="perspective-pill-btn" title="View or add perspective" aria-label="View or add perspective">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' +
+            '<path d="M3 7V4a1 1 0 0 1 1-1h3"/>' +
+            '<path d="M17 3h3a1 1 0 0 1 1 1v3"/>' +
+            '<path d="M21 17v3a1 1 0 0 1-1 1h-3"/>' +
+            '<path d="M7 21H4a1 1 0 0 1-1-1v-3"/>' +
+            '<path d="M6 12s2.5-3.5 6-3.5 6 3.5 6 3.5-2.5 3.5-6 3.5-6-3.5-6-3.5z"/>' +
+            '<circle cx="12" cy="12" r="1.5"/>' +
+          '</svg>' +
+          (pCount > 0 ? '<span class="perspective-pill-count">' + escapeHtml(String(pCount)) + '</span>' : '') +
         '</button>';
 
         if (!state.currentUser || state.currentUser.id !== m.user_id) {
