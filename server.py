@@ -17786,7 +17786,59 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.close()
             return self.send_json(200, {"success": True, "status": "connected", "message": "Connection accepted!"})
 
-        if path in ["/api/friend/reject", "/api/friend/cancel", "/api/friend/disconnect", "/api/friends/disconnect"]:
+        if path == "/api/friend/reject":
+            user = get_current_user(self.headers)
+            if not user:
+                return self.send_json(401, {"error": "Unauthenticated", "success": False})
+            user_id = user["id"]
+            target_id = body.get("friendId") or body.get("userId") or body.get("target_id") or body.get("target_user_id")
+            if not target_id:
+                return self.send_json(400, {"error": "target user id required", "success": False})
+            target_id = str(target_id)
+            if target_id == user_id:
+                return self.send_json(400, {"success": False, "code": "SELF_DECLINE", "error": "You cannot decline your own request."})
+
+            conn = get_db()
+            try:
+                cursor = conn.cursor()
+                # A request is stored as (user_id = sender, friend_id = recipient).
+                # Decline deletes only that pending row. It never removes an
+                # accepted friendship and never removes the caller's own
+                # outgoing request.
+                cursor.execute(
+                    "DELETE FROM friendships WHERE user_id = ? AND friend_id = ? AND status = 'pending'",
+                    (target_id, user_id),
+                )
+                declined = cursor.rowcount
+                conn.commit()
+                if declined:
+                    related = None
+                else:
+                    cursor.execute(
+                        "SELECT 1 FROM friendships WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)",
+                        (target_id, user_id, user_id, target_id),
+                    )
+                    related = cursor.fetchone()
+                conn.close()
+            except Exception as e:
+                print(f"[reject] error: {str(e)}")
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return self.send_json(500, {"success": False, "error": "Could not decline request. Please try again."})
+
+            if declined:
+                return self.send_json(200, {"success": True, "status": "declined", "message": "Connection request declined."})
+            if related:
+                return self.send_json(200, {"success": False, "status": "not_pending", "code": "NOT_PENDING", "error": "This request is no longer pending."})
+            return self.send_json(200, {"success": False, "status": "none", "code": "NO_REQUEST", "error": "This request is no longer available."})
+
+        if path in ["/api/friend/cancel", "/api/friend/disconnect", "/api/friends/disconnect"]:
             user = get_current_user(self.headers)
             if not user:
                 return self.send_json(401, {"error": "Unauthenticated", "success": False})
