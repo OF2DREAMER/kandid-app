@@ -41,6 +41,8 @@ function slice(from, to) {
 const ESC = (src.match(/function escapeHtml\(str\) \{[\s\S]*?\n\}/) || [])[0];
 const AVATAR = slice('function _isUsableAvatarUrl(url) {', 'window.buildAvatarMarkup = buildAvatarMarkup;');
 const LOADER = slice('var _acceptInFlightUserIds = {};', 'window.loadConnectionRequests = loadConnectionRequests;');
+const GET_UID = slice('function getActiveUserId() {', 'window.getActiveUserId = getActiveUserId;');
+const SWITCHER = slice('async function switchUserAccount(handle) {', 'window.switchUserAccount = switchUserAccount;');
 
 function tick(ms) { return new Promise(r => setTimeout(r, ms || 0)); }
 
@@ -89,8 +91,20 @@ function makeHarness(cfg) {
   const badgeEl = makeEl('div');
 
   const sandbox = {
-    state: { pendingRequestsCount: 0, activeScreen: 'notifications', currentUser: { id: 'u_me' } },
-    getActiveUserId: () => account,
+    state: { pendingRequestsCount: 0, activeScreen: 'notifications', currentUser: { id: cfg.account || 'u_me' }, token: null },
+    localStorage: {
+      _d: {},
+      setItem(k, v) { this._d[k] = String(v); },
+      getItem(k) { return Object.prototype.hasOwnProperty.call(this._d, k) ? this._d[k] : null; },
+      removeItem(k) { delete this._d[k]; }
+    },
+    closeYouSettings: () => {},
+    loadYouScreen: async () => {},
+    loadFeedMoments: async () => {},
+    loadCampusScreen: async () => {},
+    loadChatConversations: async () => {},
+    loadNotifications: async () => { await sandbox.loadConnectionRequests(); },
+    _prepareFeedTabForAuthTransition: () => {},
     console,
     showToast: m => {
       toasts.push(String(m));
@@ -109,6 +123,12 @@ function makeHarness(cfg) {
           });
         }
         return acceptQueue.length ? acceptQueue.shift() : { success: true };
+      }
+      if (endpoint === '/api/auth/switch') {
+        const obj = opts && opts.body ? JSON.parse(opts.body) : {};
+        const handle = obj.handle || '';
+        const id = (cfg.switchAccounts || {})[handle] || 'u_me';
+        return { success: true, token: 'tok_' + id, user: { id: id, handle: handle } };
       }
       if (endpoint === '/api/friend/reject') {
         rejects.push({ endpoint, method: opts && opts.method, body: opts && opts.body });
@@ -138,11 +158,11 @@ function makeHarness(cfg) {
   sandbox.window = sandbox;
 
   vm.createContext(sandbox);
-  vm.runInContext(ESC + '\n' + AVATAR + '\n' + LOADER, sandbox);
+  vm.runInContext(ESC + '\n' + AVATAR + '\n' + GET_UID + '\n' + LOADER + '\n' + SWITCHER, sandbox);
 
   return {
     sandbox, containerEl, sectionEl, toasts, posts, getCalls, pendingAccepts, pendingDeclines, rejects,
-    setAccount(id) { account = id; },
+    setAccount(id) { sandbox.state.currentUser = { id: id }; },
     setGuard(v) { guard = v; },
     resetGuard() { guardCalls = 0; },
     guardCalls: () => guardCalls
@@ -466,6 +486,70 @@ function clickAccept(item) {
     h13.pendingDeclines[0].resolve({ success: true });
     await d13;
 
+
+    // T14: the real switchUserAccount() runs the account isolation. A's POST
+    // stays pending across both switches.
+    const req14 = { id: 'u_reqX', name: 'AB', handle: 'ab', campus: 'C' };
+    const h14 = makeHarness({
+      account: 'u_acctA',
+      requests: [[req14], [req14], [req14], []],
+      manualAccepts: true,
+      switchAccounts: { bob: 'u_acctB', alice: 'u_acctA' }
+    });
+    await h14.sandbox.loadConnectionRequests();
+    const cardA1_14 = h14.containerEl.children[0];
+    const acceptA14 = clickAccept(cardA1_14);
+    await tick(0);
+    await h14.sandbox.switchUserAccount('bob');
+    const keysAfterSwitchToB = Object.keys(h14.sandbox._acceptRequestCards || {});
+    const cardB14 = h14.containerEl.children[h14.containerEl.children.length - 1];
+    const bBtn14 = cardB14.querySelector('.accept-btn');
+    const bEnabled14 = bBtn14.disabled === false;
+    const acceptB14 = clickAccept(cardB14);
+    await tick(0);
+    const afterB = {
+      posts: h14.posts.length,
+      payloads: h14.posts.map(function(p) { return p.body && p.body.target_user_id; }),
+      guardKeys: Object.keys(h14.sandbox._acceptInFlightUserIds || {}).sort(),
+      bEnabled: bEnabled14,
+      cardKeys: keysAfterSwitchToB,
+      switchToastSeen: h14.toasts.some(function(t) { return t.indexOf('Switched user to @bob') === 0; }),
+      connectedToastBeforeResolve: h14.toasts.filter(function(t) { return t.indexOf('Connected with') === 0; }).length,
+      tokenAfterSwitch: h14.sandbox.state.token,
+      storedUser: h14.sandbox.localStorage.getItem('kandid_active_uid')
+    };
+    await h14.sandbox.switchUserAccount('alice');
+    const keysAfterBackToA14 = Object.keys(h14.sandbox._acceptRequestCards || {});
+    const cardA2_14 = h14.containerEl.children[h14.containerEl.children.length - 1];
+    const aBtn2_14 = cardA2_14.querySelector('.accept-btn');
+    const aDisabled14 = aBtn2_14.disabled === true;
+    clickAccept(cardA2_14);
+    await tick(0);
+    const postsAfterReturnTap = h14.posts.length;
+    h14.pendingAccepts[0].resolve({ success: true });
+    await acceptA14;
+    await tick(0);
+    out.t14_real_switch = Object.assign({}, afterB, {
+      keysAfterBackToA: keysAfterBackToA14,
+      aCardDisabled: aDisabled14,
+      postsAfterReturnTap: postsAfterReturnTap,
+      postsFinal: h14.posts.length,
+      guardKeysFinal: Object.keys(h14.sandbox._acceptInFlightUserIds || {}).sort(),
+      cardKeysFinal: Object.keys(h14.sandbox._acceptRequestCards || {}),
+      cardsLeft: h14.containerEl.children.length,
+      connectedToastCount: h14.toasts.filter(function(t) { return t.indexOf('Connected with') === 0; }).length,
+      acceptedAccount: h14.sandbox.state.currentUser.id
+    });
+    h14.pendingAccepts[1].resolve({ success: true });
+    await acceptB14;
+    await tick(0);
+    out.t14_after_b_resolve = {
+      guardSize: Object.keys(h14.sandbox._acceptInFlightUserIds || {}).length,
+      cardKeys: Object.keys(h14.sandbox._acceptRequestCards || {}),
+      cardsLeft: h14.containerEl.children.length,
+      connectedToastCount: h14.toasts.filter(function(t) { return t.indexOf('Connected with') === 0; }).length
+    };
+
     out.profileAcceptUntouched = /target_user_id: state\.activePeerUserId/.test(src);
   } catch (e) {
     out.fatal = 'exception: ' + (e && e.stack ? e.stack : e);
@@ -686,6 +770,41 @@ class TestGuardLifecycle(NotificationAcceptAvatarBase):
         self.assertTrue(t["acceptDisabled"], "the accept button must be disabled")
         self.assertEqual(t["posts"], 0, "no accept POST while the decline is pending")
         self.assertEqual(t["declines"], 1)
+
+
+
+class TestRealAccountSwitch(NotificationAcceptAvatarBase):
+    def test_29_real_switch_user_account_keeps_account_isolation(self):
+        t = self.out["t14_real_switch"]
+        self.assertEqual(t["posts"], 2, "one POST per account")
+        self.assertEqual(t["payloads"], ["u_reqX", "u_reqX"])
+        self.assertTrue(t["tokenAfterSwitch"].endswith("u_acctB"),
+                        "the real switchUserAccount body ran")
+        self.assertEqual(t["storedUser"], "u_acctB")
+        self.assertTrue(t["switchToastSeen"])
+        self.assertTrue(t["bEnabled"], "B's card must be enabled after the real switch")
+        self.assertEqual(t["cardKeys"], ["u_acctB|u_reqX"],
+                         "switchUserAccount must drop A's card reference")
+        self.assertEqual(t["guardKeys"], ["u_acctA|u_reqX", "u_acctB|u_reqX"])
+        self.assertEqual(t["connectedToastBeforeResolve"], 0,
+                         "no cross-account success toast")
+        self.assertTrue(t["aCardDisabled"], "A's card must stay disabled while its POST is pending")
+        self.assertEqual(t["postsAfterReturnTap"], 2, "no third POST after switching back")
+        self.assertEqual(t["keysAfterBackToA"], ["u_acctA|u_reqX"])
+        self.assertEqual(t["postsFinal"], 2)
+        self.assertEqual(t["cardKeysFinal"], [], "the settled card is dropped after reconcile")
+        self.assertEqual(t["cardsLeft"], 0)
+        self.assertEqual(t["guardKeysFinal"], ["u_acctB|u_reqX"],
+                         "B's pending accept must stay guarded")
+        self.assertEqual(t["connectedToastCount"], 1, "the accept toast belongs to A")
+        self.assertEqual(t["acceptedAccount"], "u_acctA")
+
+    def test_30_b_response_after_switch_does_not_touch_a(self):
+        t = self.out["t14_after_b_resolve"]
+        self.assertEqual(t["guardSize"], 0, "the late B response releases its guard")
+        self.assertEqual(t["cardsLeft"], 0)
+        self.assertEqual(t["connectedToastCount"], 1,
+                         "A's toast count must not grow after B settles")
 
 
 if __name__ == "__main__":
