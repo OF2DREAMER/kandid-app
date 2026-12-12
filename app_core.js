@@ -9691,14 +9691,23 @@ async function performSearch(query, category) {
   query = (typeof query === 'string') ? query : state.searchQuery;
   category = category || state.searchCategory || 'people';
 
-  if (!query || !query.trim()) {
+  // Mirror the backend normalization: trim, collapse spaces, lowercase and
+  // drop a leading @ so "@handle" finds the same user as "handle".
+  function normalizeSearchQuery(value) {
+    var s = (value === null || value === undefined) ? '' : String(value);
+    s = s.replace(/\s+/g, ' ').trim();
+    s = s.replace(/^@+\s*/, '');
+    return s.toLowerCase();
+  }
+
+  query = normalizeSearchQuery(query);
+
+  if (!query) {
     _invalidatePendingSearch();
     _searchShowView('idle');
     loadSearchDiscovery();
     return;
   }
-
-  query = query.trim();
   // Supersede older searches before this one becomes the visible request.
   var requestCategory = state.searchCategory || category;
   var requestToken = _invalidatePendingSearch();
@@ -9713,7 +9722,7 @@ async function performSearch(query, category) {
   // Dropped silently: superseded by a newer search or navigation, or the query
   // in the search box changed while this request was in flight (debounce gap).
   if (requestToken !== _searchRequestToken) return;
-  var currentQuery = (state.searchQuery || '').trim();
+  var currentQuery = normalizeSearchQuery(state.searchQuery || '');
   if (currentQuery && currentQuery !== query) return;
 
   if (!data || !data.success) {
