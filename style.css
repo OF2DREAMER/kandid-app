@@ -78,6 +78,11 @@ body {
    sections at their natural height so the Recent Moments carousel cannot be
    compressed (and clipped by its horizontal scroll container). The view
    itself scrolls, so every card stays fully visible. */
+#peerPublicView {
+  /* Let the flex item keep its own scroll range on older WebKit too. */
+  min-height: 0;
+}
+
 #peerPublicView > * {
   flex-shrink: 0;
 }
