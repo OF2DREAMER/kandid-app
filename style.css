@@ -74,6 +74,14 @@ body {
   opacity: 1;
 }
 
+/* The peer profile screen is opened as a fixed-height flex column. Keep its
+   sections at their natural height so the Recent Moments carousel cannot be
+   compressed (and clipped by its horizontal scroll container). The view
+   itself scrolls, so every card stays fully visible. */
+#peerPublicView > * {
+  flex-shrink: 0;
+}
+
 .empty-state-card {
   background: #09090b;
   border: 1px solid #27272a;
