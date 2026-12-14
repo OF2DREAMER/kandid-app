@@ -406,9 +406,9 @@
         <div class="flex justify-between items-end px-0.5 pt-1" id="memoriesHeaderInfo" style="display:none;">
             <div>
                 <h2 class="text-sm font-extrabold text-white tracking-widest uppercase font-mono-tag">MEMORIES</h2>
-                <p class="text-[10px] text-zinc-400 font-mono-tag">YOUR MOMENTS, KEPT AS THEY HAPPENED.</p>
+                <p class="text-[10px] text-zinc-400 font-mono-tag">YOUR PRIVATE ARCHIVE OF REAL MOMENTS.</p>
             </div>
-            <span class="text-[9px] text-amber-400 font-mono-tag bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded">
+            <span class="text-[10px] text-amber-400 font-mono-tag bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded">
                 PRIVATE
             </span>
         </div>
@@ -426,7 +426,7 @@
           </div>
         </div>
         <div class="flex items-center gap-1.5 flex-shrink-0">
-          <button onclick="handleLiveNotificationClick()" class="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-black text-[9px] font-extrabold font-mono-tag rounded-xl uppercase active:scale-95 cursor-pointer shadow-sm" id="liveNotifActionBtn">VIEW</button>
+          <button onclick="handleLiveNotificationClick()" class="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-black text-[10px] font-extrabold font-mono-tag rounded-xl uppercase active:scale-95 cursor-pointer shadow-sm" id="liveNotifActionBtn">VIEW</button>
           <button onclick="dismissLiveNotification()" class="text-zinc-500 hover:text-white text-xs cursor-pointer p-1.5">✕</button>
         </div>
       </div>
@@ -435,7 +435,7 @@
       <div id="dailyKandidAlertBanner" style="display:none;" class="mx-4 mt-3 bg-gradient-to-r from-amber-950/90 via-zinc-950 to-zinc-950 border border-amber-500/50 rounded-2xl p-3.5 flex items-center justify-between shadow-2xl relative overflow-hidden">
         <div class="space-y-0.5 z-10">
           <div class="flex items-center gap-2">
-            <span class="px-2 py-0.5 bg-amber-500 text-black font-extrabold text-[8px] font-mono-tag rounded-full uppercase tracking-wider">MOMENT WINDOW</span>
+            <span class="px-2 py-0.5 bg-amber-500 text-black font-extrabold text-[10px] font-mono-tag rounded-full uppercase tracking-wider">MOMENT WINDOW</span>
             <span class="text-xs font-black text-amber-400 font-mono-tag" id="dailyAlertCountdown">15:00</span>
           </div>
           <p class="text-[11px] text-zinc-300 font-sans font-medium">Your daily moment window is open.</p>
@@ -1410,28 +1410,28 @@
               <button type="button" onclick="closeMemoryArchive()" aria-label="Back to profile" class="flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition font-mono-tag cursor-pointer p-1 -ml-1">
                   <span>←</span> <span>BACK</span>
               </button>
-              <span class="text-[9px] text-zinc-500 font-mono-tag tracking-widest uppercase">JOURNAL</span>
+              <span class="text-[10px] text-zinc-400 font-mono-tag tracking-widest uppercase">JOURNAL</span>
           </div>
 
           <!-- Journal Introduction -->
           <div class="space-y-1 pt-1">
               <h2 class="text-[10px] font-bold tracking-[0.2em] text-zinc-400 uppercase font-mono-tag">MEMORIES</h2>
               <h2 class="text-base font-bold text-white font-sans tracking-tight">Your authentic archive.</h2>
-              <p class="text-xs text-zinc-400 font-normal leading-relaxed">Real people, real places, real moments — kept as they happened.</p>
+              <p class="text-xs text-zinc-400 font-normal leading-relaxed">Real people, real places — every moment you chose to keep.</p>
           </div>
 
           <!-- Contextual Memory Dimensions (Non-Vanity, No Streak) -->
           <div class="bg-zinc-950/80 border border-zinc-800/80 rounded-2xl p-3.5 grid grid-cols-3 text-center shadow-md font-mono-tag">
               <div class="space-y-0.5 border-r border-zinc-900/80">
-                  <span class="text-[8px] text-zinc-500 tracking-wider block uppercase">MOMENTS</span>
+                  <span class="text-[10px] text-zinc-400 tracking-wider block uppercase">MOMENTS</span>
                   <span class="text-xs font-bold text-white" id="memoriesMomentsVal">0</span>
               </div>
               <div class="space-y-0.5 border-r border-zinc-900/80">
-                  <span class="text-[8px] text-zinc-500 tracking-wider block uppercase">PLACES</span>
+                  <span class="text-[10px] text-zinc-400 tracking-wider block uppercase">PLACES</span>
                   <span class="text-xs font-bold text-white" id="memoriesPlacesVal">0</span>
               </div>
               <div class="space-y-0.5">
-                  <span class="text-[8px] text-zinc-500 tracking-wider block uppercase">COMMUNITIES</span>
+                  <span class="text-[10px] text-zinc-400 tracking-wider block uppercase">COMMUNITIES</span>
                   <span class="text-xs font-bold text-white" id="memoriesCommunitiesVal">0</span>
               </div>
           </div>
@@ -1444,7 +1444,7 @@
               </div>
 
               <!-- Lightweight Month & Timeline Filters -->
-              <div class="flex items-center gap-1.5 text-[9px] font-mono-tag py-0.5 no-scroll" style="overflow-x:auto;" id="memoriesMonthFilterTabs">
+              <div class="flex items-center gap-1.5 text-[10px] font-mono-tag py-0.5 no-scroll" style="overflow-x:auto;" id="memoriesMonthFilterTabs">
                   <button type="button" class="px-2.5 py-1 bg-amber-500 text-black rounded-lg font-bold flex-shrink-0 cursor-pointer mem-filter-btn" data-month="ALL" onclick="filterMemoriesByMonth('ALL')">ALL MEMORIES</button>
                   <button type="button" class="px-2.5 py-1 bg-zinc-900/80 text-zinc-400 hover:text-white rounded-lg border border-zinc-800 flex-shrink-0 cursor-pointer mem-filter-btn" data-month="2026-09" onclick="filterMemoriesByMonth('2026-09')">SEP 2026</button>
                   <button type="button" class="px-2.5 py-1 bg-zinc-900/80 text-zinc-400 hover:text-white rounded-lg border border-zinc-800 flex-shrink-0 cursor-pointer mem-filter-btn" data-month="2026-08" onclick="filterMemoriesByMonth('2026-08')">AUG 2026</button>
@@ -1553,7 +1553,7 @@
                   <h2 class="text-xl font-extrabold text-white tracking-tight font-mono-tag">DAILY MISSION</h2>
                   <p class="text-[11px] text-zinc-400 font-normal">ONE PROMPT. ONE REAL MOMENT.</p>
               </div>
-              <span class="text-[9px] text-amber-400 font-mono-tag bg-amber-500/10 border border-amber-500/30 px-2.5 py-1 rounded-md font-bold uppercase tracking-wider">
+              <span class="text-[10px] text-amber-400 font-mono-tag bg-amber-500/10 border border-amber-500/30 px-2.5 py-1 rounded-md font-bold uppercase tracking-wider">
                   TODAY
               </span>
           </div>
@@ -1561,7 +1561,7 @@
           <!-- Hero Card: Daily Mission -->
           <div class="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-4 space-y-3.5 shadow-xl relative overflow-hidden">
               <div class="flex justify-between items-center">
-                  <span class="text-[9px] text-amber-500 font-mono-tag font-bold tracking-widest uppercase">01 · DAILY MISSION</span>
+                  <span class="text-[10px] text-amber-500 font-mono-tag font-bold tracking-widest uppercase">01 · DAILY MISSION</span>
                   <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
               </div>
               
@@ -1570,13 +1570,13 @@
               </h3>
               
               <p class="text-xs text-zinc-300 font-normal leading-relaxed">
-                  No staging. No retakes. Just your moment.
+                  No staging. No performance. Just your moment.
               </p>
           </div>
 
           <!-- Mission Context -->
           <div class="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-4 space-y-1.5 shadow-md">
-              <span class="text-[9px] text-zinc-500 font-mono-tag tracking-widest uppercase font-bold block">YOUR MISSION</span>
+              <span class="text-[10px] text-zinc-400 font-mono-tag tracking-widest uppercase font-bold block">YOUR MISSION</span>
               <p class="text-xs text-zinc-300 font-normal leading-relaxed">
                   Capture one ordinary moment from your day that you normally wouldn't photograph.
               </p>
@@ -1584,7 +1584,7 @@
 
           <!-- Optional Inspiration / What Counts? -->
           <div class="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-4 space-y-2.5 shadow-md">
-              <span class="text-[9px] text-zinc-500 font-mono-tag tracking-widest uppercase font-bold block">NEED AN IDEA?</span>
+              <span class="text-[10px] text-zinc-400 font-mono-tag tracking-widest uppercase font-bold block">NEED AN IDEA?</span>
               <div class="grid grid-cols-3 gap-2">
                   <div class="bg-zinc-900 border border-zinc-800/80 rounded-xl p-2.5 text-center flex items-center justify-center min-h-[52px]">
                       <p class="text-[10px] text-zinc-300 font-medium leading-tight">Your walk outside</p>
@@ -1601,7 +1601,7 @@
           <!-- Mission Status -->
           <div class="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3.5 flex items-center justify-between shadow-md font-mono-tag">
               <div class="space-y-0.5">
-                  <span class="text-[9px] text-amber-400 font-bold tracking-wider block uppercase">NOT COMPLETED</span>
+                  <span class="text-[10px] text-amber-400 font-bold tracking-wider block uppercase">NOT COMPLETED</span>
                   <p class="text-[10px] text-zinc-400 font-sans">Complete today's mission before the daily window closes.</p>
               </div>
           </div>
@@ -2673,7 +2673,7 @@
       <!-- SCREEN 4: SHARED MOMENT -->
       <section class="app-screen bg-[#09090b] flex flex-col h-full" id="screen-chat-shared" style="display:none;">
           <div class="px-4 py-4 space-y-4 pb-24 flex-1 flex flex-col justify-end">
-              <div class="text-center"><span class="text-[9px] text-zinc-600 font-mono-tag bg-zinc-950 px-2.5 py-1 rounded-full uppercase">SHARED FROM KINDID</span></div>
+              <div class="text-center"><span class="text-[10px] text-zinc-500 font-mono-tag bg-zinc-950 px-2.5 py-1 rounded-full uppercase">SHARED FROM KINDID</span></div>
 
               <div class="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3.5 space-y-3 max-w-[280px] self-end shadow-xl cursor-pointer">
                   <div class="w-full aspect-[4/5] bg-zinc-900 rounded-xl relative overflow-hidden border border-zinc-800 flex items-center justify-center text-zinc-600 font-mono-tag text-xs">
@@ -2683,10 +2683,10 @@
                   </div>
                   <div class="space-y-1">
                       <div class="flex justify-between items-center text-[10px] text-zinc-400 font-mono-tag font-bold">
-                          <span>NORTH BLOCK QUAD</span>
+                          <span>AROUND YOU</span>
                           <span class="text-amber-400">14:32</span>
                       </div>
-                      <p class="text-xs text-zinc-200">"Between lectures."</p>
+                      <p class="text-xs text-zinc-200">"Evening walk back."</p>
                   </div>
               </div>
           </div>
@@ -2971,7 +2971,7 @@
             <div class="text-center space-y-1">
                 <div class="inline-flex items-center gap-2 px-3 py-1 bg-amber-500/10 border border-amber-500/30 rounded-full">
                     <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
-                    <span class="text-[9px] text-amber-400 font-mono-tag font-bold tracking-widest uppercase">MOMENT CAPTURED</span>
+                    <span class="text-[10px] text-amber-400 font-mono-tag font-bold tracking-widest uppercase">MOMENT CAPTURED</span>
                 </div>
                 <p class="text-[11px] text-zinc-400 font-normal">Your moment is now part of the community.</p>
             </div>
@@ -2981,8 +2981,8 @@
                 <div class="absolute top-3 left-3 w-16 h-22 rounded-xl overflow-hidden border-2 border-white/20 shadow-2xl bg-black">
                     <img src="" id="successPipImg" class="w-full h-full object-cover">
                 </div>
-                <div class="absolute bottom-2.5 inset-x-3 flex justify-between items-center text-[9px] text-zinc-300 font-mono-tag bg-black/60 apple-blur px-2.5 py-1 rounded-lg">
-                    <span id="successLocationLabel">NORTH BLOCK QUAD · JUST NOW</span>
+                <div class="absolute bottom-2.5 inset-x-3 flex justify-between items-center text-[10px] text-zinc-300 font-mono-tag bg-black/60 apple-blur px-2.5 py-1 rounded-lg">
+                    <span id="successLocationLabel">AROUND YOU · JUST NOW</span>
                     <span class="text-amber-400">AUDIO · ON</span>
                 </div>
             </div>
@@ -2994,7 +2994,7 @@
                     </div>
                     <div>
                         <h3 class="text-xs font-bold text-white font-mono-tag">Saved to Memories</h3>
-                        <p class="text-[10px] text-zinc-400 font-mono-tag">Kept as it happened in your private archive.</p>
+                        <p class="text-[10px] text-zinc-400 font-mono-tag">Saved in your private Memories archive.</p>
                     </div>
                 </div>
                 <span class="text-zinc-500 font-mono-tag text-xs">✓</span>
@@ -3023,9 +3023,9 @@
             </div>
 
             <div class="space-y-1">
-                <h2 id="campusPageName" class="campus-hub-title">North City University</h2>
-                <p id="campusPageLocation" class="campus-hub-meta">Supaul, Bihar · Created by @kindid</p>
-                <p id="campusPageDescription" class="campus-hub-desc line-clamp-2 pt-0.5">Academic & student community life across campus.</p>
+                <h2 id="campusPageName" class="campus-hub-title">Local Community</h2>
+                <p id="campusPageLocation" class="campus-hub-meta">Shared community space</p>
+                <p id="campusPageDescription" class="campus-hub-desc line-clamp-2 pt-0.5">Real moments shared around this community.</p>
             </div>
 
             <!-- Join / Leave / Status Action -->
