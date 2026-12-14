@@ -1314,9 +1314,9 @@ function switchScreenView(screenName) {
 
   document.querySelectorAll('.dock-item').forEach(function(btn) {
     if (btn.dataset.screen === screenName || ((screenName === 'memories' || screenName === 'progress' || screenName === 'settings' || screenName === 'report' || screenName === 'block' || screenName === 'recently-deleted') && btn.dataset.screen === 'you') || (screenName === 'empty-search' && btn.dataset.screen === 'search') || (screenName.startsWith('chat-') && btn.dataset.screen === 'chat-home')) {
-      btn.className = 'dock-item text-amber-500 flex flex-col items-center cursor-pointer active';
+      btn.className = 'dock-item flex-1 min-w-0 text-amber-500 flex flex-col items-center justify-center cursor-pointer relative active';
     } else {
-      btn.className = 'dock-item text-zinc-500 hover:text-white flex flex-col items-center transition-colors cursor-pointer';
+      btn.className = 'dock-item flex-1 min-w-0 text-zinc-400 hover:text-white flex flex-col items-center justify-center transition-colors cursor-pointer relative';
     }
   });
 
