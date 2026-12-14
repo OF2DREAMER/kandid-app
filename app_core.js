@@ -11918,16 +11918,23 @@ function openMomentDetail(m) {
   var audioBar = document.getElementById('momentDetailAudioBar');
   var deleteBtn = document.getElementById('momentDetailDeleteBtn');
 
-  if (mainImg) mainImg.src = m.mediaUrl || m.main_img || m.mainImg || '';
-  if (pipImg) pipImg.src = m.pipUrl || m.pip_img || m.pipImg || '';
-  if (campusEl) campusEl.textContent = (m.campus || 'NORTH CITY UNIVERSITY').toUpperCase();
+  if (mainImg) {
+    mainImg.style.opacity = '';
+    mainImg.src = m.mediaUrl || m.main_img || m.mainImg || '';
+  }
+  if (pipImg) {
+    pipImg.style.opacity = '';
+    pipImg.src = m.pipUrl || m.pip_img || m.pipImg || '';
+  }
+  if (campusEl) campusEl.textContent = (m.campus || m.location_city || 'KINDID').toUpperCase();
   if (captionEl) captionEl.textContent = m.caption || 'Unedited perspective.';
   if (timeEl) timeEl.textContent = m.timeAgo || m.time_ago || 'TODAY';
   if (exifEl) {
-    var iso = m.exif_iso || (m.exif && m.exif.iso) || 'ISO 400';
-    var ap = m.exif_aperture || (m.exif && m.exif.aperture) || 'f/2.8';
-    var sh = m.exif_shutter || (m.exif && m.exif.shutter) || '1/250s';
-    exifEl.textContent = iso + ' · ' + ap + ' · ' + sh;
+    var iso = m.exif_iso || (m.exif && m.exif.iso) || '';
+    var ap = m.exif_aperture || (m.exif && m.exif.aperture) || '';
+    var sh = m.exif_shutter || (m.exif && m.exif.shutter) || '';
+    var exifParts = [iso, ap, sh].filter(Boolean);
+    exifEl.textContent = exifParts.length ? exifParts.join(' · ') : 'RAW DUAL CAPTURE';
   }
   if (authorHandleEl) {
     authorHandleEl.textContent = '@' + (m.author_handle || m.user_handle || (state.currentUser ? state.currentUser.handle : 'you'));
@@ -11944,8 +11951,19 @@ function openMomentDetail(m) {
   }
 
   if (modal) modal.style.display = 'flex';
+  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    document.removeEventListener('keydown', _handleMomentDetailKeydown);
+    document.addEventListener('keydown', _handleMomentDetailKeydown);
+  }
 }
 window.openMomentDetail = openMomentDetail;
+
+function _handleMomentDetailKeydown(event) {
+  if (event && (event.key === 'Escape' || event.key === 'Esc')) {
+    event.preventDefault();
+    closeMomentDetail();
+  }
+}
 
 // Resolve a Moment by id from already-loaded feed/community data.
 // Nearby/Global renders also populate state.momentCache (renderGlobalCards).
@@ -12434,6 +12452,9 @@ async function handleDeleteCurrentMoment() {
 window.handleDeleteCurrentMoment = handleDeleteCurrentMoment;
 
 function closeMomentDetail() {
+  if (typeof _handleMomentDetailKeydown === 'function' && typeof document !== 'undefined' && document && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('keydown', _handleMomentDetailKeydown);
+  }
   _momentDetailActiveId = '';
   _momentDetailSeq += 1;
   if (typeof _nextScopedChannelGen === 'function') {
@@ -12450,6 +12471,8 @@ function swapMomentDetailPip() {
   var pipImg = document.getElementById('momentDetailPipImg');
   if (mainImg && pipImg) {
     var tmp = mainImg.src;
+    mainImg.style.opacity = '';
+    pipImg.style.opacity = '';
     mainImg.src = pipImg.src;
     pipImg.src = tmp;
     showToast('Optics View Swapped ⇄');
