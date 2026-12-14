@@ -78,6 +78,10 @@ check(
   /\.peer-hero-btn::after\s*\{[^}]*inset:\s*-5px/.test(peerCss)
 );
 check(
+  "the cover grows with the top inset so the controls are never clipped",
+  /\.peer-hero\s*\{[^}]*min-height:\s*calc\(env\(safe-area-inset-top, 0px\) \+ 58px\)/.test(peerCss)
+);
+check(
   "moment cards keep one row of two fitted cards",
   /\.peer-moment-card\s*\{[^}]*flex:\s*0 0 calc\(\(100% - 10px\) \/ 2\)/.test(peerCss)
 );
