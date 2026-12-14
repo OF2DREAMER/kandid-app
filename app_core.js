@@ -15671,14 +15671,18 @@ async function loadConnectionRequests() {
 
     if (!sec || !container) return;
 
+    var reqEmpty = document.getElementById('notificationsRequestsEmpty');
     if (reqs.length === 0) {
-      sec.style.display = 'none';
+      sec.style.display = (state.notifActiveFilter === 'requests') ? 'block' : 'none';
+      if (header) header.textContent = '0 waiting';
+      if (reqEmpty) reqEmpty.style.display = (state.notifActiveFilter === 'requests') ? 'block' : 'none';
       container.innerHTML = '';
       _pruneAcceptCardsForAccount(accountId, null);
       return;
     }
 
-    sec.style.display = 'block';
+    if (reqEmpty) reqEmpty.style.display = 'none';
+    sec.style.display = (state.notifActiveFilter && state.notifActiveFilter !== 'all' && state.notifActiveFilter !== 'requests') ? 'none' : 'block';
     if (header) header.textContent = 'CONNECTION REQUESTS (' + reqs.length + ')';
     container.innerHTML = '';
 
@@ -16082,8 +16086,8 @@ async function loadNotifications() {
             notifAvatarMarkup +
           '</div>' +
           '<div class="space-y-0.5 min-w-0">' +
-            '<p class="text-xs text-white font-medium leading-snug truncate">' + title + '</p>' +
-            '<span class="text-[9px] text-zinc-500 font-mono-tag uppercase">' + timeAgo + '</span>' +
+            '<p class="text-xs text-white font-medium leading-snug line-clamp-2">' + title + '</p>' +
+            '<span class="text-[10px] text-zinc-400 font-mono-tag uppercase">' + timeAgo + '</span>' +
           '</div>' +
         '</div>' +
         (isUnread ? '<span class="w-2 h-2 rounded-full bg-amber-500 flex-shrink-0 animate-pulse"></span>' : '');
@@ -16130,7 +16134,7 @@ async function loadNotifications() {
     if (todayNotifs.length > 0) {
       var todayHeader = document.createElement('div');
       todayHeader.className = 'px-1 pt-1 pb-0.5';
-      todayHeader.innerHTML = '<span class="text-[9px] text-amber-500 font-mono-tag font-bold tracking-widest uppercase">TODAY</span>';
+      todayHeader.innerHTML = '<span class="text-[10px] text-amber-500 font-mono-tag font-bold tracking-widest uppercase">TODAY</span>';
       container.appendChild(todayHeader);
 
       todayNotifs.forEach(function(n) {
@@ -16142,13 +16146,20 @@ async function loadNotifications() {
     if (earlierNotifs.length > 0) {
       var earlierHeader = document.createElement('div');
       earlierHeader.className = 'px-1 pt-3 pb-0.5';
-      earlierHeader.innerHTML = '<span class="text-[9px] text-zinc-500 font-mono-tag font-bold tracking-widest uppercase">EARLIER</span>';
+      earlierHeader.innerHTML = '<span class="text-[10px] text-zinc-400 font-mono-tag font-bold tracking-widest uppercase">EARLIER</span>';
       container.appendChild(earlierHeader);
 
       earlierNotifs.forEach(function(n) {
         container.appendChild(renderNotifItem(n));
       });
     }
+  } else if (container) {
+    container.innerHTML =
+      '<div class="bg-zinc-950 border border-zinc-800/80 rounded-2xl p-6 text-center space-y-2.5">' +
+        '<h3 class="text-xs font-bold text-white uppercase font-mono-tag">Could not load alerts</h3>' +
+        '<p class="text-[11px] text-zinc-400">Check your connection and try again.</p>' +
+        '<button type="button" onclick="loadNotifications()" class="px-4 py-1.5 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] font-bold text-zinc-200 uppercase font-mono-tag cursor-pointer">Retry</button>' +
+      '</div>';
   }
 }
 window.loadNotifications = loadNotifications;
@@ -21165,6 +21176,7 @@ window.handleDeletePerspectiveMoment = handleDeletePerspectiveMoment;
 })();
 
 window.filterNotificationsView = function(type, button) {
+  state.notifActiveFilter = type || 'all';
   var buttons = document.querySelectorAll('.filter-btn');
   buttons.forEach(function(btn) {
     btn.className = "flex-none bg-zinc-950 text-zinc-400 border border-zinc-800 rounded-full px-4 py-1.5 text-[10.5px] font-bold hover:border-zinc-600 transition-all active:scale-95 filter-btn";
@@ -21174,9 +21186,26 @@ window.filterNotificationsView = function(type, button) {
     button.className = "flex-none bg-white text-black border border-white rounded-full px-4 py-1.5 text-[10.5px] font-bold shadow-md transition-all active:scale-95 filter-btn";
   }
 
+  var reqContainer = document.getElementById('notificationsRequestsContainer');
+  var hasPendingReqs = Boolean(reqContainer && reqContainer.children && reqContainer.children.length > 0);
+  var reqEmpty = document.getElementById('notificationsRequestsEmpty');
+
   var sections = document.querySelectorAll('.notif-section');
   sections.forEach(function(section) {
-    if (type === 'all' || section.getAttribute('data-section') === type) {
+    var secType = section.getAttribute('data-section');
+    if (secType === 'requests') {
+      if (state.notifActiveFilter === 'all') {
+        section.style.display = hasPendingReqs ? 'block' : 'none';
+        if (reqEmpty) reqEmpty.style.display = 'none';
+      } else if (state.notifActiveFilter === 'requests') {
+        section.style.display = 'block';
+        if (reqEmpty) reqEmpty.style.display = hasPendingReqs ? 'none' : 'block';
+      } else {
+        section.style.display = 'none';
+      }
+      return;
+    }
+    if (state.notifActiveFilter === 'all' || secType === state.notifActiveFilter) {
       section.style.display = 'block';
     } else {
       section.style.display = 'none';
