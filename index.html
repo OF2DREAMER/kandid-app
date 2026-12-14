@@ -571,7 +571,7 @@
           </button>
           <div class="min-w-0 flex-1 text-center px-1">
               <span class="campus-hub-eyebrow font-mono-tag">Community Hub</span>
-              <h2 id="headerCampusTitle" class="text-[13px] font-semibold text-white tracking-tight truncate">North City Community</h2>
+              <h2 id="headerCampusTitle" class="text-[13px] font-semibold text-white tracking-tight truncate">Local Community</h2>
           </div>
           <button type="button" onclick="openCampusOptions()" class="campus-hub-more-btn shrink-0 text-zinc-400 hover:text-white text-sm font-bold cursor-pointer" aria-label="Community options">•••</button>
       </header>
@@ -734,7 +734,7 @@
               <button 
                 onclick="openCommunitySwitcher()"
                 class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-xs font-bold text-white hover:border-zinc-700 transition cursor-pointer active:scale-95 shadow-sm">
-                <span id="communityActiveName">North City University</span>
+                <span id="communityActiveName">Local Community</span>
                 <span class="text-amber-500 text-[10px]">⌄</span>
               </button>
               <button 
@@ -746,7 +746,7 @@
 
             <p class="text-[10px] text-zinc-400 font-mono-tag flex items-center gap-1">
               <span class="text-amber-500">⌖</span>
-              <span id="communityActiveLocation">New Delhi, India</span>
+              <span id="communityActiveLocation">Around you</span>
             </p>
           </div>
 
@@ -3276,7 +3276,7 @@
                 <span>←</span> <span>LIVE PULSE</span>
             </button>
             <div class="text-center">
-                <span class="font-mono-tag text-[9px] text-amber-500 font-bold uppercase tracking-widest flex items-center gap-1">
+                <span class="font-mono-tag text-[10px] text-amber-500 font-bold uppercase tracking-widest flex items-center gap-1">
                     <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span> HAPPENING NOW
                 </span>
             </div>
@@ -3286,14 +3286,14 @@
         <!-- Pulse Hero Card -->
         <div class="p-5 rounded-3xl bg-gradient-to-b from-zinc-900/90 to-zinc-950 border border-amber-500/30 shadow-2xl space-y-2 relative overflow-hidden">
             <div class="space-y-0.5">
-                <h2 id="livePulseCommunityName" class="text-xl font-extrabold text-white tracking-tight">North City University</h2>
-                <p id="livePulseLocation" class="text-xs text-zinc-400 font-mono-tag">Supaul, Bihar</p>
+                <h2 id="livePulseCommunityName" class="text-xl font-extrabold text-white tracking-tight">Local Community</h2>
+                <p id="livePulseLocation" class="text-xs text-zinc-400 font-mono-tag">Shared community space</p>
             </div>
             <p id="livePulseTagline" class="text-xs text-zinc-300 font-sans leading-relaxed pt-0.5">
                 A living layer of what's happening around here right now.
             </p>
             <div class="pt-1 flex items-center gap-2">
-                <span id="livePulseActiveCountBadge" class="font-mono-tag text-[9px] text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2.5 py-0.5 rounded-md font-bold">
+                <span id="livePulseActiveCountBadge" class="font-mono-tag text-[10px] text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2.5 py-0.5 rounded-md font-bold">
                     ○ No recent activity
                 </span>
             </div>
@@ -3301,8 +3301,8 @@
 
         <!-- Privacy Shield Notice -->
         <div class="px-3.5 py-2 rounded-xl bg-zinc-950/80 border border-white/[.04] flex items-center justify-between text-[10px] text-zinc-400">
-            <span class="font-mono-tag text-[8px] text-zinc-500 uppercase tracking-wider font-bold">APPROXIMATE CONTEXT ONLY</span>
-            <span class="text-zinc-500 font-mono-tag text-[9px]">NO LIVE GPS TRACKING</span>
+            <span class="font-mono-tag text-[10px] text-zinc-400 uppercase tracking-wider font-bold">APPROXIMATE CONTEXT ONLY</span>
+            <span class="text-zinc-400 font-mono-tag text-[10px]">NO LIVE GPS TRACKING</span>
         </div>
 
         <!-- Big Moments Pulse Stream -->
@@ -5138,7 +5138,7 @@
                     <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
                     <span class="font-mono-tag text-[10px] text-amber-400 font-bold uppercase">LIVE PULSE LAYER</span>
                 </div>
-                <h3 class="text-sm font-bold text-white mt-0.5" id="pulseModalCampusName">North City University</h3>
+                <h3 class="text-sm font-bold text-white mt-0.5" id="pulseModalCampusName">Local Community</h3>
             </div>
             <button onclick="closeLivePulse()" class="w-8 h-8 rounded-full border border-white/[.08] bg-white/[.03] text-zinc-400 hover:text-white flex items-center justify-center text-xs cursor-pointer" aria-label="Close">✕</button>
         </div>
@@ -5163,7 +5163,7 @@
             <div class="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-1 shrink-0"></div>
             <div class="flex items-center justify-between shrink-0">
                 <div>
-                    <p class="font-mono-tag text-[8px] text-amber-500 font-bold uppercase tracking-widest">CAPTURE CONTEXT</p>
+                    <p class="font-mono-tag text-[10px] text-amber-500 font-bold uppercase tracking-widest">CAPTURE CONTEXT</p>
                     <h3 id="reviewCommunityPickerTitle" class="text-sm font-bold text-white">Choose a community</h3>
                 </div>
                 <button type="button" onclick="closeReviewCommunityPicker()" class="text-zinc-500 hover:text-white text-base cursor-pointer p-1" aria-label="Close community picker">✕</button>
@@ -5182,22 +5182,11 @@
             <div class="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-2"></div>
             <h3 class="text-sm font-bold text-white mb-2">Switch Community</h3>
             <div class="space-y-2" id="switcherCommunityList">
-                <div onclick="switchCommunity('North City University')" class="p-3.5 rounded-2xl bg-zinc-900 border border-amber-500/40 flex items-center justify-between cursor-pointer active:scale-95 transition">
-                    <span class="text-xs font-bold text-white">North City University</span>
-                    <span class="font-mono-tag text-[9px] text-amber-400">Active</span>
-                </div>
-                <div onclick="switchCommunity('Downtown Photography')" class="p-3.5 rounded-2xl bg-zinc-950 border border-white/[.06] flex items-center justify-between cursor-pointer hover:border-zinc-700 active:scale-95 transition">
-                    <span class="text-xs font-bold text-zinc-300">Downtown Photography</span>
-                    <span class="font-mono-tag text-[9px] text-zinc-500">Interest</span>
-                </div>
-                <div onclick="switchCommunity('Campus Tech Hub')" class="p-3.5 rounded-2xl bg-zinc-950 border border-white/[.06] flex items-center justify-between cursor-pointer hover:border-zinc-700 active:scale-95 transition">
-                    <span class="text-xs font-bold text-zinc-300">Campus Tech Hub</span>
-                    <span class="font-mono-tag text-[9px] text-zinc-500">Interest</span>
-                </div>
+                <div class="py-4 text-center text-xs text-zinc-400 font-mono-tag">Loading your communities...</div>
             </div>
             <div class="pt-2">
                 <button onclick="closeCommunitySwitcher(); openCampusPage(state.activeCommunityId || state.activeCommunity || 'North City University');" class="w-full py-3 rounded-2xl bg-amber-500 hover:bg-amber-400 text-black font-mono-tag text-[10px] font-extrabold uppercase tracking-wider cursor-pointer transition shadow-md active:scale-95">
-                    ◉ Open Full Community Page →
+                    Open Full Community Page →
                 </button>
             </div>
             <button onclick="closeCommunitySwitcher()" class="w-full py-2.5 bg-transparent text-zinc-500 text-xs cursor-pointer">Cancel</button>

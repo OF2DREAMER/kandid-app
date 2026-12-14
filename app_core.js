@@ -2339,14 +2339,14 @@ async function openCommunitySwitcher() {
       var isActive = (activeCommId && c.id === activeCommId) || (c.name.toLowerCase() === activeCommName.toLowerCase());
       var borderClass = isActive ? 'border-amber-500/60 bg-amber-500/10' : 'border-white/[.06] bg-zinc-950 hover:border-zinc-700';
       var textClass = isActive ? 'text-amber-400 font-extrabold' : 'text-zinc-200 font-bold';
-      var badge = isActive ? '<span class="font-mono-tag text-[9px] text-amber-400 font-bold bg-amber-500/20 px-2 py-0.5 rounded">● Active</span>' : ('<span class="font-mono-tag text-[9px] text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded border border-zinc-800">' + escapeHtml(c.type || 'Community') + '</span>');
+      var badge = isActive ? '<span class="font-mono-tag text-[10px] text-amber-400 font-bold bg-amber-500/20 px-2 py-0.5 rounded">● Active</span>' : ('<span class="font-mono-tag text-[10px] text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded border border-zinc-800">' + escapeHtml(c.type || 'Community') + '</span>');
 
       return '<div onclick="switchCommunity(\'' + jsAttr(c.id) + '\', \'' + jsAttr(c.name) + '\')" class="p-3.5 rounded-2xl ' + borderClass + ' border flex items-center justify-between cursor-pointer active:scale-95 transition shadow-sm group">' +
         '<div class="flex items-center gap-2.5">' +
           '<span class="text-base">' + (c.icon || '📍') + '</span>' +
           '<div>' +
             '<h4 class="text-xs ' + textClass + ' group-hover:text-amber-300 transition-colors">' + escapeHtml(c.name) + '</h4>' +
-            (c.city ? '<p class="text-[9px] text-zinc-400 font-mono-tag">' + escapeHtml(c.city) + '</p>' : '') +
+            (c.city ? '<p class="text-[10px] text-zinc-400 font-mono-tag">' + escapeHtml(c.city) + '</p>' : '') +
           '</div>' +
         '</div>' +
         badge +
