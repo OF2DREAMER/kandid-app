@@ -13427,7 +13427,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if q:
                     places_results = [s for s in sectors if q in s["name"].lower() or q in s["area"].lower()]
                     cursor.execute("""
-                        SELECT campus as name, COUNT(*) as momentsCount FROM posts
+                        SELECT campus as name, COUNT(*) as moments_count FROM posts
                         WHERE is_private = 0 AND moderation_status != 'removed' AND LOWER(campus) LIKE ?
                         GROUP BY campus
                     """, (f"%{q}%",))
@@ -13437,7 +13437,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             places_results.append({
                                 "id": "p_" + dname.lower().replace(" ", "_"),
                                 "number": f"0{len(places_results)+1}",
-                                "name": dname, "momentsCount": dp["momentsCount"], "area": "Campus Location"
+                                "name": dname, "momentsCount": int(dp["moments_count"] or 0), "area": "Campus Location"
                             })
                     for cr in community_results:
                         if cr.get("type") == "Place":
@@ -13460,16 +13460,43 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if q:
                     clean_q = q.replace("#", "")
                     cursor.execute("""
-                        SELECT p.*, u.name as author_name FROM posts p
+                        SELECT p.id, p.user_id, p.author_name AS stored_author_name,
+                               u.name AS joined_author_name,
+                               p.author_handle, p.avatar_letter, p.avatar_url,
+                               p.campus, p.main_img, p.pip_img, p.caption, p.audio_vibe,
+                               p.audio_duration, p.circle, p.exif_iso, p.exif_aperture,
+                               p.exif_shutter, p.created_at, p.region, p.location_city,
+                               p.location_country, p.is_private, p.motion_url, p.event_id,
+                               p.audio_url, p.primary_community_id, p.context_community_id,
+                               p.context_location, p.drop_id, p.location_geo_status,
+                               p.moderation_status, p.cluster_id
+                        FROM (
+                            SELECT id, user_id, author_name, author_handle, avatar_letter, avatar_url,
+                                   campus, main_img, pip_img, caption, audio_vibe, audio_duration,
+                                   circle, exif_iso, exif_aperture, exif_shutter, created_at, region,
+                                   location_city, location_country, is_private, motion_url, event_id,
+                                   audio_url, primary_community_id, context_community_id,
+                                   context_location, drop_id, location_geo_status,
+                                   moderation_status, cluster_id
+                            FROM posts
+                            WHERE is_private = 0 AND moderation_status != 'removed' AND (
+                                LOWER(caption) LIKE ? OR
+                                LOWER(campus) LIKE ? OR
+                                LOWER(location_city) LIKE ? OR
+                                LOWER(author_handle) LIKE ?
+                            )
+                            ORDER BY created_at DESC LIMIT 30
+                        ) p
                         LEFT JOIN users u ON p.user_id = u.id
-                        WHERE p.is_private = 0 AND p.moderation_status != 'removed' AND (
-                            LOWER(p.caption) LIKE ? OR
-                            LOWER(p.campus) LIKE ? OR
-                            LOWER(p.location_city) LIKE ? OR
-                            LOWER(p.author_handle) LIKE ?
-                        )
-                        ORDER BY p.created_at DESC LIMIT 30
+                        ORDER BY p.created_at DESC
                     """, (f"%{clean_q}%", f"%{clean_q}%", f"%{clean_q}%", f"%{clean_q}%"))
+                    moments_results = [dict(r) for r in cursor.fetchall()]
+                    for m in moments_results:
+                        stored_author_name = m.pop("stored_author_name", "")
+                        joined_author_name = m.pop("joined_author_name", None)
+                        m["author_name"] = (
+                            joined_author_name if joined_author_name is not None else stored_author_name
+                        )
                 else:
                     cursor.execute("""
                         SELECT p.*, u.name as author_name FROM posts p
@@ -13477,7 +13504,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         WHERE p.is_private = 0 AND p.moderation_status != 'removed'
                         ORDER BY p.created_at DESC LIMIT 20
                     """)
-                moments_results = [dict(r) for r in cursor.fetchall()]
+                    moments_results = [dict(r) for r in cursor.fetchall()]
                 if user_id and blocked_ids:
                     moments_results = [m for m in moments_results if m.get("user_id") not in blocked_ids]
                 reactions_by_post = _batch_load_moment_reactions(
