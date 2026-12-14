@@ -149,6 +149,69 @@ class TestBackendAudioValidation(unittest.TestCase):
         self.assertEqual(server.save_base64_audio("https://res.cloudinary.com/demo/audio/x.mp3", "ambient"),
                          "https://res.cloudinary.com/demo/audio/x.mp3")
 
+    def test_normalize_cloudinary_data_uri_strips_codecs_and_whitespace(self):
+        self.assertEqual(
+            server._normalize_cloudinary_data_uri("data:audio/webm;codecs=opus;base64, U2F\n mYXJp "),
+            "data:audio/webm;base64,U2FmYXJp",
+        )
+        self.assertEqual(
+            server._normalize_cloudinary_data_uri("data:audio/mp4;codecs=mp4a.40.2;base64,QUJD"),
+            "data:audio/mp4;base64,QUJD",
+        )
+        self.assertEqual(
+            server._normalize_cloudinary_data_uri("data:audio/x-m4a;base64,QUJD"),
+            "data:audio/mp4;base64,QUJD",
+        )
+        self.assertEqual(
+            server._normalize_cloudinary_data_uri("https://res.cloudinary.com/demo/video/upload/v1/x.webm"),
+            "https://res.cloudinary.com/demo/video/upload/v1/x.webm",
+        )
+
+    def test_codecs_parameter_accepted_and_stripped_before_cloudinary(self):
+        import urllib.parse
+        import urllib.request
+
+        payload = base64.b64encode(b"\x1a\x45\xdf\xa3" + b"\x00" * 20).decode()
+        captured_urls = []
+
+        def fake_urlopen(req, context=None, timeout=15):
+            body = urllib.parse.parse_qs(req.data.decode("utf-8"))
+            captured_urls.append(body["file"][0])
+            class FakeResp:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self):
+                    return b'{"secure_url":"https://res.cloudinary.com/demo/video/upload/v1/kandid/audio/a.webm"}'
+            return FakeResp()
+
+        # Stop the upload_to_cloudinary stub from setUp so the real helper runs against fake_urlopen.
+        self.patches[5].stop()
+        try:
+            with patch.object(server, "CLOUDINARY_CLOUD_NAME", "demo"), \
+                 patch.object(server, "CLOUDINARY_API_KEY", "key"), \
+                 patch.object(server, "CLOUDINARY_API_SECRET", "secret"), \
+                 patch.object(urllib.request, "urlopen", side_effect=fake_urlopen):
+                out = server.save_base64_audio("data:audio/webm;codecs=opus;base64," + payload, "ambient")
+        finally:
+            self.patches[5].start()
+
+        self.assertEqual(out, "https://res.cloudinary.com/demo/video/upload/v1/kandid/audio/a.webm")
+        self.assertEqual(captured_urls, ["data:audio/webm;base64," + payload])
+
+    def test_production_refuses_ephemeral_uploads_fallback_on_cloudinary_failure(self):
+        payload = base64.b64encode(b"\x00\x00\x00\x18ftypmp42" + b"\x11" * 16).decode()
+        with patch.object(server, "CLOUDINARY_CLOUD_NAME", "demo"), \
+             patch.object(server, "CLOUDINARY_API_KEY", "key"), \
+             patch.object(server, "CLOUDINARY_API_SECRET", "secret"), \
+             patch.object(server, "is_production_env", lambda: True):
+            out = server.save_base64_audio("data:audio/mp4;codecs=mp4a.40.2;base64," + payload, "ambient")
+        self.assertEqual(out, "")
+        self.assertEqual(self._uploads(), [], "production failure must not persist ephemeral /uploads/ audio")
+
+    def test_m4a_extension_and_mime_type_configured(self):
+        self.assertEqual(server.KandidHandler.extensions_map.get(".m4a"), "audio/mp4")
+        self.assertIn(".m4a", server.KandidHandler.STATIC_CACHEABLE_EXTS)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

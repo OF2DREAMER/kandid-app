@@ -1635,6 +1635,29 @@ def validate_environment():
         print("🛠️  [DEV MODE] Using local SQLite database & local media storage.")
     print(f"=======================================================\n")
 
+def _normalize_cloudinary_data_uri(data_str):
+    """Strip MIME parameters such as ';codecs=opus' from base64 data URIs.
+
+    Cloudinary's video/audio data-URI uploader can reject MIME parameters like
+    'data:audio/webm;codecs=opus;base64,...', causing uploads to fall back or fail.
+    """
+    if not isinstance(data_str, str):
+        return data_str
+    stripped = data_str.strip()
+    if not stripped.startswith("data:") or "," not in stripped:
+        return stripped
+    header, payload = stripped.split(",", 1)
+    header_parts = [p.strip() for p in header[5:].split(";") if p.strip()]
+    if not header_parts or not any(p.lower() == "base64" for p in header_parts[1:]):
+        return stripped
+    base_mime = header_parts[0].lower()
+    if base_mime in ("audio/x-m4a", "audio/m4a"):
+        base_mime = "audio/mp4"
+    elif base_mime == "audio/wave":
+        base_mime = "audio/wav"
+    clean_payload = "".join(payload.split())
+    return f"data:{base_mime};base64,{clean_payload}"
+
 def upload_to_cloudinary(data_str, resource_type="image", folder="kandid/moments"):
     cloud_name = CLOUDINARY_CLOUD_NAME
     api_key = CLOUDINARY_API_KEY
@@ -1652,13 +1675,14 @@ def upload_to_cloudinary(data_str, resource_type="image", folder="kandid/moments
         return None
         
     try:
+        upload_source = _normalize_cloudinary_data_uri(data_str)
         timestamp = str(int(time.time()))
         to_sign = f"folder={folder}&timestamp={timestamp}{api_secret}"
         signature = hashlib.sha1(to_sign.encode("utf-8")).hexdigest()
         
         endpoint = f"https://api.cloudinary.com/v1_1/{cloud_name}/{resource_type}/upload"
         payload = {
-            "file": data_str,
+            "file": upload_source,
             "api_key": api_key,
             "timestamp": timestamp,
             "folder": folder,
@@ -2669,25 +2693,35 @@ def save_base64_audio(data_str, prefix="audio"):
     # "data:audio/mp4;base64," record would otherwise create a zero-byte file
     # and mark the moment as having audio that can never play.
     try:
-        _audio_header, _audio_payload = data_str.split(",", 1)
+        header, encoded = data_str.split(",", 1)
     except ValueError:
         return ""
-    if not _audio_payload.strip():
+    if not encoded.strip():
         return ""
-        
+    mime = header.split(";")[0].replace("data:", "").strip().lower()
+    if mime not in ALLOWED_AUDIO_MIMES:
+        return ""
+
+    try:
+        file_bytes = base64.b64decode(encoded)
+    except Exception as e:
+        print(f"Error decoding base64 audio: {e}")
+        return ""
+    if not file_bytes:
+        return ""
+
     cloud_url = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/audio")
     if cloud_url:
         return cloud_url
-        
+
     cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
     if cloudinary_is_setup:
-        print(f"⚠️ [MEDIA WARNING] Cloudinary audio upload failed or unavailable, falling back to local storage.")
-        
-    try:
-        header, encoded = data_str.split(",", 1)
-        mime = header.split(";")[0].replace("data:", "").lower()
-        if mime not in ALLOWED_AUDIO_MIMES:
+        if is_production_env():
+            print("❌ [MEDIA ERROR] Cloudinary audio upload failed in production; refusing ephemeral local /uploads/ fallback.")
             return ""
+        print("⚠️ [MEDIA WARNING] Cloudinary audio upload failed or unavailable, falling back to local storage.")
+
+    try:
         ext = "webm"
         if "mp4" in header or "m4a" in header:
             ext = "m4a"
@@ -2695,8 +2729,9 @@ def save_base64_audio(data_str, prefix="audio"):
             ext = "wav"
         elif "ogg" in header:
             ext = "ogg"
-        
-        file_bytes = base64.b64decode(encoded)
+        elif "mpeg" in header:
+            ext = "mp3"
+
         safe_prefix = sanitize_prefix(prefix)
         filename = f"{safe_prefix}_{secrets.token_hex(8)}.{ext}"
         filepath = os.path.join(STATIC_DIR, "uploads", filename)
@@ -8080,9 +8115,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
         ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp",
         ".avif", ".ico", ".bmp", ".woff", ".woff2", ".ttf", ".otf", ".eot",
         ".html", ".htm", ".json", ".webmanifest", ".map",
-        ".mp4", ".webm", ".mp3", ".wav", ".ogg",
+        ".mp4", ".m4a", ".aac", ".webm", ".mp3", ".wav", ".ogg",
         ".xml", ".txt",
     )
+
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".webm": "video/webm",
+    }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=STATIC_DIR, **kwargs)
