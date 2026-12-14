@@ -141,13 +141,12 @@ function setText(el, id) {
       'class="peer-identity"',
       'id="peerPublicName"',
       'id="peerPublicUsername"',
-      'id="peerPublicActionsBar"',
       'id="peerPublicLocationRow"',
       'id="peerPublicAbout"',
       'id="peerPublicBio"',
+      'id="peerPublicActionsBar"',
       'id="peerPublicMomentsGrid"',
       'id="peerPublicSharedWorld"',
-      'id="peerPublicCampusCard"',
       'id="peerPublicSharedCommCard"',
       'id="peerPublicMutualConnCard"'
     ];
@@ -158,17 +157,22 @@ function setText(el, id) {
       if (at < 0 || at < previous) ordered = false;
       previous = at;
     });
-    check("profile follows cover → identity → actions → meta → about → moments → shared world", ordered);
-    check("cover is a cinematic 200px hero", /\.peer-hero\s*\{[^}]*height:\s*200px/.test(css));
-    check("avatar overlaps the lower cover", /\.peer-body\s*\{[^}]*margin-top:\s*-42px/.test(css));
+    check("profile follows cover → identity → meta → bio → actions → moments → shared world", ordered);
+    check("cover is a cinematic 160px hero", /\.peer-hero\s*\{[^}]*height:\s*160px/.test(css));
+    check("avatar overlaps the lower cover", /\.peer-body\s*\{[^}]*margin-top:\s*-32px/.test(css));
+    check("avatar matches the reference scale", /\.peer-avatar-ring\s*\{[^}]*width:\s*68px/.test(css));
     check("avatar keeps the amber ring", /\.peer-avatar-ring\s*\{[^}]*linear-gradient\([^;]*245,\s*158,\s*11/.test(css));
-    check("actions sit on the right of the identity row", /\.peer-actions\s*\{[^}]*margin-left:\s*auto/.test(css));
-    check("about section has a divider", /\.peer-about\s*\{[^}]*border-top:\s*1px/.test(css));
-    check("about starts hidden until a real bio exists", view.indexOf('id="peerPublicAbout" style="display:none;"') > 0);
-    check("moments are one horizontal scrollable row", /\.peer-moments-row\s*\{[^}]*display:\s*flex[^}]*overflow-x:\s*auto/.test(css));
+    check("actions sit below the bio, not in the identity row", view.indexOf('id="peerPublicActionsBar"') > view.indexOf('id="peerPublicBio"') && /\.peer-actions\s*\{[^}]*margin-top:\s*16px/.test(css));
+    check("both actions share one row", /\.peer-action\s*\{[^}]*flex:\s*1\s+1\s+0/.test(css) && /\.peer-actions\s*\{[^}]*display:\s*flex/.test(css));
+    check("no ABOUT heading remains", view.indexOf('ABOUT<') < 0 && view.indexOf('>ABOUT') < 0);
+    check("bio has no divider or heading block", view.indexOf('class="peer-about"') < 0 && /\.peer-bio\s*\{/.test(css) && !/\.peer-bio\s*\{[^}]*border-top/.test(css));
+    check("bio starts hidden until a real bio exists", view.indexOf('id="peerPublicAbout" style="display:none;"') > 0);
+    check("moments use a two-column grid", /\.peer-moments-grid\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(css));
+    check("moments do not scroll sideways", !/\.peer-moments-grid\s*\{[^}]*overflow-x:\s*auto/.test(css) && view.indexOf('peer-moments-row') < 0);
     check("moment cards keep a 4:5 portrait frame", /\.peer-moment-card\s*\{[^}]*aspect-ratio:\s*4\s*\/\s*5/.test(css));
-    check("moment cards share the row without shrinking", /\.peer-moment-card\s*\{[^}]*flex:\s*0\s+0\s+46%/.test(css));
-    check("shared world stacks three rows", view.indexOf('id="peerPublicCampusCard"') < view.indexOf('id="peerPublicSharedCommCard"') && view.indexOf('id="peerPublicSharedCommCard"') < view.indexOf('id="peerPublicMutualConnCard"'));
+    check("moment cards fill their grid cell", /\.peer-moment-card\s*\{[^}]*width:\s*100%/.test(css));
+    check("shared world stacks exactly two rows", view.indexOf('peerPublicCampusCard') < 0 && view.indexOf('id="peerPublicSharedCommCard"') > 0 && view.indexOf('id="peerPublicSharedCommCard"') < view.indexOf('id="peerPublicMutualConnCard"'));
+    check("campus metadata stays in the identity area", view.indexOf('id="peerPublicCampus"') > 0 && view.indexOf('id="peerPublicCampus"') < view.indexOf('id="peerPublicSharedWorld"'));
     check("name and handle never truncate", !/\.peer-name[^{]*\{[^}]*text-overflow:\s*ellipsis/.test(css) && !/\.peer-handle[^{]*\{[^}]*white-space:\s*nowrap/.test(css) && /\.peer-name\s*\{[^}]*overflow-wrap:\s*anywhere/.test(css));
     check("long names can wrap instead of clipping", /\.peer-handle\s*\{[^}]*overflow-wrap:\s*anywhere/.test(css));
     check("peer view keeps an explicit scroll range", /#peerPublicView\s*\{[^}]*min-height:\s*0/.test(css));
@@ -210,9 +214,7 @@ function setText(el, id) {
     check("real city is shown", setText(h, "peerPublicCity") === "Patna");
     check("real bio is shown", setText(h, "peerPublicBio") === "Chasing light.");
     check("bio is visible", h.doc.els["peerPublicBio"].style.display === "block");
-    check("about section is visible", h.doc.els["peerPublicAbout"].style.display === "block");
-    check("shared world campus row uses the real campus", setText(h, "peerPublicCampusWorld") === "IIT Patna", setText(h, "peerPublicCampusWorld"));
-    check("shared world campus row is visible", h.doc.els["peerPublicCampusCard"].style.display === "flex");
+    check("bio block is visible", h.doc.els["peerPublicAbout"].style.display === "block");
     check("avatar uses the real image", h.doc.els["peerPublicAvatar"].src === "/media/a.jpg");
     check("cover uses the real image", h.doc.els["peerPublicCoverImg"].src === "/media/c.jpg");
 
@@ -247,9 +249,8 @@ function setText(el, id) {
     check("empty campus row is hidden", h.doc.els["peerPublicCampusRow"].style.display === "none");
     check("empty city row is hidden", h.doc.els["peerPublicCityRow"].style.display === "none");
     check("empty bio is hidden", h.doc.els["peerPublicBio"].style.display === "none");
-    check("about block is hidden with no bio", h.doc.els["peerPublicAbout"].style.display === "none");
-    check("shared world campus row is hidden with no campus", h.doc.els["peerPublicCampusCard"].style.display === "none");
-    check("no fabricated campus text", setText(h, "peerPublicCampusWorld") === "");
+    check("bio block is hidden with no bio", h.doc.els["peerPublicAbout"].style.display === "none");
+    check("no campus card exists in shared world", html.indexOf('peerPublicCampusCard') < 0);
     check("empty moments show the empty state", h.doc.els["peerPublicMomentsGrid"].children.length === 1);
     check("empty moments use the designed empty label", h.doc.els["peerPublicMomentsGrid"].children[0].textContent === "NO PUBLIC MOMENTS YET");
     check("no shared communities is stated truthfully", setText(h, "peerPublicSharedCommText") === "No shared communities yet");

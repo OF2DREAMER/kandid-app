@@ -253,7 +253,7 @@ class TestOptionalProfileFieldsMarkup(unittest.TestCase):
 
     def test_13_js_has_no_placeholder_or_fabricated_profile_fallbacks(self):
         you = self._fn_block("function applyUserToYouScreen(u) {", "window.applyUserToYouScreen")
-        peer = self._fn_block("var pubCampus = document.getElementById", "// Moments row")
+        peer = self._fn_block("var pubCampus = document.getElementById", "// Moments grid")
         self.assertNotIn("'Not added'", you)
         self.assertNotIn("'Not added'", peer)
         self.assertNotIn("'Authentic moments across campus.'", self.js)

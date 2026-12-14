@@ -10390,12 +10390,6 @@ async function openUserProfile(userId, preloadedData) {
       pubLocationRow.style.display = (pubCampusText || pubCityText) ? 'flex' : 'none';
     }
 
-    // Shared World campus row: only the real campus on the profile.
-    var pubCampusWorld = document.getElementById('peerPublicCampusWorld');
-    var pubCampusCard = document.getElementById('peerPublicCampusCard');
-    if (pubCampusWorld) pubCampusWorld.textContent = pubCampusText;
-    if (pubCampusCard) pubCampusCard.style.display = pubCampusText ? 'flex' : 'none';
-
     if (pubBio) {
       var pubBioText = cleanProfileText(finalBio);
       pubBio.textContent = pubBioText;
@@ -10432,9 +10426,9 @@ async function openUserProfile(userId, preloadedData) {
 
     updatePeerConnectionUI(connStatus);
 
-    // Moments row (horizontal scroll)
-    // Every card keeps its 4:5 frame, the profile view is the only vertical
-    // scroll owner, and nothing is clipped.
+    // Moments grid (two columns)
+    // Extra moments add rows, every card keeps its 4:5 frame, the profile
+    // view is the only vertical scroll owner, and nothing is clipped.
     var momentsGrid = document.getElementById('peerPublicMomentsGrid');
     if (momentsGrid) {
       momentsGrid.innerHTML = '';
