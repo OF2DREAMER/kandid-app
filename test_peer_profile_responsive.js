@@ -59,11 +59,11 @@ check(
 );
 check(
   "every fluid rule keeps a px fallback in front of it",
-  /\.peer-hero\s*\{[^}]*height:\s*80px;[^}]*height:\s*clamp\([^)]*cqh/.test(peerCss)
+  /\.peer-hero\s*\{[^}]*height:\s*120px;[^}]*height:\s*clamp\([^)]*cqh/.test(peerCss)
 );
 check(
   "cover height is fluid and capped so tall views stop growing",
-  /clamp\(64px,\s*[\d.]+cqh,\s*160px\)/.test(peerCss)
+  /clamp\(112px,\s*[\d.]+cqh,\s*130px\)/.test(peerCss)
 );
 check(
   "hero controls respect the top safe area",
@@ -79,7 +79,7 @@ check(
 );
 check(
   "the cover grows with the top inset so the controls are never clipped",
-  /\.peer-hero\s*\{[^}]*min-height:\s*calc\(env\(safe-area-inset-top, 0px\) \+ 58px\)/.test(peerCss)
+  /\.peer-hero\s*\{[^}]*min-height:\s*calc\(env\(safe-area-inset-top, 0px\) \+ 84px\)/.test(peerCss)
 );
 check(
   "moment cards keep one row of two fitted cards",

@@ -10430,22 +10430,60 @@ async function openUserProfile(userId, preloadedData) {
     // Every card keeps its 4:5 frame and only this row scrolls sideways.
     // The profile view remains the only vertical scroll owner.
     var momentsGrid = document.getElementById('peerPublicMomentsGrid');
+    var moments = res.moments || [];
+    var viewAllLink = document.getElementById('peerPublicMomentsViewAll');
+    if (viewAllLink) {
+      viewAllLink.onclick = function(ev) {
+        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+        if (!moments.length) return;
+        if (momentsGrid && momentsGrid.scrollWidth > (momentsGrid.clientWidth || 0) + 4 && typeof momentsGrid.scrollBy === 'function') {
+          momentsGrid.scrollBy({ left: momentsGrid.clientWidth, behavior: 'smooth' });
+        } else if (typeof openMomentDetailModal === 'function') {
+          openMomentDetailModal(moments[0].id || moments[0].postId);
+        } else if (typeof openMomentDetail === 'function') {
+          openMomentDetail(moments[0]);
+        }
+      };
+    }
+
     if (momentsGrid) {
       momentsGrid.innerHTML = '';
-      var moments = res.moments || [];
       if (moments.length > 0) {
         moments.forEach(function(m) {
           var article = document.createElement('article');
           article.className = 'peer-moment-card';
           article.setAttribute('role', 'button');
           article.setAttribute('tabindex', '0');
-          var imgUrl = String(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '').trim();
-          var locStr = cleanProfileText(m.campus || m.location_city || '');
-          var timeStr = String(m.timeAgo || m.time_ago || (m.created_at ? formatTimeAgoClean(m.created_at) : '') || '').trim().toUpperCase();
+
+          var rawImg = String(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '').trim();
+          var imgUrl = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html):/i.test(rawImg) ? '' : rawImg;
+
+          function _cleanPlace(val) {
+            var s = cleanProfileText(val);
+            if (!s) return '';
+            var stripped = s.replace(/^Near Quad\s*[·.\-]\s*/i, '').trim();
+            return stripped || s;
+          }
+          var locStr = cleanProfileText(m.location_label) ||
+            _cleanPlace(m.locationCity || m.location_city) ||
+            _cleanPlace(m.campus);
+
+          var rawCreated = m.created_at || m.createdAt;
+          var timeStr = rawCreated
+            ? String(formatTimeAgoClean(rawCreated) || '').trim().toUpperCase()
+            : String(m.timeAgo || m.time_ago || '').trim().toUpperCase().replace(/^1\s+DAYS\s+AGO$/, '1 DAY AGO');
+
+          var fallbackHtml =
+            '<div class="peer-moment-fallback" data-moment-fallback="1"' + (imgUrl ? ' style="display:none;"' : '') + '>' +
+              '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">' +
+                '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"></path>' +
+                '<circle cx="12" cy="13" r="3"></circle>' +
+              '</svg>' +
+            '</div>';
 
           var imgHtml = imgUrl
-            ? '<img src="' + escapeHtml(imgUrl) + '" alt="' + escapeHtml(locStr || 'Moment') + '" loading="lazy" decoding="async" onerror="this.onerror=null;this.style.display=\'none\';">'
-            : '';
+            ? '<img src="' + escapeHtml(imgUrl) + '" alt="' + escapeHtml(locStr || 'Moment') + '" loading="lazy" decoding="async" onerror="this.onerror=null;this.style.display=\'none\';var fb=this.nextElementSibling;if(fb&&fb.getAttribute(\'data-moment-fallback\')===\'1\'){fb.style.display=\'flex\';}">' + fallbackHtml
+            : fallbackHtml;
 
           article.innerHTML =
             imgHtml +

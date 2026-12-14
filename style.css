@@ -1011,12 +1011,12 @@ video,
 .peer-hero {
   position: relative;
   width: 100%;
-  height: 80px;                              /* fallback for engines without cqh */
-  height: clamp(64px, 11.45cqh, 160px);      /* follows the real view height */
+  height: 120px;                             /* fallback matching YOU cover */
+  height: clamp(112px, 18.8cqh, 130px);      /* 120px at phone scale, up to 130px prototype cap */
   /* A notched phone in standalone mode draws the page under the status bar.
      The cover grows just enough to keep the 44px controls below it, instead
      of letting overflow:hidden cut them off. */
-  min-height: calc(env(safe-area-inset-top, 0px) + 58px);
+  min-height: calc(env(safe-area-inset-top, 0px) + 84px);
   overflow: hidden;
 }
 .peer-hero-fallback {
@@ -1081,9 +1081,9 @@ video,
 .peer-body {
   position: relative;
   z-index: 10;
-  margin-top: -20px;
-  padding: 0 16px 10px;
-  padding-bottom: clamp(6px, 1.2cqh, 28px);
+  margin-top: -38px;
+  padding: 0 16px 8px;
+  padding-bottom: clamp(4px, 1cqh, 24px);
 }
 .peer-identity {
   display: flex;
@@ -1091,10 +1091,10 @@ video,
   gap: 12px;
 }
 .peer-avatar-ring {
-  width: 56px;
-  height: 56px;
-  width: clamp(52px, 8.8cqh, 68px);
-  height: clamp(52px, 8.8cqh, 68px);
+  width: 78px;
+  height: 78px;
+  width: clamp(72px, 12.6cqh, 82px);
+  height: clamp(72px, 12.6cqh, 82px);
   border-radius: 9999px;
   padding: 2px;
   flex-shrink: 0;
@@ -1133,7 +1133,7 @@ video,
 .peer-identity-text {
   min-width: 0;
   flex: 1 1 auto;
-  padding-bottom: 0;
+  padding-bottom: 4px;
 }
 .peer-name {
   margin: 0;
@@ -1164,7 +1164,7 @@ video,
   height: 40px;                                 /* 40px minimum touch target */
   height: clamp(40px, 6.3cqh, 44px);
   padding: 0 12px;
-  border-radius: 12px;
+  border-radius: 9999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1172,7 +1172,7 @@ video,
   font-family: 'JetBrains Mono', monospace;
   font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
   white-space: nowrap;
   cursor: pointer;
@@ -1184,18 +1184,24 @@ video,
   background: #f59e0b;
   border: 1px solid #f59e0b;
   color: #000000;
+  font-weight: 700;
+  box-shadow: 0 0 20px rgba(245, 158, 11, 0.25);
 }
 .peer-action-connect:hover { background: #fbbf24; border-color: #fbbf24; }
 .peer-action-connect.is-connected {
   background: rgba(245, 158, 11, 0.11);
   border-color: rgba(245, 158, 11, 0.35);
   color: #f59e0b;
+  font-weight: 600;
+  box-shadow: none;
 }
 .peer-action-connect.is-connected:hover { background: rgba(245, 158, 11, 0.18); }
 .peer-action-connect.is-pending {
   background: #161618;
   border-color: rgba(245, 158, 11, 0.5);
   color: #f59e0b;
+  font-weight: 600;
+  box-shadow: none;
 }
 .peer-action-message {
   background: #161618;
@@ -1349,6 +1355,17 @@ video,
   text-transform: uppercase;
   color: #71717a;
 }
+.peer-moment-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: linear-gradient(145deg, #18181b 0%, #0b0b0d 100%);
+  color: #71717a;
+}
 
 /* 7. Shared World rows */
 .peer-shared-list {
@@ -1408,6 +1425,9 @@ video,
   font-size: 11px;
   color: #71717a;
   flex-shrink: 0;
+}
+.peer-shared-card:not([role="button"]) .peer-shared-chevron {
+  display: none;
 }
 
 /* Tall views get the roomier reference proportions back. The query measures
