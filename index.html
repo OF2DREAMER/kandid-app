@@ -252,46 +252,77 @@
     }
   
 .singularity-btn {
-  width: 42px;
-  height: 42px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   position: relative;
-  transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), background-color 0.2s ease, color 0.25s ease;
 }
-.singularity-btn.has-notifications {
-  background: rgba(245, 158, 11, 0.12);
-  border: 1.5px solid rgba(245, 158, 11, 0.6);
-  box-shadow: 0 0 20px rgba(245, 158, 11, 0.3);
+.singularity-btn .singularity-icon {
+  width: 20px;
+  height: 20px;
+  transition: color 0.25s ease;
+}
+.singularity-btn.has-notifications,
+.singularity-btn.passive-notifications,
+.singularity-btn.no-notifications {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+@media (hover: hover) {
+  .singularity-btn:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
 }
 .singularity-btn.has-notifications .singularity-icon {
   color: #f59e0b; /* Vibrant Amber */
 }
-.singularity-btn.has-notifications .core-spark {
+.singularity-btn.has-notifications::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: #f59e0b;
+  border: 1.5px solid #09090b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.65);
   animation: pulseCore 2s infinite ease-in-out;
+  pointer-events: none;
 }
 
 /* STATE 1.5: PASSIVE AWARENESS (Unread but ignored/older) */
-.singularity-btn.passive-notifications {
-  background: rgba(245, 158, 11, 0.04);
-  border: 1.5px solid rgba(245, 158, 11, 0.25);
-  box-shadow: none;
-}
 .singularity-btn.passive-notifications .singularity-icon {
-  color: rgba(245, 158, 11, 0.6); /* Muted Amber */
+  color: #e4e4e7; /* Crisp Light Zinc */
 }
-/* No animation for passive state */
+.singularity-btn.passive-notifications::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: rgba(245, 158, 11, 0.85);
+  border: 1.5px solid #09090b;
+  pointer-events: none;
+}
 
-.singularity-btn.no-notifications {
-  background: rgba(255, 255, 255, 0.03);
-  border: 1.5px solid rgba(255, 255, 255, 0.08);
-  box-shadow: none;
-}
 .singularity-btn.no-notifications .singularity-icon {
   color: #a1a1aa; /* Muted Gray */
+}
+.singularity-btn.no-notifications:hover .singularity-icon {
+  color: #f4f4f5;
 }
 @keyframes pulseCore {
   0%, 100% { transform: scale(1); opacity: 1; }
@@ -354,8 +385,8 @@
 
           <div class="flex items-center gap-2">
             <!-- Quiet Notification Indicator -->
-            <button class="singularity-btn no-notifications" id="notifBtn" onclick="switchScreenView('notifications')" title="Notifications">
-              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="singularity-icon">
+            <button type="button" class="singularity-btn no-notifications" id="notifBtn" onclick="switchScreenView('notifications')" title="Notifications" aria-label="Notifications">
+              <svg aria-hidden="true" focusable="false" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="singularity-icon">
                 <path d="M4.9 15.9c.95-1.4 1.7-3.3 1.7-5.2V8.6a5.4 5.4 0 0 1 10.8 0v2.1c0 1.9.75 3.8 1.7 5.2Z"></path>
                 <path d="M10.2 19a1.8 1.8 0 0 0 3.6 0"></path>
               </svg>
@@ -2536,7 +2567,7 @@
               </div>
               <div class="flex items-center gap-2">
                   <button type="button" class="singularity-btn no-notifications" id="chatNotifBtn" onclick="switchScreenView('notifications')" title="Notifications" aria-label="Notifications">
-                      <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="singularity-icon">
+                      <svg aria-hidden="true" focusable="false" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="singularity-icon">
                           <path d="M4.9 15.9c.95-1.4 1.7-3.3 1.7-5.2V8.6a5.4 5.4 0 0 1 10.8 0v2.1c0 1.9.75 3.8 1.7 5.2Z"></path>
                           <path d="M10.2 19a1.8 1.8 0 0 0 3.6 0"></path>
                       </svg>
