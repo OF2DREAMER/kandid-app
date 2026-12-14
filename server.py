@@ -6547,7 +6547,7 @@ def format_time_ago(created_at_str: str) -> str:
             return f"{hrs} HR AGO"
         days = int(diff // 86400)
         if days <= 6:
-            return f"{days} DAYS AGO"
+            return "1 DAY AGO" if days == 1 else f"{days} DAYS AGO"
         weeks = int(days // 7)
         if weeks < 5:
             return f"{weeks} WEEKS AGO" if weeks > 1 else "1 WEEK AGO"
@@ -12124,6 +12124,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 today_moment_obj["timeAgo"] = format_time_ago(today_row["created_at"])
                 today_moment_obj["time_str"] = today_row["created_at"][11:16] if len(today_row["created_at"]) >= 16 else "Today"
 
+            # Accepted connections count (deduplicated across directional rows)
+            cursor.execute("""
+                SELECT COUNT(*) FROM (
+                    SELECT friend_id AS peer_id FROM friendships WHERE user_id = ? AND status IN ('accepted', 'connected')
+                    UNION
+                    SELECT user_id AS peer_id FROM friendships WHERE friend_id = ? AND status IN ('accepted', 'connected')
+                ) peers
+            """, (user["id"], user["id"]))
+            connections_count = cursor.fetchone()[0]
+
             # Pending requests count
             cursor.execute("SELECT COUNT(*) FROM friendships WHERE friend_id = ? AND status = 'pending'", (user["id"],))
             pending_requests_count = cursor.fetchone()[0]
@@ -12166,6 +12176,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "today_moment": today_moment_obj,
                 "has_captured_today": today_moment_obj is not None,
                 "pending_requests_count": pending_requests_count,
+                "connections_count": connections_count,
                 "hosted_drops": hosted_drops,
                 "joined_communities": joined_communities,
                 "joined_communities_count": len(joined_communities),

@@ -1061,23 +1061,23 @@
             </section>
 
             <!-- Your Journal Section -->
-            <section class="px-5 mt-5" aria-labelledby="journal-heading">
+            <section class="px-5 mt-4" aria-labelledby="journal-heading">
                 <div class="bg-[#121215] border border-neutral-800/80 rounded-[20px] p-4 relative overflow-hidden shadow-xl" id="youJournalCard">
-                    <div class="absolute inset-0 bg-cover bg-center opacity-25 pointer-events-none" id="youJournalCardBg" aria-hidden="true"></div>
-                    <div class="absolute inset-0 bg-gradient-to-t from-[#121215] via-[#121215]/60 to-transparent pointer-events-none" aria-hidden="true"></div>
-                    
                     <div class="relative z-10">
-                        <span id="journal-heading" class="text-[10px] font-bold tracking-[0.15em] text-amber-500 uppercase">YOUR JOURNAL</span>
-                        <h2 class="text-[19px] font-bold text-white mt-1 leading-snug tracking-tight">Your authentic archive.</h2>
-                        <p class="text-[11px] text-gray-300 mt-1 leading-relaxed">Real people, real places, real moments — kept as they happened.</p>
+                        <div class="flex items-center justify-between gap-2">
+                            <span id="journal-heading" class="text-[10px] font-bold tracking-[0.15em] text-amber-400 uppercase">YOUR JOURNAL</span>
+                            <span id="youJournalCountLabel" class="text-[11px] text-neutral-400 font-medium" style="display:none;"></span>
+                        </div>
+                        <h2 class="you-journal-title font-bold text-white mt-1.5 leading-snug tracking-tight">Your authentic archive.</h2>
+                        <p class="text-[11px] text-neutral-400 mt-1 leading-relaxed">Real moments, kept just as they happened.</p>
 
-                        <!-- Journal Image Previews (Rendered Dynamically via loadYouScreen) -->
-                        <div class="flex space-x-2 mt-4 overflow-x-auto no-scrollbar pb-1" role="list" aria-label="Journal moment previews" id="youJournalThumbnailsStrip">
+                        <!-- Journal Image Previews (Rendered Dynamically via loadYouJournalThumbnails) -->
+                        <div class="you-journal-strip" role="list" aria-label="Journal moment previews" id="youJournalThumbnailsStrip">
                             <!-- Dynamic -->
                         </div>
 
                         <!-- Open Journal Action -->
-                        <button type="button" onclick="openMemoryArchive()" class="w-full mt-4 py-2.5 bg-transparent border border-amber-500/50 hover:bg-amber-500/10 rounded-xl text-[11px] font-bold text-amber-400 tracking-[0.1em] flex items-center justify-center space-x-2 transition cursor-pointer" aria-label="Open full journal">
+                        <button type="button" onclick="openMemoryArchive()" class="w-full mt-3.5 py-2.5 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 rounded-xl text-[11px] font-bold text-amber-300 tracking-[0.1em] flex items-center justify-center space-x-2 transition cursor-pointer" aria-label="Open full journal">
                           <span>OPEN JOURNAL</span>
                           <i class="fa-solid fa-arrow-right text-[9px]" aria-hidden="true"></i>
                         </button>
@@ -1094,13 +1094,15 @@
                 </button>
             </section>
 
-            <!-- Recent Moments Grid (horizontal sequence) -->
-            <section class="px-5 mt-3 flex gap-2.5 overflow-x-auto no-scrollbar" id="youMomentsGrid" aria-label="Recent moments list">
-                <!-- Dynamically populated via loadYouScreen() -->
-            </section>
+            <!-- Recent Moments Grid (horizontal sequence, 2 cards flush with section width) -->
+            <div class="px-5 mt-3">
+                <section class="flex gap-2.5 overflow-x-auto no-scrollbar" id="youMomentsGrid" aria-label="Recent moments list">
+                    <!-- Dynamically populated via loadYouScreen() -->
+                </section>
+            </div>
 
             <!-- Your World Section -->
-            <section class="px-5 mt-6 pb-4" aria-labelledby="your-world-heading">
+            <section class="px-5 mt-6 pb-28" aria-labelledby="your-world-heading">
                 <h3 id="your-world-heading" class="text-[11px] font-bold tracking-[0.15em] text-gray-400 uppercase mb-3">YOUR WORLD</h3>
                 
                 <div class="space-y-2.5">
@@ -1893,6 +1895,18 @@
                           </div>
                           <span class="text-[11px] text-amber-400 font-mono-tag font-medium truncate max-w-[140px]" id="settingsUsername">@user</span>
                       </div>
+                      <button type="button" id="settingsShareProfileBtn" class="w-full p-3.5 flex justify-between items-center text-left hover:bg-zinc-900/50 transition-colors cursor-pointer active:scale-[0.99]" onclick="shareUserProfile()">
+                          <div class="flex items-center space-x-3.5 min-w-0">
+                              <div class="w-8 h-8 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400 flex items-center justify-center shrink-0">
+                                  <svg aria-hidden="true" focusable="false" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 12v8a2 2 0 002 2h12a2 2 0 002-2v-8M16 6l-4-4-4 4M12 2v13"></path></svg>
+                              </div>
+                              <div class="min-w-0">
+                                  <h3 class="text-xs font-bold text-white tracking-wide">Share Profile</h3>
+                                  <p class="text-[10px] text-zinc-500 truncate">Share your Kindid username with friends</p>
+                              </div>
+                          </div>
+                          <span class="text-zinc-600 font-mono-tag text-xs shrink-0">&rsaquo;</span>
+                      </button>
                       <div class="p-3.5 flex justify-between items-center">
                           <div class="flex items-center space-x-3.5 min-w-0">
                               <div class="w-8 h-8 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 flex items-center justify-center shrink-0">
