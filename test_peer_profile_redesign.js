@@ -167,10 +167,11 @@ function setText(el, id) {
     check("no ABOUT heading remains", view.indexOf('ABOUT<') < 0 && view.indexOf('>ABOUT') < 0);
     check("bio has no divider or heading block", view.indexOf('class="peer-about"') < 0 && /\.peer-bio\s*\{/.test(css) && !/\.peer-bio\s*\{[^}]*border-top/.test(css));
     check("bio starts hidden until a real bio exists", view.indexOf('id="peerPublicAbout" style="display:none;"') > 0);
-    check("moments use a two-column grid", /\.peer-moments-grid\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/.test(css));
-    check("moments do not scroll sideways", !/\.peer-moments-grid\s*\{[^}]*overflow-x:\s*auto/.test(css) && view.indexOf('peer-moments-row') < 0);
+    check("moments use one horizontal row", /\.peer-moments-row\s*\{[^}]*display:\s*flex[^}]*overflow-x:\s*auto/.test(css));
+    check("moments never wrap into a grid or list", /\.peer-moments-row\s*\{[^}]*flex-wrap:\s*nowrap/.test(css) && view.indexOf('peer-moments-grid') < 0);
     check("moment cards keep a 4:5 portrait frame", /\.peer-moment-card\s*\{[^}]*aspect-ratio:\s*4\s*\/\s*5/.test(css));
-    check("moment cards fill their grid cell", /\.peer-moment-card\s*\{[^}]*width:\s*100%/.test(css));
+    check("moment cards keep their row width without shrinking", /\.peer-moment-card\s*\{[^}]*flex:\s*0\s+0\s+calc\(\(100% - 10px\) \/ 2\)/.test(css));
+    check("exactly two moment cards fit the profile width", /\.peer-moments-row\s*\{[^}]*gap:\s*10px/.test(css) && /\.peer-moment-card\s*\{[^}]*calc\(\(100% - 10px\) \/ 2\)/.test(css));
     check("shared world stacks exactly two rows", view.indexOf('peerPublicCampusCard') < 0 && view.indexOf('id="peerPublicSharedCommCard"') > 0 && view.indexOf('id="peerPublicSharedCommCard"') < view.indexOf('id="peerPublicMutualConnCard"'));
     check("campus metadata stays in the identity area", view.indexOf('id="peerPublicCampus"') > 0 && view.indexOf('id="peerPublicCampus"') < view.indexOf('id="peerPublicSharedWorld"'));
     check("name and handle never truncate", !/\.peer-name[^{]*\{[^}]*text-overflow:\s*ellipsis/.test(css) && !/\.peer-handle[^{]*\{[^}]*white-space:\s*nowrap/.test(css) && /\.peer-name\s*\{[^}]*overflow-wrap:\s*anywhere/.test(css));

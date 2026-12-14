@@ -1233,22 +1233,29 @@ video,
 }
 .peer-section-link:hover { color: rgba(245, 158, 11, 0.8); }
 
-/* 6. Recent Moments: two-column grid, more moments add rows */
-.peer-moments-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+/* 6. Recent Moments: one horizontal row that scrolls sideways on narrow screens */
+.peer-moments-row {
+  display: flex;
+  flex-wrap: nowrap;
   gap: 10px;
-  align-items: start;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
 }
 .peer-moment-card {
   position: relative;
-  width: 100%;
+  /* Exactly two cards fill the profile width; the third card starts past the
+     row edge, so it is never shown as a clipped sliver. */
+  flex: 0 0 calc((100% - 10px) / 2);
   aspect-ratio: 4 / 5;
   border-radius: 16px;
   overflow: hidden;
   background: #141416;
   border: 1px solid rgba(255, 255, 255, 0.08);
   cursor: pointer;
+  scroll-snap-align: start;
 }
 .peer-moment-card img {
   position: absolute;
@@ -1293,7 +1300,7 @@ video,
   text-overflow: ellipsis;
 }
 .peer-moments-empty {
-  grid-column: 1 / -1;
+  flex: 0 0 100%;
   padding: 30px 0;
   text-align: center;
   font-size: 10px;

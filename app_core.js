@@ -10426,9 +10426,9 @@ async function openUserProfile(userId, preloadedData) {
 
     updatePeerConnectionUI(connStatus);
 
-    // Moments grid (two columns)
-    // Extra moments add rows, every card keeps its 4:5 frame, the profile
-    // view is the only vertical scroll owner, and nothing is clipped.
+    // Moments row (horizontal scroll)
+    // Every card keeps its 4:5 frame and only this row scrolls sideways.
+    // The profile view remains the only vertical scroll owner.
     var momentsGrid = document.getElementById('peerPublicMomentsGrid');
     if (momentsGrid) {
       momentsGrid.innerHTML = '';
