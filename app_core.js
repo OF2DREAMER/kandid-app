@@ -1780,12 +1780,12 @@ function renderCommunityPulseWidget(pulseData) {
   }
   if (pulseLabel) {
     pulseLabel.textContent = 'HAPPENING NOW';
-    pulseLabel.className = 'font-mono-tag text-[8px] uppercase tracking-[.2em] text-amber-500 font-bold';
+    pulseLabel.className = 'font-mono-tag text-[10px] uppercase tracking-widest text-amber-400 font-bold';
   }
   if (activeCountEl) {
     activeCountEl.textContent = hasLive
       ? (activeCount + (activeCount === 1 ? ' active moment' : ' active moments'))
-      : '4 people active';
+      : 'Quiet right now';
   }
 
   if (!tilesContainer) return;
@@ -1818,13 +1818,13 @@ function renderCommunityPulseWidget(pulseData) {
   } else {
     // Exact original preview tiles (PULSE | LIVE)
     var pulseTile1 = document.createElement('div');
-    pulseTile1.className = 'w-14 h-16 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[9px]';
+    pulseTile1.className = 'w-14 h-16 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-400 font-mono-tag text-[10px]';
     pulseTile1.onclick = function() { openLivePulse(); };
     pulseTile1.innerHTML = '<span>PULSE</span>';
     tilesContainer.appendChild(pulseTile1);
 
     var pulseTile2 = document.createElement('div');
-    pulseTile2.className = 'w-14 h-16 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[9px]';
+    pulseTile2.className = 'w-14 h-16 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-400 font-mono-tag text-[10px]';
     pulseTile2.onclick = function() { openLivePulse(); };
     pulseTile2.innerHTML = '<span>LIVE</span>';
     tilesContainer.appendChild(pulseTile2);
@@ -1836,7 +1836,7 @@ function renderCommunityPulseWidget(pulseData) {
   openPulseCard.onclick = function() { openLivePulse(); };
   openPulseCard.innerHTML =
     '<span class="text-amber-400 text-[11px] font-bold font-mono-tag">OPEN</span>' +
-    '<span class="text-[8px] text-amber-300 font-mono-tag font-bold">PULSE →</span>';
+    '<span class="text-[10px] text-amber-300 font-mono-tag font-bold">PULSE →</span>';
   tilesContainer.appendChild(openPulseCard);
 }
 window.renderCommunityPulseWidget = renderCommunityPulseWidget;
@@ -1954,7 +1954,7 @@ function renderCommunityCards(moments, container, mode) {
 
     var postIdAttr = jsAttr(m.id || '');
     var postIdHtml = escapeHtml(m.id || '');
-    var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'student');
+    var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'member');
     var timeAgo = escapeHtml(m.created_at ? formatTimeAgoClean(m.created_at) : (m.timeAgo || m.time_ago || 'JUST NOW').toUpperCase());
     var rawCaption = (m.caption || '').trim();
     var captionText = escapeHtml(rawCaption || 'Unfiltered moment.');
@@ -2136,12 +2136,12 @@ function renderCommunityCards(moments, container, mode) {
 
       var audioDurationLabel = escapeHtml(m.audio_duration || '3.0s') + ' · Ambient Sound';
       var audioPlayerBarHtml = audioUrl
-        ? '<div class="bg-zinc-900/80 border border-white/[.06] rounded-xl px-3 py-1.5 flex items-center justify-between shadow-inner">' +
+        ? '<div class="bg-zinc-900/80 border border-white/[.06] rounded-xl px-3 py-1.5 flex items-center justify-between gap-2 shadow-inner">' +
             '<div class="flex items-center gap-1.5 min-w-0">' +
-              '<span class="text-zinc-400 text-[10px]">♬</span>' +
-              '<span class="text-[9px] text-zinc-400 font-mono-tag font-medium tracking-wide truncate">' + audioDurationLabel + '</span>' +
+              '<span class="text-amber-400/90 text-[11px] shrink-0" aria-hidden="true">♬</span>' +
+              '<span class="text-[10px] text-zinc-300 font-mono-tag font-medium tracking-wide truncate">' + audioDurationLabel + '</span>' +
             '</div>' +
-            '<button type="button" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-[8px] font-mono-tag rounded-md flex items-center gap-1 transition shadow-sm cursor-pointer shrink-0" onclick="event.stopPropagation(); playFeedAudio(\'' + jsAttr(audioUrl) + '\')">' +
+            '<button type="button" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-[10px] font-mono-tag rounded-md flex items-center gap-1 transition shadow-sm cursor-pointer shrink-0 whitespace-nowrap" aria-label="Play ambient sound" onclick="event.stopPropagation(); playFeedAudio(\'' + jsAttr(audioUrl) + '\')">' +
               '<span>▶ Play</span>' +
             '</button>' +
           '</div>'
@@ -9910,7 +9910,7 @@ async function loadSearchDiscovery() {
     var data = await apiRequest('/api/search?type=all');
     if (!data || !data.success) {
       if (!aroundContainer.children.length) {
-        aroundContainer.innerHTML = '<div class="py-6 text-center text-xs text-gray-500 font-mono-meta">IT\'S TOO QUIET AROUND HERE</div>';
+        aroundContainer.innerHTML = '<div class="py-6 text-center text-[11px] text-zinc-400 font-mono-meta">Quiet around here right now.</div>';
       }
       return;
     }
@@ -9923,7 +9923,7 @@ async function loadSearchDiscovery() {
         });
         if (suggested.length === 0) {
           if (!aroundContainer.children.length) {
-            aroundContainer.innerHTML = '<div class="py-6 text-center text-xs text-gray-500 font-mono-meta">IT\'S TOO QUIET AROUND HERE</div>';
+            aroundContainer.innerHTML = '<div class="py-6 text-center text-[11px] text-zinc-400 font-mono-meta">Quiet around here right now.</div>';
           }
           return;
         }
@@ -9969,7 +9969,7 @@ async function loadSearchDiscovery() {
       });
     } else if (Array.isArray(data.campuses) && data.campuses.length > 0) {
       data.campuses.forEach(function(c) {
-        items.push({ name: c.name, type: 'Campus', subtext: (c.city || 'Campus') + ' · Recent Moments', icon: '🎓' });
+        items.push({ name: c.name, type: 'Campus', subtext: (c.city || 'Community') + ' · Recent Moments', icon: '🎓' });
       });
     }
 
@@ -9981,7 +9981,7 @@ async function loadSearchDiscovery() {
 
     if (items.length === 0) {
       if (!aroundContainer.children.length) {
-        aroundContainer.innerHTML = '<div class="py-6 text-center text-xs text-gray-500 font-mono-meta">IT\'S TOO QUIET AROUND HERE</div>';
+        aroundContainer.innerHTML = '<div class="py-6 text-center text-[11px] text-zinc-400 font-mono-meta">Quiet around here right now.</div>';
       }
       return;
     }
@@ -10120,7 +10120,7 @@ function renderPeopleSearchResults(people) {
     item.className = 'bg-[#121215]/60 border border-neutral-800/60 rounded-xl p-3.5 flex items-center justify-between select-none';
 
     var avatarSrc = (p.avatar_url && !p.avatar_url.includes('api.dicebear.com')) ? p.avatar_url : '';
-    var name = escapeHtml(p.name || 'Student');
+    var name = escapeHtml(p.name || 'Kindid Member');
     var handle = escapeHtml(p.handle || 'user');
     var campus = escapeHtml(p.campus || 'North City University');
 
@@ -14239,7 +14239,7 @@ window.submitFinalOnboarding = async function() {
     var usernameInput = document.getElementById('final-username');
     var passwordInput = document.getElementById('final-password');
 
-    var nameVal = (nameInput && nameInput.value.trim()) || 'Student';
+    var nameVal = (nameInput && nameInput.value.trim()) || 'Kindid Member';
     var emailVal = (emailInput && emailInput.value.trim()) || '';
     var userVal = (usernameInput && usernameInput.value.trim().replace('@', '')) || 'user';
     var passVal = (passwordInput && passwordInput.value.trim()) || '';
@@ -14855,7 +14855,7 @@ function renderChatNewUserList(users, container, title) {
     item.className = 'bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3 flex items-center justify-between shadow-md cursor-pointer hover:bg-zinc-900/50 transition-all';
 
     var avatarMarkup = buildAvatarMarkup({ url: u.avatar_url, letter: u.avatar_letter, name: u.name });
-    var name = escapeHtml(u.name || 'Student');
+    var name = escapeHtml(u.name || 'Kindid Member');
     var handle = escapeHtml(u.handle || 'user');
     var campus = escapeHtml(u.campus || 'North City University');
 
@@ -15768,7 +15768,7 @@ async function loadConnectionRequests() {
       item.className = 'bg-zinc-950 border border-amber-500/40 rounded-2xl p-3.5 flex items-center justify-between gap-3 shadow-xl transition-all';
 
       var avatarMarkup = buildAvatarMarkup({ url: r.avatar_url, letter: r.avatar_letter, name: r.name });
-      var name = escapeHtml((r.name || 'Student').toUpperCase());
+      var name = escapeHtml((r.name || 'Kindid Member').toUpperCase());
       var handle = escapeHtml((r.handle || 'user').toUpperCase());
       var timeAgo = escapeHtml(r.time_ago || 'Recently');
 
@@ -15981,7 +15981,7 @@ function updatePendingRequestsUI(count, reqs) {
         var row = document.createElement('div');
         row.className = 'flex items-center justify-between gap-2.5 p-2 rounded-xl bg-black/40 border border-zinc-800/80';
         var avSrc = (r.avatar_url && !r.avatar_url.includes('api.dicebear.com')) ? r.avatar_url : '';
-        var name = escapeHtml((r.name || 'Student').toUpperCase());
+        var name = escapeHtml((r.name || 'Kindid Member').toUpperCase());
         var handle = escapeHtml((r.handle || 'user').toUpperCase());
         row.innerHTML =
           '<div class="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer" onclick="openUserProfile(\'' + r.id + '\')">' +
@@ -17062,7 +17062,7 @@ function _formatChatConvoPreview(msg, existingPreview) {
     if (existingPreview && existingPreview.indexOf('Shared a Moment · ') === 0 && msg.content === 'Shared a Moment') {
       return existingPreview;
     }
-    return 'Shared a Moment · Campus';
+    return 'Shared a Moment · Community';
   }
   if (mType === 'photo') return 'Sent a photo';
   if (mType === 'reaction') return msg.content || msg.preview || 'Reacted to your Moment';
@@ -17115,7 +17115,7 @@ function _upsertChatConversationPreview(partnerId, msg, opts) {
   var rawHandle = (exP.handle || (existing && existing.handle) || pInfo.handle || 'user').replace(/^@/, '');
   var participantObj = {
     id: exP.id || (existing && existing.id) || normPid,
-    name: exP.name || (existing && existing.name) || pInfo.name || 'Student',
+    name: exP.name || (existing && existing.name) || pInfo.name || 'Kindid Member',
     handle: rawHandle,
     avatar_url: exP.avatar_url || (existing && existing.avatar_url) || pInfo.avatarUrl || pInfo.avatar_url || '',
     campus: exP.campus || (existing && existing.campus) || pInfo.campus || '',
@@ -17282,7 +17282,7 @@ function _ensureChatTimestampTicker() {
 function _chatConversationView(c) {
   var p = (c && c.participant) || {};
   var partnerId = p.id || c.id;
-  var rawName = p.name || c.name || 'Student';
+  var rawName = p.name || c.name || 'Kindid Member';
   var rawHandle = (p.handle || c.handle || 'user').replace('@', '');
   var rawCampus = p.campus || c.campus || '';
   var isOnline = (p.is_online !== undefined) ? p.is_online : (c.is_online || false);
@@ -17527,7 +17527,7 @@ function renderChatConnections(connections, filterQuery = '') {
   }
 
   filtered.forEach(function(c) {
-    var rawName = c.name || 'Student';
+    var rawName = c.name || 'Kindid Member';
     var rawHandle = (c.handle || 'user').replace('@', '');
     var rawCampus = c.campus || 'Connected';
     var isOnline = !!c.is_online;
@@ -17640,8 +17640,8 @@ function openChatThread(userId, name, handle, avatarUrl, isOnline, campus) {
   state.activeChatUser = userId;
   state.activeChatPartner = {
     id: userId,
-    name: name || 'Student',
-    handle: handle ? (handle.startsWith('@') ? handle : '@' + handle) : '@student',
+    name: name || 'Kindid Member',
+    handle: handle ? (handle.startsWith('@') ? handle : '@' + handle) : '@member',
     avatarUrl: avatarUrl || '',
     isOnline: !!isOnline,
     campus: campus || ''
@@ -17751,7 +17751,7 @@ function openChatActionMenu() {
       avatarUrl: state.activePeerUser.avatar_url || ''
     };
   }
-  partner = partner || { name: 'Student', handle: '@student', avatarUrl: '' };
+  partner = partner || { name: 'Kindid Member', handle: '@member', avatarUrl: '' };
 
   var av = document.getElementById('chatActionAvatar');
   var nm = document.getElementById('chatActionName');
@@ -17993,7 +17993,7 @@ window.promptChatBlock = promptChatBlock;
 function setChatReplyTo(msgId, authorName, textSnippet) {
   state.activeChatReplyTo = {
     id: msgId,
-    authorName: authorName || 'Student',
+    authorName: authorName || 'Kindid Member',
     content: textSnippet || 'Quoted message'
   };
   var banner = document.getElementById('chatReplyBanner');
@@ -18025,7 +18025,7 @@ function handleChatReplyClick(msgId) {
   if (!targetMsg) return;
   var myUid = String(getActiveUserId() || '').toLowerCase();
   var isMe = String(targetMsg.sender_id || '').toLowerCase() === myUid;
-  var name = isMe ? 'You' : (state.activeChatPartner ? state.activeChatPartner.name : 'Student');
+  var name = isMe ? 'You' : (state.activeChatPartner ? state.activeChatPartner.name : 'Kindid Member');
   var snippet = targetMsg.content || (targetMsg.message_type === 'photo' ? 'Photo' : 'Moment');
   setChatReplyTo(targetMsg.id, name, snippet);
 }
@@ -18071,7 +18071,7 @@ function replyToTargetReactionMessage() {
   if (targetMsg) {
     var myUid = getActiveUserId();
     var isMe = targetMsg.sender_id === myUid;
-    var name = isMe ? 'You' : (state.activeChatPartner ? state.activeChatPartner.name : 'Student');
+    var name = isMe ? 'You' : (state.activeChatPartner ? state.activeChatPartner.name : 'Kindid Member');
     var snippet = targetMsg.content || (targetMsg.message_type === 'photo' ? 'Photo' : 'Moment');
     setChatReplyTo(targetMsg.id, name, snippet);
   }
@@ -19061,7 +19061,7 @@ function renderChatMessages(container, messages) {
       }
 
       // Action buttons row (visible on hover / active)
-      var senderLabel = isMe ? 'You' : (state.activeChatPartner ? state.activeChatPartner.name : 'Student');
+      var senderLabel = isMe ? 'You' : (state.activeChatPartner ? state.activeChatPartner.name : 'Kindid Member');
       var quoteText = m.content || (m.message_type === 'photo' ? 'Photo' : 'Moment');
 
       bubbleWrap.innerHTML =
@@ -20369,7 +20369,7 @@ async function loadConnectedFriends() {
       item.className = 'bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3 flex items-center justify-between gap-3 shadow-md hover:border-zinc-700 transition';
 
       var avatarSrc = (f.avatar_url && !f.avatar_url.includes('api.dicebear.com')) ? f.avatar_url : '';
-      var name = escapeHtml(f.name || 'Student');
+      var name = escapeHtml(f.name || 'Kindid Member');
       var handle = escapeHtml(f.handle || 'user');
       var campus = escapeHtml(f.campus || 'North City University');
 
