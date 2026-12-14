@@ -1195,7 +1195,7 @@
              ───────────────────────────────────────────────────────────── -->
         <div id="peerPublicView" class="w-full flex-1 flex flex-col overflow-y-auto no-scrollbar relative">
 
-            <!-- 1. COVER BANNER (130px, atmospheric fallback always behind the photo) -->
+            <!-- 1. CINEMATIC COVER (full width, atmospheric fallback behind the photo) -->
             <div class="peer-hero" role="img" aria-label="Profile cover">
                 <div class="peer-hero-fallback" aria-hidden="true"></div>
                 <img src="" id="peerPublicCoverImg" alt="" class="peer-hero-img" style="display:none;">
@@ -1213,7 +1213,7 @@
 
             <div class="peer-body">
 
-                <!-- 2. IDENTITY: avatar overlaps the cover, full name and handle -->
+                <!-- 2. IDENTITY: avatar overlaps the cover, actions sit on its right side -->
                 <div class="peer-identity">
                     <div class="peer-avatar-ring">
                         <div class="peer-avatar-inner">
@@ -1225,9 +1225,19 @@
                         <h2 class="peer-name" id="peerPublicName">User</h2>
                         <p class="peer-handle font-mono-tag" id="peerPublicUsername">@user</p>
                     </div>
+                    <div class="peer-actions" id="peerPublicActionsBar">
+                        <button type="button" id="peerPublicConnectBtn" onclick="togglePeerConnection()" class="peer-action peer-action-connect" aria-label="Connect with user">
+                            <i class="fa-solid fa-user-plus" id="peerPublicConnectIcon" aria-hidden="true"></i>
+                            <span id="peerPublicConnectText">CONNECT</span>
+                        </button>
+                        <button type="button" id="peerPublicMessageBtn" class="peer-action peer-action-message" aria-label="Message user">
+                            <i class="fa-regular fa-comment" aria-hidden="true"></i>
+                            <span id="peerPublicMessageText">MESSAGE</span>
+                        </button>
+                    </div>
                 </div>
 
-                <!-- 3. METADATA: real affiliation, city and bio only when present -->
+                <!-- 3. CAMPUS AND LOCATION METADATA -->
                 <div class="peer-meta" id="peerPublicLocationRow" aria-label="Profile details">
                     <div class="peer-meta-row" id="peerPublicCampusRow">
                         <i class="fa-solid fa-graduation-cap" aria-hidden="true"></i>
@@ -1238,40 +1248,41 @@
                         <span id="peerPublicCity"></span>
                     </div>
                 </div>
-                <p class="peer-bio" id="peerPublicBio" aria-label="Biography" style="display:none;"></p>
 
-                <!-- 4. ACTIONS: Connect / Connected and Message, two equal pills -->
-                <div class="peer-actions" id="peerPublicActionsBar">
-                    <button type="button" id="peerPublicConnectBtn" onclick="togglePeerConnection()" class="peer-action peer-action-connect" aria-label="Connect with user">
-                        <i class="fa-solid fa-user-plus" id="peerPublicConnectIcon" aria-hidden="true"></i>
-                        <span id="peerPublicConnectText">CONNECT</span>
-                    </button>
-                    <button type="button" id="peerPublicMessageBtn" class="peer-action peer-action-message" aria-label="Message user">
-                        <i class="fa-regular fa-comment" aria-hidden="true"></i>
-                        <span id="peerPublicMessageText">MESSAGE</span>
-                    </button>
+                <!-- 4. ABOUT: divider, heading and the real bio -->
+                <div class="peer-about" id="peerPublicAbout" style="display:none;">
+                    <h3 class="peer-section-title font-mono-tag">ABOUT</h3>
+                    <p class="peer-about-text" id="peerPublicBio" aria-label="Biography"></p>
                 </div>
 
-                <!-- 5. RECENT MOMENTS: two-column portrait grid, never clipped -->
+                <!-- 5. RECENT MOMENTS: one horizontal, scrollable row of portrait cards -->
                 <section class="peer-section" aria-labelledby="peer-recent-moments-heading">
                     <div class="peer-section-head">
                         <h3 id="peer-recent-moments-heading" class="peer-section-title font-mono-tag">RECENT MOMENTS</h3>
                         <a href="#view-moments" id="peerPublicMomentsViewAll" class="peer-section-link font-mono-tag">VIEW ALL &rarr;</a>
                     </div>
-                    <div id="peerPublicMomentsGrid" class="peer-moments-grid" aria-label="Recent public moments">
+                    <div id="peerPublicMomentsGrid" class="peer-moments-row no-scrollbar" aria-label="Recent public moments">
                         <div class="peer-moments-empty font-mono-tag" id="peerPublicEmptyMoments">
                             NO PUBLIC MOMENTS YET
                         </div>
                     </div>
                 </section>
 
-                <!-- 6. SHARED WORLD: real shared memberships and real mutual connections -->
+                <!-- 6. SHARED WORLD: campus, shared communities, mutual connections -->
                 <section class="peer-section peer-section-last" id="peerPublicSharedWorld" aria-labelledby="shared-world-heading">
                     <div class="peer-section-head">
                         <h3 id="shared-world-heading" class="peer-section-title font-mono-tag">SHARED WORLD</h3>
                     </div>
 
                     <div class="peer-shared-list">
+                        <div class="peer-shared-card" id="peerPublicCampusCard" style="display:none;">
+                            <span class="peer-shared-icon" aria-hidden="true"><i class="fa-solid fa-building-columns"></i></span>
+                            <span class="peer-shared-text">
+                                <span class="peer-shared-label font-mono-tag">CAMPUS</span>
+                                <span class="peer-shared-sub" id="peerPublicCampusWorld"></span>
+                            </span>
+                        </div>
+
                         <button type="button" id="peerPublicSharedCommCard" class="peer-shared-card">
                             <span class="peer-shared-icon" aria-hidden="true"><i class="fa-solid fa-user-group"></i></span>
                             <span class="peer-shared-text">

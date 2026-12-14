@@ -974,9 +974,9 @@ video,
 
 /* =====================================================================
    OTHER USER PUBLIC PROFILE (peer profile)
-   Everything is scoped to #peerPublicView so no other screen changes.
-   The view is the only scroll owner; its children keep their natural
-   height so no section can be compressed or clipped.
+   Scoped to #peerPublicView. The view is the only vertical scroll owner,
+   its children keep their natural height, and the moments row scrolls
+   sideways inside that height so no card is ever clipped.
    ===================================================================== */
 #peerPublicView {
   min-height: 0;
@@ -985,20 +985,20 @@ video,
   flex-shrink: 0;
 }
 
-/* 1. Cover banner */
+/* 1. Cinematic cover */
 .peer-hero {
   position: relative;
   width: 100%;
-  height: 130px;
+  height: 200px;
   overflow: hidden;
 }
 .peer-hero-fallback {
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(ellipse 80% 90% at 22% 15%, rgba(245, 158, 11, 0.22) 0%, rgba(245, 158, 11, 0.05) 48%, transparent 80%),
-    radial-gradient(ellipse 70% 80% at 85% 25%, rgba(255, 255, 255, 0.06) 0%, transparent 70%),
-    linear-gradient(180deg, #161412 0%, #0e0d0d 55%, #0b0b0d 100%);
+    radial-gradient(ellipse 85% 95% at 20% 12%, rgba(245, 158, 11, 0.28) 0%, rgba(245, 158, 11, 0.06) 50%, transparent 82%),
+    radial-gradient(ellipse 60% 70% at 88% 20%, rgba(255, 255, 255, 0.08) 0%, transparent 72%),
+    linear-gradient(180deg, #1a1714 0%, #100e0d 55%, #0b0b0d 100%);
 }
 .peer-hero-img {
   position: absolute;
@@ -1016,7 +1016,7 @@ video,
 }
 .peer-hero-nav {
   position: absolute;
-  top: 12px;
+  top: 14px;
   left: 16px;
   right: 16px;
   z-index: 20;
@@ -1042,21 +1042,22 @@ video,
 .peer-hero-btn:hover { background: rgba(0, 0, 0, 0.65); }
 .peer-hero-btn:active { transform: scale(0.95); }
 
-/* 2. Body and identity */
+/* 2. Body, identity and actions */
 .peer-body {
   position: relative;
   z-index: 10;
-  margin-top: -34px;
+  margin-top: -42px;
   padding: 0 16px 28px;
 }
 .peer-identity {
   display: flex;
   align-items: flex-end;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 12px;
 }
 .peer-avatar-ring {
-  width: 76px;
-  height: 76px;
+  width: 88px;
+  height: 88px;
   border-radius: 9999px;
   padding: 2.5px;
   flex-shrink: 0;
@@ -1080,7 +1081,7 @@ video,
   border-radius: 9999px;
   background: #141416;
   color: #f59e0b;
-  font-size: 24px;
+  font-size: 28px;
   font-weight: 700;
   line-height: 1;
 }
@@ -1093,9 +1094,9 @@ video,
   object-fit: cover;
 }
 .peer-identity-text {
-  padding-bottom: 4px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 120px;
+  padding-bottom: 6px;
 }
 .peer-name {
   margin: 0;
@@ -1113,59 +1114,24 @@ video,
   color: #71717a;
   overflow-wrap: anywhere;
 }
-
-/* 3. Metadata */
-.peer-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 14px;
-}
-.peer-meta-row {
+.peer-actions {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12.5px;
-  line-height: 1.4;
-  color: rgba(245, 245, 244, 0.8);
-  min-width: 0;
-}
-.peer-meta-row i {
-  width: 14px;
-  font-size: 12px;
-  color: #71717a;
-  text-align: center;
-  flex-shrink: 0;
-}
-.peer-meta-row span {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.peer-bio {
-  margin: 6px 0 0;
-  font-size: 13.5px;
-  line-height: 1.55;
-  color: rgba(245, 245, 244, 0.9);
-  overflow-wrap: anywhere;
-}
-
-/* 4. Actions */
-.peer-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-  margin-top: 16px;
+  margin-left: auto;
+  padding-bottom: 6px;
+  flex: 0 0 auto;
 }
 .peer-action {
-  height: 40px;
-  width: 100%;
+  height: 34px;
+  padding: 0 14px;
   border-radius: 9999px;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
   font-family: 'JetBrains Mono', monospace;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -1173,7 +1139,7 @@ video,
   transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
 }
 .peer-action:active { transform: scale(0.97); }
-.peer-action i { font-size: 11px; }
+.peer-action i { font-size: 10px; }
 .peer-action-connect {
   background: #f59e0b;
   border: 1px solid #f59e0b;
@@ -1198,8 +1164,53 @@ video,
 }
 .peer-action-message:hover { border-color: rgba(255, 255, 255, 0.22); }
 
-/* 5. Sections and Recent Moments */
-.peer-section { margin-top: 26px; }
+/* 3. Campus and location metadata */
+.peer-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+.peer-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: rgba(245, 245, 244, 0.8);
+  min-width: 0;
+}
+.peer-meta-row i {
+  width: 14px;
+  font-size: 12px;
+  color: #71717a;
+  text-align: center;
+  flex-shrink: 0;
+}
+.peer-meta-row span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* 4. About */
+.peer-about {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+.peer-about .peer-section-title {
+  margin-bottom: 6px;
+}
+.peer-about-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: rgba(245, 245, 244, 0.82);
+  overflow-wrap: anywhere;
+}
+
+/* 5. Shared section headers */
+.peer-section { margin-top: 24px; }
 .peer-section-last { padding-bottom: 4px; }
 .peer-section-head {
   display: flex;
@@ -1225,19 +1236,27 @@ video,
   white-space: nowrap;
 }
 .peer-section-link:hover { color: rgba(245, 158, 11, 0.8); }
-.peer-moments-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+
+/* 6. Recent Moments: one horizontal row, fully visible cards */
+.peer-moments-row {
+  display: flex;
   gap: 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+  scroll-snap-type: x proximity;
+  -webkit-overflow-scrolling: touch;
 }
 .peer-moment-card {
   position: relative;
+  flex: 0 0 46%;
   aspect-ratio: 4 / 5;
   border-radius: 16px;
   overflow: hidden;
   background: #141416;
   border: 1px solid rgba(255, 255, 255, 0.08);
   cursor: pointer;
+  scroll-snap-align: start;
 }
 .peer-moment-card img {
   position: absolute;
@@ -1282,7 +1301,7 @@ video,
   text-overflow: ellipsis;
 }
 .peer-moments-empty {
-  grid-column: 1 / -1;
+  flex: 0 0 100%;
   padding: 30px 0;
   text-align: center;
   font-size: 10px;
@@ -1291,7 +1310,7 @@ video,
   color: #71717a;
 }
 
-/* 6. Shared World */
+/* 7. Shared World rows */
 .peer-shared-list {
   display: flex;
   flex-direction: column;
@@ -1349,6 +1368,11 @@ video,
   font-size: 11px;
   color: #71717a;
   flex-shrink: 0;
+}
+
+/* Long handles keep breathing room on the narrowest phone widths. */
+@media (max-width: 380px) {
+  .peer-handle { font-size: 11px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
