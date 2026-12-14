@@ -47,9 +47,19 @@ BIO_MAX_CHARS = 150
 try:  # pragma: no cover - the import itself is not interesting to tests
     import regex as _grapheme_regex
     _GRAPHEME_CLUSTER = _grapheme_regex.compile(r"\X")
+    BIO_COUNTER_MODE = "regex"
 except Exception:  # pragma: no cover - only reachable without requirements.txt
     _grapheme_regex = None
     _GRAPHEME_CLUSTER = None
+    BIO_COUNTER_MODE = "approximate-fallback"
+    # Never fail silently: a mismatched counter rejects bios the editor calls
+    # valid. The warning and BIO_COUNTER_MODE make that state visible.
+    print(
+        "WARNING: the 'regex' module is not installed. The bio limit is using "
+        "an approximate counter that disagrees with the browser for Devanagari "
+        "conjuncts. Run: pip install -r requirements.txt",
+        flush=True,
+    )
 
 
 def _bio_fallback_graphemes(text):
@@ -9406,6 +9416,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "resend_configured": bool(RESEND_API_KEY),
                 "resend_from_email": FROM_EMAIL,
                 "app_url": APP_URL,
+                "bio_grapheme_counter": BIO_COUNTER_MODE,
                 "version": "v5.2.2",
                 "commit": release_identity.get_build_commit(),
                 "commit_source": release_identity.get_build_commit_source(),

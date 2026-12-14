@@ -74,6 +74,26 @@ class TestBioCharacterCounting(unittest.TestCase):
             server._GRAPHEME_CLUSTER,
             "install requirements.txt: the bio limit needs the regex module",
         )
+        self.assertEqual(server.BIO_COUNTER_MODE, "regex")
+
+
+class TestCounterModeIsObservable(unittest.TestCase):
+    """A missing dependency must never fall back without anyone noticing."""
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(PROJECT_DIR, "server.py")
+        with open(path, "r", encoding="utf-8") as handle:
+            cls.source = handle.read()
+
+    def test_health_reports_the_active_counter(self):
+        start = self.source.index('if path in ["/health", "/healthz", "/api/health"]:')
+        block = self.source[start:start + 1200]
+        self.assertIn('"bio_grapheme_counter": BIO_COUNTER_MODE', block)
+
+    def test_fallback_prints_a_warning(self):
+        self.assertIn("WARNING: the 'regex' module is not installed", self.source)
+        self.assertIn('BIO_COUNTER_MODE = "approximate-fallback"', self.source)
 
 
 class TestBioUpdateEndpoint(unittest.TestCase):

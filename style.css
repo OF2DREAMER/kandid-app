@@ -1012,7 +1012,7 @@ video,
   position: relative;
   width: 100%;
   height: 80px;                              /* fallback for engines without cqh */
-  height: clamp(64px, 11.8cqh, 160px);       /* follows the real view height */
+  height: clamp(64px, 11.45cqh, 160px);      /* follows the real view height */
   overflow: hidden;
 }
 .peer-hero-fallback {
@@ -1079,7 +1079,7 @@ video,
   z-index: 10;
   margin-top: -20px;
   padding: 0 16px 10px;
-  padding-bottom: clamp(6px, 1.4cqh, 28px);
+  padding-bottom: clamp(6px, 1.2cqh, 28px);
 }
 .peer-identity {
   display: flex;
@@ -1152,7 +1152,7 @@ video,
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-top: clamp(6px, 1.3cqh, 16px);
+  margin-top: clamp(6px, 1.15cqh, 16px);
 }
 .peer-action {
   flex: 1 1 0;
@@ -1235,13 +1235,13 @@ video,
 .peer-bio-text {
   margin: 0;
   font-size: 12px;
-  line-height: 1.4;
+  line-height: 1.36;
   color: rgba(245, 245, 244, 0.82);
   overflow-wrap: anywhere;
 }
 
 /* 5. Shared section headers */
-.peer-section { margin-top: clamp(6px, 1.4cqh, 24px); }
+.peer-section { margin-top: clamp(6px, 1.25cqh, 24px); }
 .peer-section-last { padding-bottom: 0; }
 .peer-section-head {
   display: flex;
@@ -1357,7 +1357,7 @@ video,
   display: flex;
   align-items: center;
   gap: clamp(8px, 1.6cqh, 12px);
-  padding: clamp(6px, 1.15cqh, 14px) clamp(10px, 1.7cqh, 16px);
+  padding: clamp(6px, 1.05cqh, 14px) clamp(10px, 1.7cqh, 16px);
   border-radius: clamp(12px, 2.2cqh, 16px);
   background: #121214;
   border: 1px solid rgba(255, 255, 255, 0.07);

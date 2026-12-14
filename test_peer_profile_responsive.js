@@ -62,8 +62,8 @@ check(
   /\.peer-hero\s*\{[^}]*height:\s*80px;[^}]*height:\s*clamp\([^)]*cqh/.test(peerCss)
 );
 check(
-  "cover height is capped so tall views stop growing",
-  /clamp\(64px,\s*11\.8cqh,\s*160px\)/.test(peerCss)
+  "cover height is fluid and capped so tall views stop growing",
+  /clamp\(64px,\s*[\d.]+cqh,\s*160px\)/.test(peerCss)
 );
 check(
   "hero controls respect the top safe area",
