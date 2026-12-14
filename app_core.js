@@ -6305,7 +6305,7 @@ function renderFeedCards(moments, container, options) {
     ? _filterNonCommunityFeedPosts(moments, renderClusterCtx)
     : (Array.isArray(moments) ? moments : []);
 
-  momentsToRender.forEach(function(m) {
+  momentsToRender.forEach(function(m, cardIdx) {
     var postId = m && m.id ? String(m.id) : '';
     if (postId && (feedState.loadedIds.has(postId) || knownIds.has(postId))) return;
     var card = document.createElement('article');
@@ -6361,9 +6361,11 @@ function renderFeedCards(moments, container, options) {
     var captionText = escapeHtml(m.caption || 'Raw unfiltered moment.');
 
     var avatarSrc = m.avatar_url;
+    var avatarLetter = escapeHtml((m.author_handle || m.user_handle || 'K').replace(/^@/, '').charAt(0).toUpperCase() || 'K');
     var avatarHtml = avatarSrc
-      ? '<img src="' + escapeHtml(avatarSrc) + '" class="w-full h-full object-cover">'
-      : '<span class="text-[9px] font-mono-tag font-bold text-zinc-300">K</span>';
+      ? '<img src="' + escapeHtml(avatarSrc) + '" alt="" class="w-full h-full object-cover" loading="lazy" decoding="async" onerror="this.style.display=\'none\';var fb=this.nextElementSibling;if(fb)fb.style.display=\'flex\';">' +
+        '<span style="display:none;" class="w-full h-full items-center justify-center text-[9px] font-mono-tag font-bold text-zinc-300">' + avatarLetter + '</span>'
+      : '<span class="w-full h-full flex items-center justify-center text-[9px] font-mono-tag font-bold text-zinc-300">' + avatarLetter + '</span>';
 
     // Count-free: real reactors and their emojis, never a numeric count.
     if (!Array.isArray(m.reaction_users)) {
@@ -6377,13 +6379,14 @@ function renderFeedCards(moments, container, options) {
     var pipImgSrc = kandidCloudinaryFeedUrl(m.pip_img || m.pipImg || '', KANDID_FEED_PIP_MAX_WIDTH);
 
     var audioUrl = m.audio_url || m.audioData || '';
+    var audioDurationLabel = escapeHtml(m.audio_duration || '3.0s') + ' · Ambient Sound';
     var audioPlayerBarHtml = audioUrl ?
-      '<div class="bg-zinc-900/80 border border-white/[.06] rounded-xl px-3 py-1.5 flex items-center justify-between shadow-inner">' +
-        '<div class="flex items-center gap-1.5">' +
-          '<span class="text-zinc-400 text-[10px]">♬</span>' +
-          '<span class="text-[9px] text-zinc-400 font-mono-tag font-medium tracking-wide">3.0s · Ambient Sound</span>' +
+      '<div class="bg-zinc-900/80 border border-white/[.06] rounded-xl px-3 py-1.5 flex items-center justify-between gap-2 shadow-inner">' +
+        '<div class="flex items-center gap-1.5 min-w-0">' +
+          '<span class="text-amber-400/90 text-[11px] shrink-0" aria-hidden="true">♬</span>' +
+          '<span class="text-[10px] text-zinc-300 font-mono-tag font-medium tracking-wide truncate">' + audioDurationLabel + '</span>' +
         '</div>' +
-        '<button class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-[8px] font-mono-tag rounded-md flex items-center gap-1 transition shadow-sm cursor-pointer" onclick="event.stopPropagation(); playFeedAudio(\'' + jsAttr(audioUrl) + '\')">' +
+        '<button type="button" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-[10px] font-mono-tag rounded-md flex items-center gap-1 transition shadow-sm cursor-pointer shrink-0 whitespace-nowrap" aria-label="Play ambient sound" onclick="event.stopPropagation(); playFeedAudio(\'' + jsAttr(audioUrl) + '\')">' +
           '<span>▶ Play</span>' +
         '</button>' +
       '</div>' : '';
@@ -6447,13 +6450,37 @@ function renderFeedCards(moments, container, options) {
       '</div>';
     var footerAuthorHtml = isCompactCard ? compactAuthorHtml : authorLinkHtml;
 
+    var mainLazyAttr = (!append && cardIdx < 2) ? '' : ' loading="lazy"';
+    var mainImgAttr = mainImgSrc
+      ? 'src="' + escapeHtml(mainImgSrc) + '"' + mainLazyAttr + ' decoding="async" style="opacity:1;" onload="this.style.opacity=\'1\';var fb=this.nextElementSibling;if(fb)fb.style.display=\'none\';" onerror="this.style.opacity=\'0\';var fb=this.nextElementSibling;if(fb)fb.style.display=\'flex\';"'
+      : 'style="opacity:0;"';
+    var mainFallbackHtml =
+      '<div class="feed-img-fallback absolute inset-0 items-center justify-center pointer-events-none text-zinc-700" style="display:' + (mainImgSrc ? 'none' : 'flex') + ';" aria-hidden="true">' +
+        '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+          '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>' +
+          '<circle cx="12" cy="13" r="4"></circle>' +
+        '</svg>' +
+      '</div>';
+    var pipImgAttr = pipImgSrc
+      ? 'src="' + escapeHtml(pipImgSrc) + '" loading="lazy" decoding="async" style="opacity:1;" onload="this.style.opacity=\'1\';var fb=this.nextElementSibling;if(fb)fb.style.display=\'none\';" onerror="this.style.opacity=\'0\';var fb=this.nextElementSibling;if(fb)fb.style.display=\'flex\';"'
+      : 'style="opacity:0;"';
+    var pipFallbackHtml =
+      '<div class="feed-pip-fallback absolute inset-0 items-center justify-center pointer-events-none text-zinc-700" style="display:' + (pipImgSrc ? 'none' : 'flex') + ';" aria-hidden="true">' +
+        '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' +
+          '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>' +
+          '<circle cx="12" cy="13" r="4"></circle>' +
+        '</svg>' +
+      '</div>';
+
     card.innerHTML =
       '<div class="w-full aspect-[4/5] bg-black rounded-2xl relative overflow-hidden border border-zinc-800/80 shadow-inner group select-none moment-viewport-stage cursor-pointer">' +
         liveBadgeHtml +
         motionVideoHtml +
-        '<img src="' + escapeHtml(mainImgSrc) + '" class="w-full h-full object-cover main-stage-img" alt="Moment Photo">' +
+        '<img ' + mainImgAttr + ' class="w-full h-full object-cover main-stage-img" alt="Moment Photo">' +
+        mainFallbackHtml +
         '<div class="sub-camera-pip absolute top-3 left-3 w-20 h-28 rounded-xl overflow-hidden border-2 border-white/20 shadow-2xl bg-black cursor-pointer z-10 active:scale-95 transition-transform" title="Tap to Swap Optics">' +
-          '<img src="' + escapeHtml(pipImgSrc) + '" class="w-full h-full object-cover pip-sub-img" alt="Selfie Photo">' +
+          '<img ' + pipImgAttr + ' class="w-full h-full object-cover pip-sub-img" alt="Selfie Photo">' +
+          pipFallbackHtml +
         '</div>' +
         (isNearbyCard && m.location_label
           ? '<div class="nearby-distance-chip absolute bottom-3 left-3 z-10 inline-flex items-center gap-1 px-2 py-1 rounded-md bg-black/70 backdrop-blur-md border border-amber-500/30 text-[9px] font-mono-tag font-bold tracking-wider uppercase text-amber-300 select-none">' +
@@ -6656,11 +6683,25 @@ function attachCardInteractions(card, momentData) {
     var rawMainSrc = momentData.main_img || momentData.mainImg || '';
     var rawPipSrc = momentData.pip_img || momentData.pipImg || '';
     var opticsSwapped = false;
+    var applyOpticImg = function(imgEl, nextUrl) {
+      var fb = imgEl.nextElementSibling;
+      if (nextUrl) {
+        imgEl.src = nextUrl;
+        if (imgEl.style) imgEl.style.opacity = '1';
+        if (fb && fb.style) fb.style.display = 'none';
+      } else {
+        if (typeof imgEl.removeAttribute === 'function') imgEl.removeAttribute('src');
+        if (imgEl.style) imgEl.style.opacity = '0';
+        if (fb && fb.style) fb.style.display = 'flex';
+      }
+    };
     pip.addEventListener('click', function(e) {
       e.stopPropagation();
       opticsSwapped = !opticsSwapped;
-      mainImg.src = kandidCloudinaryFeedUrl(opticsSwapped ? rawPipSrc : rawMainSrc, KANDID_FEED_MAIN_MAX_WIDTH);
-      pipImg.src = kandidCloudinaryFeedUrl(opticsSwapped ? rawMainSrc : rawPipSrc, KANDID_FEED_PIP_MAX_WIDTH);
+      var nextMainUrl = kandidCloudinaryFeedUrl(opticsSwapped ? rawPipSrc : rawMainSrc, KANDID_FEED_MAIN_MAX_WIDTH);
+      var nextPipUrl = kandidCloudinaryFeedUrl(opticsSwapped ? rawMainSrc : rawPipSrc, KANDID_FEED_PIP_MAX_WIDTH);
+      applyOpticImg(mainImg, nextMainUrl);
+      applyOpticImg(pipImg, nextPipUrl);
     });
   }
 
@@ -9223,15 +9264,28 @@ function playFeedAudio(audioUrl) {
     showToast('Ambient audio not available for this moment');
     return;
   }
+  if (activeAudioInstance && activeAudioInstance._kandidUrl === audioUrl && !activeAudioInstance.paused && !activeAudioInstance.ended) {
+    activeAudioInstance.pause();
+    showToast('Paused ambient sound');
+    return;
+  }
   if (activeAudioInstance) {
     activeAudioInstance.pause();
   }
-  activeAudioInstance = new Audio(audioUrl);
-  activeAudioInstance.onerror = function() {
+  var audio = new Audio(audioUrl);
+  audio._kandidUrl = audioUrl;
+  activeAudioInstance = audio;
+  audio.onerror = function() {
     console.warn('Ambient audio could not be loaded (unsupported format or blocked by content policy)');
     showToast('Ambient audio could not be played on this device');
   };
-  activeAudioInstance.play().catch(function(e) { console.warn('Audio play error', e); });
+  audio.onended = function() {
+    if (activeAudioInstance === audio) activeAudioInstance = null;
+  };
+  audio.play().catch(function(e) {
+    console.warn('Audio play error', e);
+    showToast('Unable to play ambient sound right now');
+  });
   showToast('Playing 3.0s Ambient Sound 🔊');
 }
 window.playFeedAudio = playFeedAudio;
@@ -17272,7 +17326,8 @@ function _chatConversationView(c) {
 
 function _chatConversationRowHTML(v) {
   var avatarHtml = v.avatarSrc
-    ? '<img src="' + escapeHtml(v.avatarSrc) + '" alt="' + escapeHtml(v.name) + '" class="w-full h-full object-cover" onerror="this.style.display=\'none\';">'
+    ? '<img src="' + escapeHtml(v.avatarSrc) + '" alt="' + escapeHtml(v.name) + '" class="w-full h-full object-cover" loading="lazy" decoding="async" onerror="this.style.display=\'none\';var fb=this.nextElementSibling;if(fb)fb.style.display=\'flex\';">' +
+      '<div style="display:none;" class="w-full h-full items-center justify-center bg-neutral-900 text-amber-500 font-bold text-sm font-mono-tag">' + v.initialLetter + '</div>'
     : '<div class="w-full h-full flex items-center justify-center bg-neutral-900 text-amber-500 font-bold text-sm font-mono-tag">' + v.initialLetter + '</div>';
 
   var messagePreviewHtml = '';
