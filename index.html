@@ -1712,8 +1712,12 @@
                 <input type="text" id="editProfileName" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white font-mono-tag mt-1 focus:outline-none focus:border-amber-500">
               </div>
               <div>
-                <label class="text-[9px] text-zinc-400 font-mono-tag uppercase">Bio</label>
-                <input type="text" id="editProfileBio" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white font-mono-tag mt-1 focus:outline-none focus:border-amber-500">
+                <div class="flex items-center justify-between">
+                  <label class="text-[9px] text-zinc-400 font-mono-tag uppercase">Bio</label>
+                  <span id="editProfileBioCount" class="bio-count font-mono-tag">0/150</span>
+                </div>
+                <input type="text" id="editProfileBio" oninput="onBioInput(this)" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white font-mono-tag mt-1 focus:outline-none focus:border-amber-500">
+                <p id="editProfileBioMsg" class="bio-msg font-mono-tag" style="display:none;"></p>
               </div>
               <div>
                 <label class="text-[9px] text-zinc-400 font-mono-tag uppercase">Campus</label>
@@ -4864,8 +4868,12 @@
                     <input type="text" id="modalEditUsername" placeholder="e.g. kaushal" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-amber-400 outline-none font-mono-tag">
                 </div>
                 <div class="space-y-1">
-                    <label class="text-[9px] text-zinc-500 uppercase tracking-widest block font-bold">Bio / Tagline</label>
-                    <input type="text" id="modalEditBio" placeholder="Capturing ordinary days." class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none font-sans">
+                    <div class="flex items-center justify-between">
+                        <label class="text-[9px] text-zinc-500 uppercase tracking-widest block font-bold">Bio / Tagline</label>
+                        <span id="modalEditBioCount" class="bio-count font-mono-tag">0/150</span>
+                    </div>
+                    <input type="text" id="modalEditBio" placeholder="Capturing ordinary days." oninput="onBioInput(this)" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none font-sans">
+                    <p id="modalEditBioMsg" class="bio-msg font-mono-tag" style="display:none;"></p>
                 </div>
                 <div class="space-y-1">
                     <label class="text-[9px] text-zinc-500 uppercase tracking-widest block font-bold">Community / Campus / Context</label>

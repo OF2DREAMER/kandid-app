@@ -12340,9 +12340,148 @@ function navigateToCampus() {
 }
 window.navigateToCampus = navigateToCampus;
 
+// =====================================================================
+// Bio character limit (150 user-perceived characters)
+// Counts grapheme clusters, so an emoji, a flag or a Devanagari syllable
+// counts as one character. The backend enforces the same limit.
+// =====================================================================
+var BIO_MAX_CHARS = 150;
+
+var BIO_FIELDS = [
+  { input: 'editProfileBio', counter: 'editProfileBioCount', message: 'editProfileBioMsg' },
+  { input: 'modalEditBio', counter: 'modalEditBioCount', message: 'modalEditBioMsg' }
+];
+
+function bioFieldFor(inputId) {
+  for (var i = 0; i < BIO_FIELDS.length; i++) {
+    if (BIO_FIELDS[i].input === inputId) return BIO_FIELDS[i];
+  }
+  return null;
+}
+
+function bioCountChars(value) {
+  var text = (value == null) ? '' : String(value);
+  if (!text) return 0;
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      var segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
+      var walker = segments[Symbol.iterator]();
+      var total = 0;
+      while (!walker.next().done) total++;
+      return total;
+    }
+  } catch (e) {
+    // Older engines fall through to the code point counter below.
+  }
+  var chars = Array.from(text);
+  var count = 0;
+  var regional = 0;
+  var joined = false;
+  for (var i = 0; i < chars.length; i++) {
+    var point = chars[i].codePointAt(0);
+    if (point === 0x200D) { joined = true; continue; }
+    if ((point >= 0xFE00 && point <= 0xFE0F) || (point >= 0x1F3FB && point <= 0x1F3FF)) continue;
+    if (/^\p{M}/u.test(chars[i])) continue;
+    if (point >= 0x1F1E6 && point <= 0x1F1FF) {
+      regional++;
+      if (regional % 2 === 1) count++;
+      joined = false;
+      continue;
+    }
+    if (joined) { joined = false; continue; }
+    count++;
+  }
+  return count;
+}
+
+function bioLimitChars(value, max) {
+  var text = (value == null) ? '' : String(value);
+  var limit = max || BIO_MAX_CHARS;
+  if (bioCountChars(text) <= limit) return text;
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      var segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
+      var walker = segments[Symbol.iterator]();
+      var kept = '';
+      var used = 0;
+      var step = walker.next();
+      while (!step.done && used < limit) {
+        kept += step.value.segment;
+        used++;
+        step = walker.next();
+      }
+      return kept;
+    }
+  } catch (e) {
+    // Older engines fall through to the code point slice below.
+  }
+  var prefix = '';
+  var used = 0;
+  var kept = Array.from(text);
+  for (var j = 0; j < kept.length; j++) {
+    var next = prefix + kept[j];
+    if (bioCountChars(next) > limit) break;
+    prefix = next;
+    used++;
+  }
+  return prefix;
+}
+
+function bioShowMessage(inputId, text) {
+  var pair = bioFieldFor(inputId);
+  if (!pair) return;
+  var messageEl = document.getElementById(pair.message);
+  if (!messageEl) return;
+  messageEl.textContent = text || '';
+  messageEl.style.display = text ? 'block' : 'none';
+}
+
+function bioRefreshCounter(inputId) {
+  var pair = bioFieldFor(inputId);
+  if (!pair) return 0;
+  var input = document.getElementById(pair.input);
+  var counterEl = document.getElementById(pair.counter);
+  var count = bioCountChars(input ? input.value : '');
+  if (counterEl) {
+    counterEl.textContent = count + '/' + BIO_MAX_CHARS;
+    counterEl.classList.toggle('is-over', count > BIO_MAX_CHARS);
+  }
+  return count;
+}
+
+function onBioInput(input) {
+  if (!input) return;
+  if (bioCountChars(input.value) > BIO_MAX_CHARS) {
+    input.value = bioLimitChars(input.value, BIO_MAX_CHARS);
+    bioShowMessage(input.id, 'Bio is limited to ' + BIO_MAX_CHARS + ' characters.');
+  } else {
+    bioShowMessage(input.id, '');
+  }
+  bioRefreshCounter(input.id);
+}
+window.onBioInput = onBioInput;
+
+// Returns true when the bio fits. Never truncates saved text: an over-long
+// bio is reported so the user can shorten it and choose to save.
+function bioValidateForSave(inputId, value) {
+  var count = bioCountChars(value);
+  bioRefreshCounter(inputId);
+  if (count > BIO_MAX_CHARS) {
+    bioShowMessage(inputId, 'Bio is ' + count + '/' + BIO_MAX_CHARS + ' characters. Shorten it to ' + BIO_MAX_CHARS + ' or fewer to save.');
+    return false;
+  }
+  bioShowMessage(inputId, '');
+  return true;
+}
+window.bioValidateForSave = bioValidateForSave;
+window.bioCountChars = bioCountChars;
+window.bioLimitChars = bioLimitChars;
+window.bioRefreshCounter = bioRefreshCounter;
+
 function openYouSettings() {
   var modal = document.getElementById('youSettingsModal');
   if (modal) modal.style.display = 'flex';
+  bioRefreshCounter('editProfileBio');
 }
 window.openYouSettings = openYouSettings;
 
@@ -12356,6 +12495,11 @@ async function saveProfileSettings() {
   var name = document.getElementById('editProfileName').value.trim();
   var bio = document.getElementById('editProfileBio').value.trim();
   var campus = document.getElementById('editProfileCampus').value.trim();
+
+  if (!bioValidateForSave('editProfileBio', bio)) {
+    showToast('Bio must be ' + BIO_MAX_CHARS + ' characters or fewer');
+    return;
+  }
 
   var res = await apiRequest('/api/user/update', {
     method: 'POST',
@@ -19414,6 +19558,8 @@ function openEditProfileModal() {
     if (nameInp) nameInp.value = state.currentUser.name || '';
     if (userInp) userInp.value = (state.currentUser.handle || state.currentUser.username || '').replace('@', '');
     if (bioInp) bioInp.value = cleanProfileText(state.currentUser.bio);
+    bioRefreshCounter('modalEditBio');
+    bioValidateForSave('modalEditBio', bioInp ? bioInp.value : '');
     var campusNameStr = cleanProfileText(state.currentUser.campus || state.currentUser.community || '');
     if (campusInp) {
       if (campusNameStr === 'Independent Creator / City') {
@@ -19535,6 +19681,11 @@ async function saveUserProfileChanges() {
 
   if (!newName) {
     showToast('Name cannot be empty');
+    return;
+  }
+
+  if (!bioValidateForSave('modalEditBio', newBio)) {
+    showToast('Bio must be ' + BIO_MAX_CHARS + ' characters or fewer');
     return;
   }
 

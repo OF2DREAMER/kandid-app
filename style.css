@@ -972,6 +972,20 @@ video,
   }
 }
 
+/* Bio character counter shown in both profile editors */
+.bio-count {
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  color: #71717a;
+}
+.bio-count.is-over { color: #f87171; }
+.bio-msg {
+  margin: 4px 0 0;
+  font-size: 9px;
+  line-height: 1.4;
+  color: #f87171;
+}
+
 /* =====================================================================
    OTHER USER PUBLIC PROFILE (peer profile)
    Scoped to #peerPublicView. The view is the only vertical scroll owner,
@@ -1367,6 +1381,39 @@ video,
   font-size: 11px;
   color: #71717a;
   flex-shrink: 0;
+}
+
+/* Compact profile for phone-height viewports (390x844 and shorter).
+   The whole profile, including both Shared World cards, fits in the first
+   screen without hiding a section or clipping a card. Taller viewports keep
+   the roomier spacing above. */
+@media (max-height: 900px) {
+  .peer-hero { height: 80px; }
+  .peer-body {
+    margin-top: -20px;
+    padding: 0 16px 10px;
+  }
+  .peer-avatar-ring { width: 56px; height: 56px; }
+  .peer-avatar-letter { font-size: 19px; }
+  .peer-identity-text { padding-bottom: 0; }
+  .peer-name { font-size: 18px; }
+  .peer-meta { margin-top: 6px; gap: 2px; }
+  .peer-meta-row { font-size: 12px; }
+  .peer-bio { margin-top: 6px; }
+  .peer-bio-text { font-size: 12px; line-height: 1.45; }
+  .peer-actions { margin-top: 8px; }
+  .peer-action { height: 40px; }
+  .peer-section { margin-top: 10px; }
+  .peer-section-last { padding-bottom: 0; }
+  .peer-section-head { margin-bottom: 6px; }
+  .peer-moments-row { padding-bottom: 0; }
+  .peer-moment-card { aspect-ratio: 1 / 1; }
+  .peer-shared-list { gap: 6px; }
+  .peer-shared-card { padding: 8px 12px; border-radius: 14px; gap: 10px; }
+  .peer-shared-icon { width: 30px; height: 30px; border-radius: 10px; font-size: 12px; }
+  .peer-shared-text { gap: 1px; }
+  .peer-shared-label { font-size: 10.5px; }
+  .peer-shared-sub { font-size: 11.5px; }
 }
 
 /* Long handles keep breathing room on the narrowest phone widths. */

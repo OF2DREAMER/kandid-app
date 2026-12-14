@@ -31,9 +31,50 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 
+import unicodedata
+
 import conditional_requests
 import nearby_geo
 import release_identity
+
+# Instagram-style bio limit. Counted in user-perceived characters (grapheme
+# clusters), so an emoji or a Devanagari syllable counts as one character.
+BIO_MAX_CHARS = 150
+
+
+def bio_grapheme_length(text):
+    """Length of text in user-perceived characters.
+
+    Combining marks, variation selectors, zero-width joiners and skin tone
+    modifiers continue the previous character instead of starting a new one,
+    and a flag (a pair of regional indicators) counts as one character.
+    """
+    if text is None:
+        return 0
+    total = 0
+    regional = 0
+    joined = False
+    for char in str(text):
+        point = ord(char)
+        if point == 0x200D:
+            joined = True
+            continue
+        if 0xFE00 <= point <= 0xFE0F or 0x1F3FB <= point <= 0x1F3FF:
+            continue
+        if 0x1F1E6 <= point <= 0x1F1FF:
+            regional += 1
+            if regional % 2 == 1:
+                total += 1
+            joined = False
+            continue
+        if unicodedata.category(char).startswith("M"):
+            continue
+        if joined:
+            # This base character extends the cluster before the joiner.
+            joined = False
+            continue
+        total += 1
+    return total
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -19364,6 +19405,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
             name = (body.get("name") or "").strip()
             handle = (body.get("handle") or body.get("username") or "").strip().replace("@", "").lower()
             bio = body.get("bio")
+            if bio is not None:
+                bio = str(bio)
+                bio_length = bio_grapheme_length(bio)
+                if bio_length > BIO_MAX_CHARS:
+                    return self.send_json(400, {
+                        "error": f"Bio must be {BIO_MAX_CHARS} characters or fewer.",
+                        "bio_length": bio_length,
+                        "max_length": BIO_MAX_CHARS,
+                        "success": False,
+                    })
             campus = body.get("campus") or body.get("community")
             location_city = body.get("location_city") or body.get("city")
             vibe = body.get("vibe") or body.get("role_tag")
