@@ -7897,8 +7897,8 @@ def _select_latest_conversation_message(cursor, user_id, partner_id):
     if len(candidates) >= 20:
         seen_ids = {c.get("id") for c in candidates if c.get("id") is not None}
         cursor.execute(
-            base_sql + " AND created_at LIKE '____-__-__ %' ORDER BY created_at DESC, id DESC LIMIT 20",
-            (user_id, partner_id, partner_id, user_id),
+            base_sql + " AND created_at LIKE ? ORDER BY created_at DESC, id DESC LIMIT 20",
+            (user_id, partner_id, partner_id, user_id, "____-__-__ %"),
         )
         for r in cursor.fetchall():
             d = dict(r)
@@ -13635,7 +13635,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             
             conn = get_db()
             cursor = conn.cursor()
-            today = datetime.utcnow().strftime('%Y-%m-%d')
+            today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
             cursor.execute("SELECT * FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
             quest = cursor.fetchone()
             
@@ -18185,7 +18185,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         send_calm_cluster_notification(conn, p_row[0], user.get("handle", "Someone"), "cluster_perspective", cluster_id, post_id)
 
             # Progress Updates
-            today = datetime.utcnow().strftime('%Y-%m-%d')
+            today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
             cursor = conn.cursor()
             cursor.execute("SELECT * FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
             quest = cursor.fetchone()
