@@ -10461,6 +10461,9 @@ async function openUserProfile(userId, preloadedData) {
     var pubMutualConnText = document.getElementById('peerPublicMutualConnText');
 
     if (pubSharedWorld) pubSharedWorld.style.display = 'block';
+    // Clear names from a previously viewed profile while this context loads.
+    if (pubSharedCommText) pubSharedCommText.textContent = 'Loading shared communities…';
+    if (pubMutualConnText) pubMutualConnText.textContent = 'Loading mutual connections…';
 
     try {
       var sharedRes = await apiRequest('/api/user/shared-context?target_id=' + encodeURIComponent(userId));
@@ -10479,7 +10482,7 @@ async function openUserProfile(userId, preloadedData) {
               };
             }
           } else {
-            pubSharedCommText.textContent = 'Explore communities together';
+            pubSharedCommText.textContent = 'No shared communities yet';
             if (pubSharedCommCard) {
               pubSharedCommCard.onclick = function() {
                 openCommunitySwitcher();
@@ -10497,9 +10500,14 @@ async function openUserProfile(userId, preloadedData) {
             pubMutualConnText.textContent = 'No mutual connections yet';
           }
         }
+      } else {
+        if (pubSharedCommText) pubSharedCommText.textContent = 'Shared communities unavailable';
+        if (pubMutualConnText) pubMutualConnText.textContent = 'Mutual connections unavailable';
       }
     } catch (e) {
       console.warn('[Profile] shared context error:', e);
+      if (pubSharedCommText) pubSharedCommText.textContent = 'Shared communities unavailable';
+      if (pubMutualConnText) pubMutualConnText.textContent = 'Mutual connections unavailable';
     }
   }
 }
