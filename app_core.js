@@ -11241,9 +11241,22 @@ function applyUserToYouScreen(u) {
   // Real "Your World" card counts
   var peopleDescEl = document.getElementById('youWorldPeopleDesc');
   var commDescEl = document.getElementById('youWorldCommunitiesDesc');
-  var connCount = (u.connections_count != null) ? u.connections_count : (u.connections_from ? 1 : 0);
+  var connRaw = (u.connections_count != null) ? Number(u.connections_count) : 0;
+  var connCount = (isFinite(connRaw) && connRaw > 0) ? Math.floor(connRaw) : 0;
+  var pendingRaw = (u.pending_requests_count != null)
+    ? Number(u.pending_requests_count)
+    : ((typeof state !== 'undefined' && state && state.pendingRequestsCount != null) ? Number(state.pendingRequestsCount) : 0);
+  var pendingCount = (isFinite(pendingRaw) && pendingRaw > 0) ? Math.floor(pendingRaw) : 0;
   if (peopleDescEl) {
-    peopleDescEl.textContent = connCount > 0 ? (connCount + (connCount === 1 ? ' connection' : ' connections')) : 'People who matter.';
+    if (pendingCount > 0) {
+      peopleDescEl.textContent = connCount > 0
+        ? (connCount + (connCount === 1 ? ' connection' : ' connections') + ' · ' + pendingCount + ' pending')
+        : (pendingCount === 1 ? '1 pending connection request' : pendingCount + ' pending connection requests');
+    } else {
+      peopleDescEl.textContent = connCount > 0
+        ? (connCount + (connCount === 1 ? ' connection' : ' connections'))
+        : 'People who matter.';
+    }
   }
   if (commDescEl) {
     var rawJc = (typeof u.joined_communities_count === 'number')
@@ -11292,40 +11305,125 @@ async function loadYouJournalThumbnails() {
   if (!memories || memories.length === 0) {
     var myMoments = state.myMoments || [];
     if (myMoments.length === 0) {
-      strip.innerHTML = '<div class="py-2 text-[10px] text-zinc-500 font-mono-meta tracking-wider">NO MEMORIES RECORDED YET</div>';
+      var countEmptyEl = document.getElementById('youJournalCountLabel');
+      if (countEmptyEl) {
+        countEmptyEl.textContent = '';
+        countEmptyEl.style.display = 'none';
+      }
+      strip.innerHTML =
+        '<div class="you-journal-empty py-2 flex items-center justify-between gap-2 text-[10px] text-zinc-500 font-mono-meta tracking-wider">' +
+          '<span>NO MEMORIES RECORDED YET</span>' +
+          '<button type="button" onclick="if(typeof openCameraStudio===\'function\') openCameraStudio();" class="px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 font-bold cursor-pointer">CAPTURE</button>' +
+        '</div>';
       return;
     }
     memories = myMoments;
   }
 
-  // Display up to 4 thumbnails
-  var displayList = memories.slice(0, 4);
-  var remaining = memories.length - 4;
+  var countEl = document.getElementById('youJournalCountLabel');
+  if (countEl) {
+    countEl.textContent = memories.length + (memories.length === 1 ? ' moment' : ' moments');
+    countEl.style.display = 'inline';
+  }
+
+  // Up to 5 tiles fit the 5-column strip cleanly without clipping (+N tile when > 5).
+  var showOverflowTile = memories.length > 5;
+  var displayList = showOverflowTile ? memories.slice(0, 4) : memories.slice(0, 5);
+  var remaining = showOverflowTile ? (memories.length - 4) : 0;
 
   displayList.forEach(function(m) {
-    var thumb = document.createElement('div');
-    thumb.className = 'w-14 h-14 rounded-xl bg-neutral-900 border border-neutral-800 overflow-hidden flex-shrink-0 cursor-pointer active:scale-95 transition';
-    var imgUrl = m.mediaUrl || m.main_img || m.media_url || m.mainImg || '';
-    if (imgUrl) {
-      thumb.innerHTML = '<img src="' + escapeHtml(imgUrl) + '" class="w-full h-full object-cover" alt="Memory preview">';
-    } else {
-      thumb.innerHTML = '<div class="w-full h-full bg-neutral-900 flex items-center justify-center text-amber-500/80 text-xs font-mono-meta">✦</div>';
-    }
+    var thumb = document.createElement('button');
+    thumb.type = 'button';
+    thumb.className = 'you-journal-tile';
+    var imgUrl = _safeYouMediaUrl(m.mediaUrl || m.main_img || m.media_url || m.mainImg || '');
+    var pipUrl = _safeYouMediaUrl(m.pipUrl || m.pip_img || m.pipImg || '');
+    thumb.innerHTML = _buildYouMomentMediaHtml(imgUrl, pipUrl, 'Memory preview', { isThumb: true });
     thumb.onclick = function() {
-      openMemoryArchive();
+      if (typeof openMomentDetail === 'function') {
+        openMomentDetail(m);
+      } else if (typeof openMemoryArchive === 'function') {
+        openMemoryArchive();
+      }
     };
     strip.appendChild(thumb);
   });
 
   if (remaining > 0) {
-    var plusDiv = document.createElement('div');
-    plusDiv.className = 'w-14 h-14 rounded-xl bg-neutral-900/90 border border-neutral-800 flex items-center justify-center flex-shrink-0 text-amber-400 font-bold text-xs cursor-pointer active:scale-95 transition';
-    plusDiv.textContent = '+' + remaining;
-    plusDiv.onclick = function() {
+    var plusBtn = document.createElement('button');
+    plusBtn.type = 'button';
+    plusBtn.className = 'you-journal-tile you-journal-tile-more text-amber-400 font-bold text-xs';
+    plusBtn.setAttribute('aria-label', 'Open ' + remaining + ' more journal moments');
+    plusBtn.textContent = '+' + remaining;
+    plusBtn.onclick = function() {
       openMemoryArchive();
     };
-    strip.appendChild(plusDiv);
+    strip.appendChild(plusBtn);
   }
+}
+
+function _safeYouMediaUrl(raw) {
+  if (!raw) return '';
+  var s = String(raw).trim();
+  if (!s) return '';
+  if (/^\s*(?:javascript|vbscript|data\s*:\s*text\/html):/i.test(s)) return '';
+  return s;
+}
+
+function _buildYouMomentMediaHtml(mainUrl, pipUrl, altText, opts) {
+  var isThumb = !!(opts && opts.isThumb);
+  var mainClass = isThumb
+    ? 'w-full h-full object-cover'
+    : 'you-moment-main';
+  var pipClass = isThumb ? 'you-journal-pip' : 'you-moment-pip';
+  var fallbackIcon = '<svg width="' + (isThumb ? '16' : '22') + '" height="' + (isThumb ? '16' : '22') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"></path><circle cx="12" cy="13" r="3"></circle></svg>';
+  var fallbackLabel = isThumb ? '' : '<span class="text-[10px] text-zinc-400 font-medium">Moment photo</span>';
+
+  var fallbackMarkup =
+    '<div class="you-moment-fallback" data-moment-fallback="1"' + (mainUrl ? ' style="display:none;"' : '') + '>' +
+      fallbackIcon +
+      fallbackLabel +
+    '</div>';
+
+  var imgMarkup = mainUrl
+    ? '<img src="' + escapeHtml(mainUrl) + '" class="' + mainClass + '" alt="' + escapeHtml(altText || 'Moment') + '" loading="lazy" decoding="async" onerror="this.onerror=null;this.style.display=\'none\';var fb=this.nextElementSibling;if(fb&&fb.getAttribute(\'data-moment-fallback\')===\'1\'){fb.style.display=\'flex\';}">' +
+      fallbackMarkup
+    : fallbackMarkup;
+
+  var pipMarkup = pipUrl
+    ? '<img src="' + escapeHtml(pipUrl) + '" class="' + pipClass + '" alt="" loading="lazy" decoding="async" onerror="this.onerror=null;this.style.display=\'none\';">'
+    : '';
+
+  return imgMarkup + pipMarkup;
+}
+
+function _resolveYouMomentTime(m) {
+  var rawCreated = m && (m.created_at || m.createdAt);
+  if (rawCreated && typeof formatTimeAgoClean === 'function') {
+    return String(formatTimeAgoClean(rawCreated) || 'RECENT').toUpperCase();
+  }
+  var fallback = String((m && (m.timeAgo || m.time_ago)) || 'RECENT').trim().toUpperCase();
+  return fallback.replace(/^1\s+DAYS\s+AGO$/, '1 DAY AGO');
+}
+
+function _resolveYouMomentLocation(m) {
+  var cleaner = (typeof cleanProfileText === 'function')
+    ? cleanProfileText
+    : function(v) { return String(v || '').trim(); };
+  function stripQuadPrefix(val) {
+    var s = cleaner(val);
+    if (!s) return '';
+    var stripped = s.replace(/^Near Quad\s*[·.\-]\s*/i, '').trim();
+    return stripped || s;
+  }
+  var serverLabel = cleaner(m && m.location_label);
+  if (serverLabel) return serverLabel;
+  var cityLabel = stripQuadPrefix(m && (m.locationCity || m.location_city));
+  if (cityLabel) return cityLabel;
+  var campusLabel = stripQuadPrefix(m && m.campus);
+  if (campusLabel) return campusLabel;
+  var cu = (typeof state !== 'undefined' && state) ? state.currentUser : null;
+  var userFallback = stripQuadPrefix(cu && (cu.location_city || cu.city || cu.campus));
+  return userFallback || 'Moment';
 }
 window.loadYouJournalThumbnails = loadYouJournalThumbnails;
 
@@ -11704,13 +11802,11 @@ function renderMomentsHorizontal(moments, container) {
       var card = document.createElement('div');
       card.className = 'w-28 h-36 flex-shrink-0 bg-zinc-950 border border-zinc-800/80 rounded-2xl overflow-hidden relative shadow-lg group cursor-pointer active:scale-95 transition-all select-none';
 
-      var timeAgoText = escapeHtml(m.timeAgo || m.time_ago || (m.created_at ? formatTimeAgoClean(m.created_at) : 'RECENT')).toUpperCase();
-      var locText = escapeHtml((m.campus || m.community_name || m.location_city || 'KINDID')).toUpperCase();
-      var imgSrc = escapeHtml(m.mediaUrl || m.mainImg || m.main_img || '');
-
-      var imgHtml = imgSrc
-        ? '<img src="' + imgSrc + '" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300">'
-        : '<div class="w-full h-full bg-zinc-900 flex items-center justify-center text-zinc-700 font-mono-tag text-xs">MOMENT</div>';
+      var timeAgoText = escapeHtml(_resolveYouMomentTime(m));
+      var locText = escapeHtml(_resolveYouMomentLocation(m).toUpperCase());
+      var imgSrc = _safeYouMediaUrl(m.mediaUrl || m.mainImg || m.main_img || '');
+      var pipSrc = _safeYouMediaUrl(m.pipUrl || m.pipImg || m.pip_img || '');
+      var imgHtml = _buildYouMomentMediaHtml(imgSrc, pipSrc, locText, { isThumb: true });
 
       card.innerHTML =
         imgHtml +
@@ -11739,25 +11835,24 @@ function renderMomentsGrid(moments, grid) {
   grid.innerHTML = '';
   if (!moments || moments.length === 0) {
     grid.innerHTML =
-      '<div class="py-8 text-center text-[10px] text-zinc-500 font-mono-meta tracking-wider w-full flex-shrink-0">' +
-        'NO MOMENTS CAPTURED YET' +
+      '<div class="w-full py-6 px-4 rounded-[14px] border border-neutral-800/80 bg-[#121215] text-center space-y-2 flex-shrink-0">' +
+        '<div class="text-[10px] text-zinc-400 font-mono-meta tracking-wider">NO MOMENTS CAPTURED YET</div>' +
+        '<button type="button" onclick="if(typeof openCameraStudio===\'function\') openCameraStudio();" class="px-3 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] font-bold text-amber-300 tracking-wider uppercase cursor-pointer">Capture your first moment</button>' +
       '</div>';
     return;
   }
 
   moments.slice(0, 10).forEach(function(m) {
     var article = document.createElement('article');
-    article.className = 'relative h-[170px] w-[165px] flex-shrink-0 rounded-[14px] overflow-hidden border border-neutral-800/80 group cursor-pointer active:scale-95 transition';
-    var imgUrl = escapeHtml(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '');
-    var locStr = escapeHtml(m.campus || m.location_city || (state.currentUser ? state.currentUser.campus : '') || 'Campus');
-    var timeStr = escapeHtml((m.timeAgo || m.time_ago || (m.created_at ? formatTimeAgoClean(m.created_at) : 'RECENT'))).toUpperCase();
-
-    var imgHtml = imgUrl
-      ? '<img src="' + imgUrl + '" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" alt="' + locStr + '">'
-      : '<div class="w-full h-full bg-neutral-900 flex items-center justify-center text-zinc-700 font-mono-meta text-xs">MOMENT</div>';
+    article.className = 'you-moment-card group';
+    var imgUrl = _safeYouMediaUrl(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '');
+    var pipUrl = _safeYouMediaUrl(m.pip_img || m.pipUrl || m.pip_url || m.pipImg || '');
+    var locStr = escapeHtml(_resolveYouMomentLocation(m));
+    var timeStr = escapeHtml(_resolveYouMomentTime(m));
+    var mediaHtml = _buildYouMomentMediaHtml(imgUrl, pipUrl, locStr, { isThumb: false });
 
     article.innerHTML =
-      imgHtml +
+      mediaHtml +
       '<div class="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent pointer-events-none" aria-hidden="true"></div>' +
       '<div class="absolute bottom-2.5 left-2.5 right-2.5 pointer-events-none">' +
         '<p class="text-[9px] font-extrabold text-amber-400 tracking-wider uppercase">' + timeStr + '</p>' +
@@ -12855,6 +12950,40 @@ window.openSettings = function() {
 window.closeSettings = function() {
     switchScreenView('you');
 };
+
+function shareUserProfile() {
+    var u = (typeof state !== 'undefined' && state && state.currentUser) ? state.currentUser : {};
+    var rawHandle = String(u.username || u.handle || '').trim().replace(/^@+/, '');
+    var handleTag = rawHandle ? '@' + rawHandle.toLowerCase() : 'Kindid';
+    var shareUrl = (typeof window !== 'undefined' && window.location && window.location.origin && /^https?:/i.test(window.location.origin))
+        ? window.location.origin
+        : 'https://kindid.in';
+    var shareText = 'Find me on Kindid (' + handleTag + ') — ' + shareUrl;
+    var copyFallback = function() {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(shareText).then(function() {
+                showToast('Profile info copied (' + handleTag + ')');
+            }).catch(function() {
+                showToast(shareText);
+            });
+        } else {
+            showToast(shareText);
+        }
+    };
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        navigator.share({
+            title: 'Kindid Profile (' + handleTag + ')',
+            text: 'Find me on Kindid (' + handleTag + ')',
+            url: shareUrl
+        }).catch(function(err) {
+            if (err && err.name === 'AbortError') return;
+            copyFallback();
+        });
+        return;
+    }
+    copyFallback();
+}
+window.shareUserProfile = shareUserProfile;
 
 
 // =====================================================================
@@ -15704,12 +15833,19 @@ function updatePendingRequestsUI(count, reqs) {
 
   var peopleDesc = document.getElementById('youWorldPeopleDesc');
   if (peopleDesc) {
+    var cu = (typeof state !== 'undefined' && state) ? state.currentUser : null;
+    var connRaw = (cu && cu.connections_count != null) ? Number(cu.connections_count) : 0;
+    var connNum = (isFinite(connRaw) && connRaw > 0) ? Math.floor(connRaw) : 0;
     if (c > 0) {
-      peopleDesc.textContent = c === 1 ? '1 pending connection request' : c + ' pending connection requests';
+      peopleDesc.textContent = connNum > 0
+        ? (connNum + (connNum === 1 ? ' connection' : ' connections') + ' · ' + c + ' pending')
+        : (c === 1 ? '1 pending connection request' : c + ' pending connection requests');
       peopleDesc.classList.add('text-amber-400');
       peopleDesc.classList.remove('text-gray-400');
     } else {
-      peopleDesc.textContent = 'People who matter.';
+      peopleDesc.textContent = connNum > 0
+        ? (connNum + (connNum === 1 ? ' connection' : ' connections'))
+        : 'People who matter.';
       peopleDesc.classList.remove('text-amber-400');
       peopleDesc.classList.add('text-gray-400');
     }
