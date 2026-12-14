@@ -1105,14 +1105,17 @@ function renderGlobalCards(moments, container) {
     card.className = 'bg-zinc-950 border border-zinc-800/80 rounded-2xl p-3.5 flex flex-col gap-3.5 shadow-2xl relative kandid-card';
     card.dataset.postId = m.id;
 
-    var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'hana_k');
-    var city = escapeHtml((m.location_city || m.campus || 'GLOBAL').toUpperCase());
+    var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'member');
+    var city = escapeHtml((m.location_city || m.campus || 'AROUND YOU').toUpperCase());
     // Precise coordinates are never rendered: the API only exposes a coarse
     // city-level label (and, for Nearby, a distance bucket).
     var locBanner = m.location_label ? escapeHtml(m.location_label) : city;
     var commTarget = m.community_name || m.primary_community_name || m.primary_community_id || (m.campus ? m.campus.replace(/^Near\s+/i, '') : '');
     var timeAgo = escapeHtml((m.timeAgo || m.time_ago || '18 MIN AGO').toUpperCase());
-    var captionText = escapeHtml(m.caption || 'Real moment across global coordinates.');
+    var rawGlobalCaption = String(m.caption || '').trim();
+    var captionHtml = rawGlobalCaption
+      ? '<p class="text-xs text-zinc-200 font-normal leading-relaxed">"' + escapeHtml(rawGlobalCaption) + '"</p>'
+      : '';
     var iso = escapeHtml(m.exif_iso || 'ISO 400');
     var shutter = escapeHtml(m.exif_shutter || '1/250S');
 
@@ -1123,9 +1126,9 @@ function renderGlobalCards(moments, container) {
     var reactionPillsHtml = '';
     for (var emoji in realmojis) {
       if (realmojis[emoji] > 0) {
-        reactionPillsHtml += '<button class="realmoji-btn inline-flex items-center gap-1 px-2 py-0.5 bg-zinc-900 border border-zinc-800 rounded-md text-[9px] font-mono-tag active:scale-95 transition-transform cursor-pointer" data-emoji="' + escapeHtml(emoji) + '">' +
+        reactionPillsHtml += '<button class="realmoji-btn inline-flex items-center gap-1 px-2 py-0.5 bg-zinc-900 border border-zinc-800 rounded-md text-[10px] font-mono-tag active:scale-95 transition-transform cursor-pointer" data-emoji="' + escapeHtml(emoji) + '">' +
           '<span>' + escapeHtml(emoji) + '</span>' +
-          '<span class="emoji-count-num text-[8px] font-bold text-zinc-300">' + realmojis[emoji] + '</span>' +
+          '<span class="emoji-count-num text-[9px] font-bold text-zinc-300">' + realmojis[emoji] + '</span>' +
         '</button>';
       }
     }
@@ -1135,7 +1138,7 @@ function renderGlobalCards(moments, container) {
 
     card.innerHTML =
       '<div class="w-full aspect-[4/5] bg-black rounded-xl relative overflow-hidden border border-zinc-800 shadow-inner group select-none moment-viewport-stage cursor-pointer">' +
-        '<img src="' + escapeHtml(mainImgSrc) + '" class="w-full h-full object-cover main-stage-img" alt="Global Moment">' +
+        '<img src="' + escapeHtml(mainImgSrc) + '" class="w-full h-full object-cover main-stage-img" alt="Moment photo">' +
         '<div class="sub-camera-pip absolute top-3 left-3 w-20 h-28 rounded-lg overflow-hidden border-2 border-white/20 shadow-2xl bg-black cursor-pointer z-10 active:scale-95 transition-transform" title="Tap to Swap Optics">' +
           '<img src="' + escapeHtml(pipImgSrc) + '" class="w-full h-full object-cover pip-sub-img" alt="Selfie Photo">' +
           '<div class="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 bg-black/70 backdrop-blur-md text-[9px] text-zinc-200 font-bold font-mono-tag rounded-md tracking-wider border border-white/10">ME • 50mm</div>' +
@@ -1151,9 +1154,7 @@ function renderGlobalCards(moments, container) {
           '<span class="text-amber-400">' + timeAgo + '</span>' +
         '</div>' +
 
-        '<p class="text-xs text-zinc-200 font-normal leading-relaxed">' +
-          '"' + captionText + '"' +
-        '</p>' +
+        captionHtml +
 
         '<div class="flex justify-between items-center pt-1 border-t border-zinc-900 font-mono-tag">' +
           '<div class="flex items-center gap-2">' +
@@ -1168,7 +1169,7 @@ function renderGlobalCards(moments, container) {
             '<div class="reaction-badge-group flex items-center gap-1">' +
               reactionPillsHtml +
             '</div>' +
-            '<button class="px-3 py-1 bg-zinc-900 hover:bg-zinc-800 transition-all text-[9px] font-semibold text-zinc-300 rounded-lg border border-zinc-800 cursor-pointer react-trigger-btn active:scale-95 flex items-center gap-1">' +
+            '<button class="px-3 py-1 bg-zinc-900 hover:bg-zinc-800 transition-all text-[10px] font-semibold text-zinc-300 rounded-lg border border-zinc-800 cursor-pointer react-trigger-btn active:scale-95 flex items-center gap-1">' +
               '<span>✦ React</span>' +
             '</button>' +
           '</div>' +
@@ -1957,25 +1958,27 @@ function renderCommunityCards(moments, container, mode) {
     var authorHandle = escapeHtml(m.author_handle || m.user_handle || 'member');
     var timeAgo = escapeHtml(m.created_at ? formatTimeAgoClean(m.created_at) : (m.timeAgo || m.time_ago || 'JUST NOW').toUpperCase());
     var rawCaption = (m.caption || '').trim();
-    var captionText = escapeHtml(rawCaption || 'Unfiltered moment.');
+    var seqCaptionHtml = rawCaption
+      ? '<p class="text-[10px] font-medium text-white/95 leading-tight line-clamp-1">"' + escapeHtml(rawCaption) + '"</p>'
+      : '';
     var locName;
     if (m.location_label) {
       // Server-authored, privacy-safe label (city + distance bucket, or
       // "Same city" for the labelled fallback). Used verbatim.
       locName = escapeHtml(m.location_label);
     } else {
-      var rawLoc = m.location_city || m.campus || 'Near Quad';
+      var rawLoc = m.location_city || m.campus || 'Around You';
       if (rawLoc.toUpperCase() === 'INDEPENDENT CREATOR / CITY') {
         rawLoc = m.location_city || 'Around You';
       }
       locName = escapeHtml(rawLoc);
-      if (!locName.toLowerCase().startsWith('near ')) locName = 'Near ' + locName;
+      if (rawLoc !== 'Around You' && !locName.toLowerCase().startsWith('near ')) locName = 'Near ' + locName;
     }
     var commTarget = m.community_name || m.primary_community_name || m.primary_community_id || (m.campus ? m.campus.replace(/^Near\s+/i, '') : '');
 
-    // Deduplicated lowercase location / community context ("near quad · independent creator / city")
+    // Deduplicated location / community context
     var rawSpot = (m.location_city || m.context_location || '').trim();
-    if (rawSpot && !/^near\s+/i.test(rawSpot)) rawSpot = 'Near ' + rawSpot;
+    if (rawSpot && !/^near\s+/i.test(rawSpot) && !/^around you$/i.test(rawSpot)) rawSpot = 'Near ' + rawSpot;
     var rawCommLabel = (
       m.community_name ||
       m.primary_community_name ||
@@ -1995,7 +1998,7 @@ function renderCommunityCards(moments, container, mode) {
     } else if (rawCommLabel) {
       metaLabel = rawCommLabel;
     } else {
-      metaLabel = 'Near Quad';
+      metaLabel = 'Around You';
     }
 
     var avatarLetterSeq = escapeHtml((m.author_name || authorHandle).substring(0, 2).toUpperCase());
@@ -2068,11 +2071,11 @@ function renderCommunityCards(moments, container, mode) {
         if (!state.currentUser || state.currentUser.id !== m.user_id) {
           var isAttended = Boolean(m.is_attended || m.user_attended || (state.attendedMoments && state.attendedMoments.has(m.id)));
           if (isAttended) {
-            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 text-[9px] font-semibold tracking-tight cursor-pointer active:scale-95 transition select-none whitespace-nowrap shadow-sm" data-moment-id="' + postIdHtml + '" data-cluster-id="' + jsAttr(m.cluster_id || '') + '" data-variant="stream" data-attended="1" aria-pressed="true" title="You marked: was there">' +
+            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 text-[10px] font-semibold tracking-tight cursor-pointer active:scale-95 transition select-none whitespace-nowrap shadow-sm" data-moment-id="' + postIdHtml + '" data-cluster-id="' + jsAttr(m.cluster_id || '') + '" data-variant="stream" data-attended="1" aria-pressed="true" title="You marked: was there">' +
               '<span class="font-bold">✓</span> <span>was there</span>' +
             '</button>';
           } else {
-            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center h-6 px-2.5 rounded-full bg-zinc-900/60 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 hover:text-white text-[9px] font-semibold tracking-tight cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm" data-moment-id="' + postIdHtml + '" data-cluster-id="' + jsAttr(m.cluster_id || '') + '" data-variant="stream" aria-pressed="false" title="Self-assert contextual attendance">' +
+            iWasThereHtml = '<button type="button" onclick="event.stopPropagation(); handleIWasThereClick(\'' + postIdAttr + '\')" class="i-was-there-btn inline-flex items-center justify-center h-6 px-2.5 rounded-full bg-zinc-900/60 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 hover:text-white text-[10px] font-semibold tracking-tight cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm" data-moment-id="' + postIdHtml + '" data-cluster-id="' + jsAttr(m.cluster_id || '') + '" data-variant="stream" aria-pressed="false" title="Self-assert contextual attendance">' +
               '<span>was there</span>' +
             '</button>';
           }
@@ -2087,7 +2090,7 @@ function renderCommunityCards(moments, container, mode) {
           '<img class="w-full h-full object-cover main-stage-img" src="' + escapeHtml(mainImgSrc) + '" alt="" onerror="this.style.opacity=\'0\';">' +
           '<div class="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-black/35 pointer-events-none"></div>' +
           '<div class="absolute top-2 right-2 z-10 flex items-center gap-1">' +
-            '<span class="font-mono-tag text-[7.5px] text-white/90 bg-black/50 backdrop-blur-md px-1.5 py-0.5 rounded-full border border-white/10 moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || m.createdAt || '') + '">' +
+            '<span class="font-mono-tag text-[9px] text-white/90 bg-black/50 backdrop-blur-md px-1.5 py-0.5 rounded-full border border-white/10 moment-live-timestamp" data-created-at="' + escapeHtml(m.created_at || m.createdAt || '') + '">' +
               timeAgo +
             '</span>' +
           '</div>' +
@@ -2098,19 +2101,19 @@ function renderCommunityCards(moments, container, mode) {
             '<div class="flex items-center gap-1 flex-wrap">' +
               (commTarget
                 ? '<button type="button" onclick="event.stopPropagation(); openCampusPage(\'' + jsAttr(commTarget) + '\')" class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md location-chip bg-black/50 backdrop-blur-md border border-white/10 hover:border-amber-500/40 transition cursor-pointer text-left active:scale-95" title="Open Community Page">' +
-                    '<span class="text-amber-400 text-[8px]">⌖</span>' +
-                    '<span class="text-[8px] text-zinc-200 hover:text-amber-300 font-medium font-mono-tag truncate max-w-[105px]">' + locName + '</span>' +
+                    '<span class="text-amber-400 text-[9px]">⌖</span>' +
+                    '<span class="text-[9px] text-zinc-200 hover:text-amber-300 font-medium font-mono-tag truncate max-w-[105px]">' + locName + '</span>' +
                   '</button>'
                 : '<div class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md location-chip bg-black/50 backdrop-blur-md border border-white/10">' +
-                    '<span class="text-amber-400 text-[8px]">⌖</span>' +
-                    '<span class="text-[8px] text-zinc-200 font-medium truncate max-w-[105px]">' + locName + '</span>' +
+                    '<span class="text-amber-400 text-[9px]">⌖</span>' +
+                    '<span class="text-[9px] text-zinc-200 font-medium truncate max-w-[105px]">' + locName + '</span>' +
                   '</div>') +
             '</div>' +
-            '<p class="text-[9.5px] font-medium text-white/95 leading-tight line-clamp-1">"' + captionText + '"</p>' +
+            seqCaptionHtml +
             '<div class="flex items-center justify-between pt-1 border-t border-white/10">' +
               '<div class="flex items-center gap-1 min-w-0">' +
-                '<div class="w-4 h-4 rounded-full bg-zinc-900 border border-white/20 flex items-center justify-center text-[6px] font-bold text-amber-400 font-mono-tag shrink-0">' + avatarLetterSeq + '</div>' +
-                '<span class="text-[8.5px] font-semibold text-white/90 font-mono-tag truncate max-w-[80px]">@' + authorHandle + '</span>' +
+                '<div class="w-4 h-4 rounded-full bg-zinc-900 border border-white/20 flex items-center justify-center text-[7px] font-bold text-amber-400 font-mono-tag shrink-0">' + avatarLetterSeq + '</div>' +
+                '<span class="text-[9px] font-semibold text-white/90 font-mono-tag truncate max-w-[80px]">@' + authorHandle + '</span>' +
               '</div>' +
               '<button onclick="openMomentMenu(\'' + postIdAttr + '\')" class="text-zinc-400 hover:text-white text-[10px] cursor-pointer px-0.5" aria-label="More">···</button>' +
             '</div>' +
@@ -2119,7 +2122,7 @@ function renderCommunityCards(moments, container, mode) {
         '<div class="space-y-1 px-0.5">' +
           '<div class="flex items-center justify-between gap-1">' +
             (iWasThereHtml || '<span></span>') +
-            '<button onclick="openReactions(\'' + postIdAttr + '\')" class="px-2 py-0.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white text-[7.5px] font-mono-tag flex items-center gap-1 cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm">' +
+            '<button onclick="openReactions(\'' + postIdAttr + '\')" class="px-2 py-0.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white text-[9px] font-mono-tag flex items-center gap-1 cursor-pointer active:scale-95 transition whitespace-nowrap shadow-sm">' +
               '<span class="text-amber-400">✦</span> React' +
             '</button>' +
           '</div>' +
@@ -9084,11 +9087,12 @@ async function setupReviewContextUI() {
   var locEl = document.getElementById('reviewApproxLocation');
   var listEl = document.getElementById('reviewCommunityOptionsList');
 
+  var userFallbackLoc = (state.currentUser && (state.currentUser.location_city || state.currentUser.city || state.currentUser.campus)) || '';
   var approxLocName = state.currentGeoApprox ?
     (state.currentGeoApprox.startsWith('Near ') ? state.currentGeoApprox : ('Near ' + state.currentGeoApprox)) :
-    (state.currentUser ? ('Near Quad · ' + (state.currentUser.campus || 'Supaul')) : 'Near Quad · Supaul');
+    (userFallbackLoc ? (userFallbackLoc.startsWith('Near ') ? userFallbackLoc : ('Near ' + userFallbackLoc)) : '');
 
-  if (locEl) locEl.textContent = '⌖ ' + approxLocName;
+  if (locEl) locEl.textContent = approxLocName ? ('⌖ ' + approxLocName) : '⌖ Around you';
 
   if (!listEl) return;
 
@@ -9310,11 +9314,12 @@ async function publishCapturedMoment() {
   var geoUnavailable = false;
 
   try {
-    showToast('Publishing your unfiltered moment... 🚀');
+    showToast('Sharing your Moment...');
 
+    var userFallbackLoc = (state.currentUser && (state.currentUser.location_city || state.currentUser.city || state.currentUser.campus)) || '';
     var approxLocName = state.currentGeoApprox ?
       (state.currentGeoApprox.startsWith('Near ') ? state.currentGeoApprox : ('Near ' + state.currentGeoApprox)) :
-      (state.currentUser ? ('Near Quad · ' + (state.currentUser.campus || 'Supaul')) : 'Near Quad · Supaul');
+      (userFallbackLoc ? (userFallbackLoc.startsWith('Near ') ? userFallbackLoc : ('Near ' + userFallbackLoc)) : '');
 
     // Ensure the existing 3.0s ambient recording (started at shutter, running in the
     // background) is attached before building the payload. Publish is the ONLY place
@@ -9836,7 +9841,7 @@ function openSearchActivitySheet(node) {
   var actionBtn = document.getElementById('activity-sheet-action-btn');
   var footerStatus = document.getElementById('radar-footer-status');
 
-  if (title) title.textContent = (node.label || 'CAMPUS').toUpperCase();
+  if (title) title.textContent = (node.label || 'AROUND YOU').toUpperCase();
   if (subtitle) {
     var typeName = node.type === 'campus' ? 'Campus' : (node.type === 'place' ? 'Place' : 'Community');
     var count = node.post_count || 1;
@@ -13174,26 +13179,26 @@ window.switchScreen = function(screenId) {
         var handle = (state.currentUser && state.currentUser.handle) ? state.currentUser.handle : (usernameInput ? usernameInput.value.trim().replace('@', '') : 'you');
         var inviteDisplay = document.getElementById('inviteLinkDisplay');
         if (inviteDisplay) {
-            inviteDisplay.textContent = 'kindid.network/invite/@' + (handle || 'you');
+            inviteDisplay.textContent = 'kindid.in/invite/@' + (handle || 'you');
         }
     }
 };
 
 const aboutText = `
-    <p class="italic text-amber-400 font-mono-tag">Kindid 2.0 — Unfiltered Social Network</p>
-    <p>Kindid is designed around real life, authentic dual-camera moments, real campus & place communities, and genuine connection.</p>
+    <p class="italic text-amber-400 font-mono-tag">Kindid 2.0 — Authentic Social Network</p>
+    <p>Kindid is built around real life, dual-camera moments, local &amp; shared communities, and genuine connection.</p>
     <h4 class="font-bold text-white uppercase font-mono-tag pt-2">Our Core Principles</h4>
     <p>• <strong>Zero Vanity Metrics:</strong> No follower counts, no public like counts, no popularity rankings.</p>
-    <p>• <strong>Authentic Moments:</strong> Unfiltered dual-camera photo captures with 3-second ambient audio.</p>
-    <p>• <strong>Community Belonging:</strong> Campus, Place, and Interest hubs where members connect for free.</p>
-    <p>• <strong>Fair Creator Value:</strong> Community creators shape real-world connections on campus.</p>
-    <p class="pt-2 text-zinc-400">Operated by SolvarionX with pride.</p>
+    <p>• <strong>Authentic Moments:</strong> Live dual-camera captures paired with 3-second ambient audio.</p>
+    <p>• <strong>Community Belonging:</strong> Local, place, and shared-interest communities where members connect freely.</p>
+    <p>• <strong>Fair Creator Value:</strong> Community hosts help shape real-world connections.</p>
+    <p class="pt-2 text-zinc-400">Operated by SolvarionX.</p>
 `;
 
 const guidelinesText = `
-    <p class="italic text-zinc-400">Community Safety & Respect Standards</p>
-    <h4 class="font-bold text-white uppercase font-mono-tag pt-2">1. Be Real & Authentic</h4>
-    <p>Capture ordinary, uncurated moments from your day. No staged, misleading, or stolen media.</p>
+    <p class="italic text-zinc-400">Community Safety &amp; Respect Standards</p>
+    <h4 class="font-bold text-white uppercase font-mono-tag pt-2">1. Real &amp; Unstaged</h4>
+    <p>Share genuine moments from your day. No staged, misleading, or stolen media.</p>
     <h4 class="font-bold text-white uppercase font-mono-tag pt-2">2. Respect Consent & Privacy</h4>
     <p>Do not capture or share moments of people who requested privacy. Never publish private coordinates or dox anyone.</p>
     <h4 class="font-bold text-white uppercase font-mono-tag pt-2">3. Zero Tolerance For Harassment</h4>
@@ -14343,7 +14348,7 @@ window.submitFinalOnboarding = async function() {
 window.copyInviteLink = function() {
     var usernameInput = document.getElementById('final-username');
     var handle = (state.currentUser && state.currentUser.handle) ? state.currentUser.handle : (usernameInput ? usernameInput.value.trim().replace('@', '') : 'you');
-    var link = 'https://kindid.network/invite/@' + (handle || 'you');
+    var link = 'https://kindid.in/invite/@' + (handle || 'you');
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(link).then(function() {
@@ -15267,7 +15272,7 @@ function openCommunityGuidelinesModal() {
   if (typeof openLegalModal === 'function') {
     openLegalModal('guidelines');
   } else {
-    showToast('Kindid Community Guidelines: Be Real, Respect Privacy.');
+    showToast('Kindid Community Guidelines: Keep it real, respect privacy.');
   }
 }
 window.openCommunityGuidelinesModal = openCommunityGuidelinesModal;
@@ -20623,9 +20628,9 @@ window.dismissDailyAlert = dismissDailyAlert;
 // FEATURE 4: 1-TAP CAMPUS INVITE ENGINE (+100 XP)
 // =====================================================================
 function shareCampusInvite() {
-  var handle = state.currentUser ? state.currentUser.handle : 'student';
-  var inviteUrl = 'https://kindid.network/invite/@' + handle.replace('@', '');
-  var text = 'Join me on Kindid! Raw, unedited moments with 3-second ambient audio from our campus: ' + inviteUrl;
+  var handle = state.currentUser ? state.currentUser.handle : 'member';
+  var inviteUrl = 'https://kindid.in/invite/@' + handle.replace('@', '');
+  var text = 'Join me on Kindid — real dual-camera moments and 3-second ambient audio: ' + inviteUrl;
 
   if (navigator.share) {
     navigator.share({
@@ -20633,7 +20638,7 @@ function shareCampusInvite() {
       text: text,
       url: inviteUrl
     }).then(function() {
-      showToast('Invite shared! +100 XP Earned 🚀');
+      showToast('Invite shared · +100 XP');
     }).catch(function() {
       copyInviteToClipboard(inviteUrl);
     });
@@ -20645,7 +20650,7 @@ window.shareCampusInvite = shareCampusInvite;
 
 function copyInviteToClipboard(text) {
   navigator.clipboard.writeText(text).then(function() {
-    showToast('Invite link copied! Share on WhatsApp/Insta +100 XP 📋');
+    showToast('Invite link copied · +100 XP');
   }).catch(function() {
     showToast('Invite link: ' + text);
   });
@@ -20956,7 +20961,7 @@ function _applyIWasThereBtnAttended(btn, momentId, clusterId) {
     btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-0.5 px-2 py-0.5 text-[7.5px] rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 font-mono-tag font-semibold tracking-wider uppercase cursor-pointer active:scale-95 transition select-none whitespace-nowrap';
   } else {
     btn.innerHTML = '<span class="font-bold">✓</span> <span>was there</span>';
-    btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 text-[9px] font-semibold tracking-tight cursor-pointer active:scale-95 transition select-none whitespace-nowrap shadow-sm';
+    btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 hover:text-amber-300 text-[10px] font-semibold tracking-tight cursor-pointer active:scale-95 transition select-none whitespace-nowrap shadow-sm';
   }
   if (btn.dataset) {
     btn.dataset.attended = '1';
@@ -21060,7 +21065,7 @@ async function handleIWasThereClick(momentId, openCaptureAfter) {
       btn.innerHTML = '<span class="font-bold">✓</span> <span>WAS THERE</span>';
     } else {
       btn.innerHTML = '<span class="font-bold">✓</span> <span>was there</span>';
-      btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 text-[9px] font-semibold tracking-tight cursor-default select-none whitespace-nowrap shadow-sm';
+      btn.className = 'i-was-there-btn inline-flex items-center justify-center gap-1 h-6 px-2.5 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 text-[10px] font-semibold tracking-tight cursor-default select-none whitespace-nowrap shadow-sm';
     }
     btn.setAttribute('disabled', 'true');
     btn.disabled = true;

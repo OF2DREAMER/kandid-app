@@ -641,7 +641,7 @@
                 <div class="absolute top-3 left-3 w-24 h-32 rounded-xl overflow-hidden border-2 border-white/40 shadow-2xl bg-black cursor-pointer active:scale-95 transition-transform group" onclick="swapReviewImages()" title="Tap to swap views">
                     <img src="" id="reviewPipImg" class="w-full h-full object-cover">
                     <div class="absolute bottom-1 inset-x-0 text-center">
-                        <span class="text-[7px] text-amber-400 font-mono-tag font-bold bg-black/80 px-1.5 py-0.5 rounded">SWAP ⇄</span>
+                        <span class="text-[9px] text-amber-400 font-mono-tag font-bold bg-black/80 px-2 py-0.5 rounded">SWAP ⇄</span>
                     </div>
                 </div>
             </div>
@@ -649,11 +649,11 @@
             <!-- Ambient Audio Preview Bar -->
             <div id="reviewAudioPreviewBox" class="bg-zinc-950 border border-zinc-800/80 rounded-xl p-3 flex items-center justify-between">
                 <div class="flex items-center gap-2">
-                    <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-                    <span class="text-[10px] text-zinc-300 font-mono-tag font-bold tracking-wide">3.0S AMBIENT AUDIO</span>
+                    <span class="text-amber-400/90 text-[11px]" aria-hidden="true">♬</span>
+                    <span class="text-[10px] text-zinc-300 font-mono-tag font-medium tracking-wide">3.0s · Ambient Sound</span>
                 </div>
-                <button type="button" onclick="playReviewAudio()" class="px-2.5 py-1 bg-amber-500/10 border border-amber-500/30 text-amber-400 rounded-lg text-[9px] font-mono-tag font-bold hover:bg-amber-500 hover:text-black transition-colors cursor-pointer">
-                    ▶ PLAY CLIP
+                <button type="button" onclick="playReviewAudio()" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 text-black font-extrabold rounded-md text-[10px] font-mono-tag transition-colors cursor-pointer shadow-sm">
+                    ▶ Play
                 </button>
             </div>
 
@@ -667,20 +667,20 @@
                 <div class="flex items-center justify-between">
                     <div class="flex items-center gap-1.5">
                         <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
-                        <span class="font-mono-tag text-[8px] text-amber-500 font-bold uppercase tracking-widest">CAPTURE CONTEXT</span>
+                        <span class="font-mono-tag text-[10px] text-amber-500 font-bold uppercase tracking-widest">CAPTURE CONTEXT</span>
                     </div>
-                    <span id="reviewApproxLocation" class="font-mono-tag text-[9px] text-zinc-400">⌖ Near Quad · Supaul</span>
+                    <span id="reviewApproxLocation" class="font-mono-tag text-[10px] text-zinc-400">⌖ Around you</span>
                 </div>
 
                 <div class="space-y-1.5" id="reviewCommunityOptionsList">
-                    <!-- Dynamically populated options: Recommended Physical/Campus context vs User Joined Interest communities -->
+                    <!-- Dynamically populated options: Personal Feed vs User Joined communities -->
                 </div>
             </div>
 
             <!-- Authenticity Reassurance Tag -->
             <div class="text-center pt-1">
-                <p class="text-[9px] text-zinc-500 font-mono-tag tracking-wider uppercase">
-                    CAPTURED AS IT HAPPENED. NO FILTERS.
+                <p class="text-[10px] text-zinc-400 font-mono-tag tracking-wide">
+                    Captured live. Dual camera + 3.0s audio.
                 </p>
             </div>
 
@@ -1011,8 +1011,8 @@
         <div id="search-activity-sheet" class="absolute bottom-[95px] left-5 right-5 bg-[#121215] border border-neutral-700/80 rounded-2xl p-4 text-white shadow-2xl z-40 hidden transition-all duration-200">
             <div class="flex justify-between items-start">
                 <div>
-                    <h4 class="text-xs font-bold text-white" id="activity-sheet-title">CAMPUS</h4>
-                    <p class="text-[10px] text-amber-400 mt-0.5" id="activity-sheet-subtitle">Campus · Recent Moments</p>
+                    <h4 class="text-xs font-bold text-white" id="activity-sheet-title">AROUND YOU</h4>
+                    <p class="text-[10px] text-amber-400 mt-0.5" id="activity-sheet-subtitle">Recent Moments nearby</p>
                 </div>
                 <button onclick="closeSearchActivitySheet()" class="text-gray-400 hover:text-white p-1 cursor-pointer" aria-label="Close sheet">
                     <i class="fa-solid fa-xmark text-xs"></i>
@@ -4488,7 +4488,7 @@
                 </div>
 
                 <div id="onboardSearchResults" class="space-y-2 max-h-48 overflow-y-auto pr-1">
-                    <p class="text-[11px] text-zinc-500 font-mono-tag text-center py-4">Search across students on campus.</p>
+                    <p class="text-[11px] text-zinc-500 font-mono-tag text-center py-4">Search people by name or @username.</p>
                 </div>
             </div>
 
@@ -4510,7 +4510,7 @@
                 </div>
                 <div class="bg-zinc-950 border border-zinc-800 rounded-2xl p-4 space-y-2 font-mono-tag text-xs">
                     <span class="text-[9px] text-zinc-500 uppercase tracking-widest block font-bold">Your invite link</span>
-                    <div id="inviteLinkDisplay" class="bg-black border border-zinc-900 rounded-xl p-3 text-amber-400 select-all text-[11px]">kindid.network/invite/@you</div>
+                    <div id="inviteLinkDisplay" class="bg-black border border-zinc-900 rounded-xl p-3 text-amber-400 select-all text-[11px]">kindid.in/invite/@you</div>
                 </div>
             </div>
             <div class="space-y-3 pb-4">
