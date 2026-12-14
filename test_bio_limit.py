@@ -47,6 +47,34 @@ class TestBioCharacterCounting(unittest.TestCase):
         self.assertEqual(server.bio_grapheme_length("कि"), 1)
         self.assertEqual(server.bio_grapheme_length("कि" * 150), 150)
 
+    def test_devanagari_conjuncts(self):
+        # A conjunct (consonant + virama + consonant) is one user-perceived
+        # character. The old counter split it, so the frontend and the backend
+        # disagreed on the same bio.
+        for conjunct in ("क्ष", "स्ते", "क्र", "द्ध", "क्‍ष"):
+            self.assertEqual(server.bio_grapheme_length(conjunct), 1, conjunct)
+        self.assertEqual(server.bio_grapheme_length("स्ते" * 150), 150)
+
+    def test_keycap_and_tag_flag(self):
+        self.assertEqual(server.bio_grapheme_length("1️⃣"), 1)
+        self.assertEqual(server.bio_grapheme_length("🏴󠁧󠁢󠁳󠁣󠁴󠁿"), 1)
+
+    def test_independent_scripts(self):
+        # Korean jamo combine, Thai and Arabic marks attach to their base.
+        self.assertEqual(server.bio_grapheme_length("각"), 1)
+        self.assertEqual(server.bio_grapheme_length("가"), 1)
+        self.assertEqual(server.bio_grapheme_length("e\u0301"), 1)
+        self.assertGreater(server.bio_grapheme_length("ภาษาไทย"), 1)
+        self.assertGreater(server.bio_grapheme_length("مَرْحَبًا"), 1)
+
+    def test_uses_unicode_segmentation_not_the_fallback(self):
+        # The browser counts with Intl.Segmenter (UAX #29). The server must use
+        # the same standard, so the dependency has to be installed.
+        self.assertIsNotNone(
+            server._GRAPHEME_CLUSTER,
+            "install requirements.txt: the bio limit needs the regex module",
+        )
+
 
 class TestBioUpdateEndpoint(unittest.TestCase):
     """Source contract of the /api/user/update guard."""

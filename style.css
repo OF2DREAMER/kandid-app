@@ -991,9 +991,17 @@ video,
    Scoped to #peerPublicView. The view is the only vertical scroll owner,
    its children keep their natural height, and the moments row scrolls
    sideways inside that height so no card is ever clipped.
+
+   The profile has to fit the space the view really has, which is not the
+   window and not the device width. The view is therefore a size container
+   and the vertical rhythm below is expressed in cqh with a fixed px value
+   in front of it. A browser without container query units keeps the px
+   values; every other browser scales the spacing with the real height.
    ===================================================================== */
 #peerPublicView {
   min-height: 0;
+  container-type: size;
+  container-name: peer;
 }
 #peerPublicView > * {
   flex-shrink: 0;
@@ -1003,7 +1011,8 @@ video,
 .peer-hero {
   position: relative;
   width: 100%;
-  height: 160px;
+  height: 80px;                              /* fallback for engines without cqh */
+  height: clamp(64px, 11.8cqh, 160px);       /* follows the real view height */
   overflow: hidden;
 }
 .peer-hero-fallback {
@@ -1030,9 +1039,10 @@ video,
 }
 .peer-hero-nav {
   position: absolute;
-  top: 14px;
-  left: 16px;
-  right: 16px;
+  /* Keep the controls clear of the notch / Dynamic Island in standalone mode. */
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
+  left: calc(env(safe-area-inset-left, 0px) + 16px);
+  right: calc(env(safe-area-inset-right, 0px) + 16px);
   z-index: 20;
   display: flex;
   align-items: center;
@@ -1055,13 +1065,21 @@ video,
 }
 .peer-hero-btn:hover { background: rgba(0, 0, 0, 0.65); }
 .peer-hero-btn:active { transform: scale(0.95); }
+/* The circle stays 34px for the reference look, the touch target is 44px. */
+.peer-hero-btn::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: 9999px;
+}
 
 /* 2. Body, identity and actions */
 .peer-body {
   position: relative;
   z-index: 10;
-  margin-top: -32px;
-  padding: 0 16px 28px;
+  margin-top: -20px;
+  padding: 0 16px 10px;
+  padding-bottom: clamp(6px, 1.4cqh, 28px);
 }
 .peer-identity {
   display: flex;
@@ -1069,8 +1087,10 @@ video,
   gap: 12px;
 }
 .peer-avatar-ring {
-  width: 68px;
-  height: 68px;
+  width: 56px;
+  height: 56px;
+  width: clamp(52px, 8.8cqh, 68px);
+  height: clamp(52px, 8.8cqh, 68px);
   border-radius: 9999px;
   padding: 2px;
   flex-shrink: 0;
@@ -1109,11 +1129,11 @@ video,
 .peer-identity-text {
   min-width: 0;
   flex: 1 1 auto;
-  padding-bottom: 6px;
+  padding-bottom: 0;
 }
 .peer-name {
   margin: 0;
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.2;
@@ -1132,12 +1152,13 @@ video,
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-top: 16px;
+  margin-top: clamp(6px, 1.3cqh, 16px);
 }
 .peer-action {
   flex: 1 1 0;
   min-width: 0;
-  height: 44px;
+  height: 40px;                                 /* 40px minimum touch target */
+  height: clamp(40px, 6.3cqh, 44px);
   padding: 0 12px;
   border-radius: 12px;
   display: inline-flex;
@@ -1183,14 +1204,14 @@ video,
 .peer-meta {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-top: 12px;
+  gap: clamp(1px, 0.4cqh, 6px);
+  margin-top: clamp(4px, 1cqh, 12px);
 }
 .peer-meta-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.4;
   color: rgba(245, 245, 244, 0.8);
   min-width: 0;
@@ -1209,25 +1230,25 @@ video,
 
 /* 4. Bio, directly below the metadata with no heading and no divider */
 .peer-bio {
-  margin-top: 12px;
+  margin-top: clamp(4px, 1cqh, 12px);
 }
 .peer-bio-text {
   margin: 0;
-  font-size: 13px;
-  line-height: 1.6;
+  font-size: 12px;
+  line-height: 1.4;
   color: rgba(245, 245, 244, 0.82);
   overflow-wrap: anywhere;
 }
 
 /* 5. Shared section headers */
-.peer-section { margin-top: 24px; }
-.peer-section-last { padding-bottom: 4px; }
+.peer-section { margin-top: clamp(6px, 1.4cqh, 24px); }
+.peer-section-last { padding-bottom: 0; }
 .peer-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 12px;
+  margin-bottom: clamp(4px, 0.95cqh, 12px);
 }
 .peer-section-title {
   margin: 0;
@@ -1263,7 +1284,9 @@ video,
   /* Exactly two cards fill the profile width; the third card starts past the
      row edge, so it is never shown as a clipped sliver. */
   flex: 0 0 calc((100% - 10px) / 2);
-  aspect-ratio: 4 / 5;
+  /* Square keeps two rows of cards inside a phone screen; tall views get the
+     reference 4:5 frame back (see the container query below). */
+  aspect-ratio: 1 / 1;
   border-radius: 16px;
   overflow: hidden;
   background: #141416;
@@ -1327,15 +1350,15 @@ video,
 .peer-shared-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: clamp(4px, 0.95cqh, 10px);
 }
 .peer-shared-card {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 14px;
-  border-radius: 16px;
+  gap: clamp(8px, 1.6cqh, 12px);
+  padding: clamp(6px, 1.15cqh, 14px) clamp(10px, 1.7cqh, 16px);
+  border-radius: clamp(12px, 2.2cqh, 16px);
   background: #121214;
   border: 1px solid rgba(255, 255, 255, 0.07);
   text-align: left;
@@ -1344,8 +1367,8 @@ video,
 .peer-shared-card[role="button"]:hover { background: #17171a; }
 .peer-shared-card[role="button"]:active { transform: scale(0.99); }
 .peer-shared-icon {
-  width: 40px;
-  height: 40px;
+  width: clamp(26px, 4.8cqh, 40px);
+  height: clamp(26px, 4.8cqh, 40px);
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.07);
@@ -1364,14 +1387,14 @@ video,
   gap: 3px;
 }
 .peer-shared-label {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: #f5f5f4;
 }
 .peer-shared-sub {
-  font-size: 12px;
+  font-size: 11.5px;
   color: #71717a;
   white-space: nowrap;
   overflow: hidden;
@@ -1383,37 +1406,18 @@ video,
   flex-shrink: 0;
 }
 
-/* Compact profile for phone-height viewports (390x844 and shorter).
-   The whole profile, including both Shared World cards, fits in the first
-   screen without hiding a section or clipping a card. Taller viewports keep
-   the roomier spacing above. */
-@media (max-height: 900px) {
-  .peer-hero { height: 80px; }
-  .peer-body {
-    margin-top: -20px;
-    padding: 0 16px 10px;
-  }
-  .peer-avatar-ring { width: 56px; height: 56px; }
-  .peer-avatar-letter { font-size: 19px; }
-  .peer-identity-text { padding-bottom: 0; }
-  .peer-name { font-size: 18px; }
-  .peer-meta { margin-top: 6px; gap: 2px; }
-  .peer-meta-row { font-size: 12px; }
-  .peer-bio { margin-top: 6px; }
-  .peer-bio-text { font-size: 12px; line-height: 1.45; }
-  .peer-actions { margin-top: 8px; }
-  .peer-action { height: 40px; }
-  .peer-section { margin-top: 10px; }
-  .peer-section-last { padding-bottom: 0; }
-  .peer-section-head { margin-bottom: 6px; }
-  .peer-moments-row { padding-bottom: 0; }
-  .peer-moment-card { aspect-ratio: 1 / 1; }
-  .peer-shared-list { gap: 6px; }
-  .peer-shared-card { padding: 8px 12px; border-radius: 14px; gap: 10px; }
-  .peer-shared-icon { width: 30px; height: 30px; border-radius: 10px; font-size: 12px; }
-  .peer-shared-text { gap: 1px; }
-  .peer-shared-label { font-size: 10.5px; }
-  .peer-shared-sub { font-size: 11.5px; }
+/* Tall views get the roomier reference proportions back. The query measures
+   the view itself, so a short window never receives the tall layout and a
+   tall desktop window does. */
+@container peer (min-height: 820px) {
+  .peer-avatar-letter { font-size: 22px; }
+  .peer-name { font-size: 20px; }
+  .peer-bio-text { font-size: 13px; line-height: 1.6; }
+  .peer-moment-card { aspect-ratio: 4 / 5; }
+  .peer-shared-icon { border-radius: 12px; font-size: 15px; }
+  .peer-shared-text { gap: 3px; }
+  .peer-shared-label { font-size: 11px; }
+  .peer-shared-sub { font-size: 12px; }
 }
 
 /* Long handles keep breathing room on the narrowest phone widths. */

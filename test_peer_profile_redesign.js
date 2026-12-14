@@ -158,11 +158,11 @@ function setText(el, id) {
       previous = at;
     });
     check("profile follows cover → identity → meta → bio → actions → moments → shared world", ordered);
-    check("cover is a cinematic 160px hero", /\.peer-hero\s*\{[^}]*height:\s*160px/.test(css));
-    check("avatar overlaps the lower cover", /\.peer-body\s*\{[^}]*margin-top:\s*-32px/.test(css));
-    check("avatar matches the reference scale", /\.peer-avatar-ring\s*\{[^}]*width:\s*68px/.test(css));
+    check("cover is a cinematic hero capped at 160px", /\.peer-hero\s*\{[^}]*height:\s*clamp\([^)]*160px\)/.test(css));
+    check("avatar overlaps the lower cover", /\.peer-body\s*\{[^}]*margin-top:\s*-\d+px/.test(css));
+    check("avatar matches the reference scale (68px cap)", /\.peer-avatar-ring\s*\{[^}]*width:\s*clamp\([^)]*68px\)/.test(css));
     check("avatar keeps the amber ring", /\.peer-avatar-ring\s*\{[^}]*linear-gradient\([^;]*245,\s*158,\s*11/.test(css));
-    check("actions sit below the bio, not in the identity row", view.indexOf('id="peerPublicActionsBar"') > view.indexOf('id="peerPublicBio"') && /\.peer-actions\s*\{[^}]*margin-top:\s*16px/.test(css));
+    check("actions sit below the bio, not in the identity row", view.indexOf('id="peerPublicActionsBar"') > view.indexOf('id="peerPublicBio"') && /\.peer-actions\s*\{[^}]*margin-top:\s*clamp\([^)]*16px\)/.test(css));
     check("both actions share one row", /\.peer-action\s*\{[^}]*flex:\s*1\s+1\s+0/.test(css) && /\.peer-actions\s*\{[^}]*display:\s*flex/.test(css));
     check("no ABOUT heading remains", view.indexOf('ABOUT<') < 0 && view.indexOf('>ABOUT') < 0);
     check("bio has no divider or heading block", view.indexOf('class="peer-about"') < 0 && /\.peer-bio\s*\{/.test(css) && !/\.peer-bio\s*\{[^}]*border-top/.test(css));

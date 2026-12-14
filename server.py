@@ -37,24 +37,32 @@ import conditional_requests
 import nearby_geo
 import release_identity
 
-# Instagram-style bio limit. Counted in user-perceived characters (grapheme
-# clusters), so an emoji or a Devanagari syllable counts as one character.
+# Instagram-style bio limit. Counted in user-perceived characters, which are
+# Unicode extended grapheme clusters (UAX #29): an emoji sequence, a flag, a
+# skin tone modifier or a Devanagari conjunct is one character. The browser
+# counts with Intl.Segmenter, which implements the same standard. The server
+# must agree, so it counts with the `regex` module's \X (also UAX #29).
 BIO_MAX_CHARS = 150
 
+try:  # pragma: no cover - the import itself is not interesting to tests
+    import regex as _grapheme_regex
+    _GRAPHEME_CLUSTER = _grapheme_regex.compile(r"\X")
+except Exception:  # pragma: no cover - only reachable without requirements.txt
+    _grapheme_regex = None
+    _GRAPHEME_CLUSTER = None
 
-def bio_grapheme_length(text):
-    """Length of text in user-perceived characters.
 
-    Combining marks, variation selectors, zero-width joiners and skin tone
-    modifiers continue the previous character instead of starting a new one,
-    and a flag (a pair of regional indicators) counts as one character.
+def _bio_fallback_graphemes(text):
+    """Approximate grapheme clusters when `regex` is not installed.
+
+    This keeps the API answering on a bare interpreter, but it is not exact
+    (it has no Indic conjunct rules), so the supported install path is
+    requirements.txt, which pins `regex`.
     """
-    if text is None:
-        return 0
     total = 0
     regional = 0
     joined = False
-    for char in str(text):
+    for char in text:
         point = ord(char)
         if point == 0x200D:
             joined = True
@@ -75,6 +83,18 @@ def bio_grapheme_length(text):
             continue
         total += 1
     return total
+
+
+def bio_grapheme_length(text):
+    """Length of text in user-perceived characters (UAX #29 clusters)."""
+    if text is None:
+        return 0
+    value = str(text)
+    if not value:
+        return 0
+    if _GRAPHEME_CLUSTER is not None:
+        return len(_GRAPHEME_CLUSTER.findall(value))
+    return _bio_fallback_graphemes(value)
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
