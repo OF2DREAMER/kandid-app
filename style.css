@@ -656,6 +656,70 @@ video,
 }
 
 /* ==========================================================================
+   MOBILE FEED VIEWPORT FIT (tight mobile heights & Chrome Custom Tabs)
+   On phones whose usable height is constrained (<= 795px — Chrome Custom Tab,
+   in-app browsers, compact screens), gently cap the feed card media stage
+   and trim excess vertical padding so the first card's author, Share, and
+   React footer stays clear of #unifiedDock on initial load. MacBook desktop
+   (> 640px) and taller Web App / standalone screens remain completely untouched.
+   ========================================================================== */
+@media screen and (max-width: 640px) and (max-height: 795px) {
+  #mainGlobalHeader {
+    padding-top: max(8px, env(safe-area-inset-top, 8px)) !important;
+    padding-bottom: 6px;
+  }
+
+  #mainGlobalHeader > div:first-child {
+    margin-bottom: 6px;
+  }
+
+  #mainGlobalHeader .sub-tab-btn {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+
+  #screen-feed {
+    padding-top: 8px;
+  }
+
+  #feedStreamContainer .kandid-card,
+  #nearbyMomentsContainer .kandid-card,
+  #campusMomentsContainer.space-y-4 .moment-article,
+  #feedStreamContainer > .animate-pulse {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  #feedStreamContainer .kandid-card > .moment-viewport-stage,
+  #nearbyMomentsContainer .kandid-card > .moment-viewport-stage,
+  #campusMomentsContainer.space-y-4 .moment-article > .moment-viewport-stage:not(.moment-image),
+  #feedStreamContainer > .animate-pulse > div:first-child {
+    min-height: 0;
+    max-height: calc(100vh - 350px);
+    max-height: clamp(235px, calc(100dvh - 350px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)), 480px);
+  }
+
+  #feedStreamContainer .kandid-card .border-t.border-white\/10,
+  #nearbyMomentsContainer .kandid-card .border-t.border-white\/10,
+  #campusMomentsContainer.space-y-4 .moment-article .border-t.border-white\/10 {
+    margin-top: 4px;
+    padding-top: 8px;
+  }
+}
+
+@media screen and (max-width: 640px) and (max-height: 760px) {
+  #feedStreamContainer .kandid-card .sub-camera-pip,
+  #nearbyMomentsContainer .kandid-card .sub-camera-pip,
+  #campusMomentsContainer.space-y-4 .moment-article .sub-camera-pip,
+  #feedStreamContainer > .animate-pulse > div:first-child > div:first-child {
+    width: 68px;
+    height: 95px;
+    top: 10px;
+    left: 10px;
+  }
+}
+
+/* ==========================================================================
    GOOGLE SIGN-IN MODAL
    Presentation only; the GIS button and its OAuth callback are unchanged.
    ========================================================================== */
