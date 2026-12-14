@@ -2526,33 +2526,33 @@
       <!-- SCREEN 1: CHAT HOME -->
       <section class="app-screen bg-[#0b0b0c] flex flex-col h-full overflow-y-auto no-scrollbar" id="screen-chat-home" style="display:none;" role="region" aria-label="Chat Home">
           <!-- Header Section (Kindid Brand + Notification Action Only) -->
-          <header class="px-5 pt-3 pb-2 flex justify-between items-center sticky top-0 bg-[#0b0b0c]/90 backdrop-blur-md z-40">
-              <div class="flex items-center space-x-2">
-                  <span class="text-sm font-bold tracking-[0.25em] text-white">KINDID</span>
+          <header class="px-5 pt-3.5 pb-3 border-b border-zinc-800/80 flex justify-between items-center sticky top-0 bg-[#0b0b0c]/90 apple-blur z-40">
+              <div class="flex items-center gap-2.5">
+                  <img src="/favicon.svg" class="w-7 h-7 rounded-lg shadow-md flex-shrink-0" alt="Kindid Logo">
+                  <span class="text-xs tracking-[0.25em] font-extrabold text-white uppercase font-mono-tag">KINDID</span>
               </div>
               <div class="flex items-center gap-2">
-                  <button type="button" class="singularity-btn no-notifications" id="chatNotifBtn" onclick="switchScreenView('notifications')" title="Notifications">
-                      <svg aria-hidden="true" focusable="false" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="singularity-icon">
-                          <ellipse cx="12" cy="12" rx="9" ry="3.5" transform="rotate(-25 12 12)"></ellipse>
-                          <circle cx="12" cy="12" r="3.5" fill="#000" stroke="currentColor" stroke-width="1.5"></circle>
-                          <circle class="core-spark" cx="12" cy="12" r="1.5" fill="currentColor"></circle>
+                  <button type="button" class="singularity-btn no-notifications" id="chatNotifBtn" onclick="switchScreenView('notifications')" title="Notifications" aria-label="Notifications">
+                      <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="singularity-icon">
+                          <path d="M4.9 15.9c.95-1.4 1.7-3.3 1.7-5.2V8.6a5.4 5.4 0 0 1 10.8 0v2.1c0 1.9.75 3.8 1.7 5.2Z"></path>
+                          <path d="M10.2 19a1.8 1.8 0 0 0 3.6 0"></path>
                       </svg>
                   </button>
               </div>
           </header>
 
           <!-- CHAT Editorial Heading & Single Main Search Field -->
-          <div class="px-5 pt-3 pb-3">
+          <div class="px-5 pt-3.5 pb-3">
               <div class="flex justify-between items-center mb-3">
                   <h2 class="text-lg font-bold text-white tracking-tight">Chat</h2>
               </div>
               
               <div class="relative">
-                  <span class="absolute inset-y-0 left-3.5 flex items-center pointer-events-none text-gray-500 text-xs">
+                  <span class="absolute inset-y-0 left-3.5 flex items-center pointer-events-none text-zinc-400 text-xs" aria-hidden="true">
                       <i class="fa-solid fa-magnifying-glass"></i>
                   </span>
-                  <input type="text" id="chatSearchInput" oninput="handleChatSearchInput(event)" placeholder="Find people..." class="w-full bg-[#121215] border border-neutral-800/80 rounded-xl pl-9 pr-8 py-2.5 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-neutral-600 transition shadow-inner font-sans" aria-label="Search conversations">
-                  <button type="button" id="chatSearchClearBtn" onclick="clearChatSearch()" class="hidden absolute inset-y-0 right-3 flex items-center text-gray-400 hover:text-white text-xs cursor-pointer">
+                  <input type="text" id="chatSearchInput" oninput="handleChatSearchInput(event)" placeholder="Find people..." class="w-full bg-[#121215] border border-neutral-800/80 rounded-xl pl-9 pr-8 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-amber-500/50 transition shadow-inner font-sans" aria-label="Search conversations">
+                  <button type="button" id="chatSearchClearBtn" onclick="clearChatSearch()" class="hidden absolute inset-y-0 right-3 flex items-center text-zinc-400 hover:text-white text-xs cursor-pointer" aria-label="Clear chat search">
                       <i class="fa-solid fa-xmark"></i>
                   </button>
               </div>
@@ -2562,7 +2562,7 @@
           <div id="state-populated" class="flex flex-col flex-grow">
               <!-- Section Label -->
               <div class="px-5 pt-2 pb-1">
-                  <h3 class="text-[10px] font-bold tracking-[0.2em] text-gray-400 uppercase">MESSAGES</h3>
+                  <h3 class="text-[10px] font-bold tracking-[0.2em] text-zinc-400 uppercase font-mono-tag">MESSAGES</h3>
               </div>
 
               <!-- Conversation List -->
