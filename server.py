@@ -31,9 +31,80 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 
+import unicodedata
+
 import conditional_requests
 import nearby_geo
 import release_identity
+
+# Instagram-style bio limit. Counted in user-perceived characters, which are
+# Unicode extended grapheme clusters (UAX #29): an emoji sequence, a flag, a
+# skin tone modifier or a Devanagari conjunct is one character. The browser
+# counts with Intl.Segmenter, which implements the same standard. The server
+# must agree, so it counts with the `regex` module's \X (also UAX #29).
+BIO_MAX_CHARS = 150
+
+try:  # pragma: no cover - the import itself is not interesting to tests
+    import regex as _grapheme_regex
+    _GRAPHEME_CLUSTER = _grapheme_regex.compile(r"\X")
+    BIO_COUNTER_MODE = "regex"
+except Exception:  # pragma: no cover - only reachable without requirements.txt
+    _grapheme_regex = None
+    _GRAPHEME_CLUSTER = None
+    BIO_COUNTER_MODE = "approximate-fallback"
+    # Never fail silently: a mismatched counter rejects bios the editor calls
+    # valid. The warning and BIO_COUNTER_MODE make that state visible.
+    print(
+        "WARNING: the 'regex' module is not installed. The bio limit is using "
+        "an approximate counter that disagrees with the browser for Devanagari "
+        "conjuncts. Run: pip install -r requirements.txt",
+        flush=True,
+    )
+
+
+def _bio_fallback_graphemes(text):
+    """Approximate grapheme clusters when `regex` is not installed.
+
+    This keeps the API answering on a bare interpreter, but it is not exact
+    (it has no Indic conjunct rules), so the supported install path is
+    requirements.txt, which pins `regex`.
+    """
+    total = 0
+    regional = 0
+    joined = False
+    for char in text:
+        point = ord(char)
+        if point == 0x200D:
+            joined = True
+            continue
+        if 0xFE00 <= point <= 0xFE0F or 0x1F3FB <= point <= 0x1F3FF:
+            continue
+        if 0x1F1E6 <= point <= 0x1F1FF:
+            regional += 1
+            if regional % 2 == 1:
+                total += 1
+            joined = False
+            continue
+        if unicodedata.category(char).startswith("M"):
+            continue
+        if joined:
+            # This base character extends the cluster before the joiner.
+            joined = False
+            continue
+        total += 1
+    return total
+
+
+def bio_grapheme_length(text):
+    """Length of text in user-perceived characters (UAX #29 clusters)."""
+    if text is None:
+        return 0
+    value = str(text)
+    if not value:
+        return 0
+    if _GRAPHEME_CLUSTER is not None:
+        return len(_GRAPHEME_CLUSTER.findall(value))
+    return _bio_fallback_graphemes(value)
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -9345,6 +9416,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "resend_configured": bool(RESEND_API_KEY),
                 "resend_from_email": FROM_EMAIL,
                 "app_url": APP_URL,
+                "bio_grapheme_counter": BIO_COUNTER_MODE,
                 "version": "v5.2.2",
                 "commit": release_identity.get_build_commit(),
                 "commit_source": release_identity.get_build_commit_source(),
@@ -19364,6 +19436,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
             name = (body.get("name") or "").strip()
             handle = (body.get("handle") or body.get("username") or "").strip().replace("@", "").lower()
             bio = body.get("bio")
+            if bio is not None:
+                bio = str(bio)
+                bio_length = bio_grapheme_length(bio)
+                if bio_length > BIO_MAX_CHARS:
+                    return self.send_json(400, {
+                        "error": f"Bio must be {BIO_MAX_CHARS} characters or fewer.",
+                        "bio_length": bio_length,
+                        "max_length": BIO_MAX_CHARS,
+                        "success": False,
+                    })
             campus = body.get("campus") or body.get("community")
             location_city = body.get("location_city") or body.get("city")
             vibe = body.get("vibe") or body.get("role_tag")

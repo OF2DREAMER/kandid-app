@@ -2,3 +2,6 @@
 psycopg2-binary>=2.9.9
 pg8000>=1.31.0
 google-auth>=2.27.0
+# Unicode extended grapheme clusters (UAX #29) for the 150-character bio limit.
+# The browser counts with Intl.Segmenter; the server must count the same way.
+regex>=2024.4.16

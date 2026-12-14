@@ -10232,8 +10232,21 @@ function retryLoadPeerProfile() {
 }
 window.retryLoadPeerProfile = retryLoadPeerProfile;
 
+var _peerProfileRequestSeq = 0;
+
 async function openUserProfile(userId, preloadedData) {
   if (!userId) return;
+  // Every open starts a new generation. A late answer for an older profile,
+  // an older screen or a different account must never paint this view.
+  var reqSeq = ++_peerProfileRequestSeq;
+  var requestAccountId = (typeof _acceptAccountId === 'function') ? _acceptAccountId() : '';
+  function _peerRequestIsCurrent() {
+    if (reqSeq !== _peerProfileRequestSeq) return false;
+    if (state.activePeerUserId !== userId) return false;
+    if (state.activeScreen !== 'peer-profile') return false;
+    if (requestAccountId && typeof _acceptAccountId === 'function' && _acceptAccountId() !== requestAccountId) return false;
+    return true;
+  }
   // Always preserve originating screen for proper Back navigation (Feed, Search, Chat, etc.)
   if (state.activeScreen && state.activeScreen !== 'peer-profile') {
     lastScreenBeforeProfile = state.activeScreen;
@@ -10262,6 +10275,7 @@ async function openUserProfile(userId, preloadedData) {
     console.warn('[Profile] API request failed:', err);
   }
 
+  if (!_peerRequestIsCurrent()) return;
   if (loadingEl) loadingEl.style.display = 'none';
 
   // Handle server error, 404, or blocked user
@@ -10380,6 +10394,8 @@ async function openUserProfile(userId, preloadedData) {
       var pubBioText = cleanProfileText(finalBio);
       pubBio.textContent = pubBioText;
       pubBio.style.display = pubBioText ? 'block' : 'none';
+      var pubAbout = document.getElementById('peerPublicAbout');
+      if (pubAbout) pubAbout.style.display = pubBioText ? 'block' : 'none';
     }
     if (pubAvatar) {
       if (finalAvatar) {
@@ -10410,7 +10426,9 @@ async function openUserProfile(userId, preloadedData) {
 
     updatePeerConnectionUI(connStatus);
 
-    // 2-column Moments Grid
+    // Moments row (horizontal scroll)
+    // Every card keeps its 4:5 frame and only this row scrolls sideways.
+    // The profile view remains the only vertical scroll owner.
     var momentsGrid = document.getElementById('peerPublicMomentsGrid');
     if (momentsGrid) {
       momentsGrid.innerHTML = '';
@@ -10418,28 +10436,37 @@ async function openUserProfile(userId, preloadedData) {
       if (moments.length > 0) {
         moments.forEach(function(m) {
           var article = document.createElement('article');
-          article.className = 'relative h-[170px] w-[165px] flex-shrink-0 rounded-[14px] overflow-hidden border border-neutral-800/80 group cursor-pointer active:scale-95 transition';
-          var imgUrl = escapeHtml(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '');
-          var locStr = escapeHtml(m.campus || m.location_city || u.campus || 'Campus');
-          var timeStr = escapeHtml(m.timeAgo || m.time_ago || (m.created_at ? formatTimeAgoClean(m.created_at) : 'RECENT')).toUpperCase();
+          article.className = 'peer-moment-card';
+          article.setAttribute('role', 'button');
+          article.setAttribute('tabindex', '0');
+          var imgUrl = String(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '').trim();
+          var locStr = cleanProfileText(m.campus || m.location_city || '');
+          var timeStr = String(m.timeAgo || m.time_ago || (m.created_at ? formatTimeAgoClean(m.created_at) : '') || '').trim().toUpperCase();
 
           var imgHtml = imgUrl
-            ? '<img src="' + imgUrl + '" class="w-full h-full object-cover group-hover:scale-105 transition duration-300" alt="' + locStr + '" onerror="this.onerror=null; this.parentElement.classList.add(\'bg-neutral-900\'); this.style.display=\'none\';">'
-            : '<div class="w-full h-full bg-neutral-900 flex items-center justify-center text-zinc-700 font-mono-meta text-xs">MOMENT</div>';
+            ? '<img src="' + escapeHtml(imgUrl) + '" alt="' + escapeHtml(locStr || 'Moment') + '" loading="lazy" decoding="async" onerror="this.onerror=null;this.style.display=\'none\';">'
+            : '';
 
           article.innerHTML =
             imgHtml +
-            '<div class="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent pointer-events-none" aria-hidden="true"></div>' +
-            '<div class="absolute bottom-2.5 left-2.5 right-2.5 pointer-events-none">' +
-              '<p class="text-[9px] font-extrabold text-amber-400 tracking-wider uppercase">' + timeStr + '</p>' +
-              '<p class="text-xs font-bold text-white truncate mt-0.5"><i class="fa-solid fa-location-dot text-[8px] mr-1 text-gray-400" aria-hidden="true"></i>' + locStr + '</p>' +
+            '<div class="peer-moment-shade" aria-hidden="true"></div>' +
+            '<div class="peer-moment-meta">' +
+              (timeStr ? '<span class="peer-moment-time font-mono-tag">' + escapeHtml(timeStr) + '</span>' : '') +
+              (locStr ? '<span class="peer-moment-place">' + escapeHtml(locStr) + '</span>' : '') +
             '</div>';
 
-          article.onclick = function() {
+          var openThisMoment = function() {
             if (typeof openMomentDetailModal === 'function') {
               openMomentDetailModal(m.id || m.postId);
             } else if (typeof openMomentDetail === 'function') {
               openMomentDetail(m);
+            }
+          };
+          article.onclick = openThisMoment;
+          article.onkeydown = function(ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              openThisMoment();
             }
           };
 
@@ -10447,13 +10474,15 @@ async function openUserProfile(userId, preloadedData) {
         });
       } else {
         var emptyDiv = document.createElement('div');
-        emptyDiv.className = 'py-8 text-center text-[10px] text-zinc-500 font-mono-meta tracking-wider w-full flex-shrink-0';
+        emptyDiv.className = 'peer-moments-empty font-mono-tag';
+        emptyDiv.id = 'peerPublicEmptyMoments';
         emptyDiv.textContent = 'NO PUBLIC MOMENTS YET';
         momentsGrid.appendChild(emptyDiv);
       }
     }
 
-    // Shared World Section
+    // Shared World: both cards stay visible in every state and their text
+    // always reflects the real answer. No fabricated names, ever.
     var pubSharedWorld = document.getElementById('peerPublicSharedWorld');
     var pubSharedCommCard = document.getElementById('peerPublicSharedCommCard');
     var pubSharedCommText = document.getElementById('peerPublicSharedCommText');
@@ -10461,45 +10490,63 @@ async function openUserProfile(userId, preloadedData) {
     var pubMutualConnText = document.getElementById('peerPublicMutualConnText');
 
     if (pubSharedWorld) pubSharedWorld.style.display = 'block';
+    // Clear the previous profile's names before the new answer arrives.
+    if (pubSharedCommText) pubSharedCommText.textContent = 'Loading shared communities';
+    if (pubMutualConnText) pubMutualConnText.textContent = 'Loading mutual connections';
+    if (pubSharedCommCard) {
+      pubSharedCommCard.onclick = null;
+      pubSharedCommCard.removeAttribute('role');
+      pubSharedCommCard.removeAttribute('tabindex');
+    }
 
     try {
       var sharedRes = await apiRequest('/api/user/shared-context?target_id=' + encodeURIComponent(userId));
+      if (!_peerRequestIsCurrent()) return;
       if (sharedRes && sharedRes.success) {
         var sharedComms = sharedRes.shared_communities || [];
         var mutualConns = sharedRes.mutual_connections || [];
 
         if (pubSharedCommText) {
           if (sharedComms.length > 0) {
-            var firstComm = sharedComms[0].name;
+            var commNames = sharedComms.map(function(c) { return cleanProfileText(c && c.name); }).filter(Boolean);
             var extraComm = sharedComms.length - 1;
-            pubSharedCommText.textContent = firstComm + (extraComm > 0 ? ' + ' + extraComm + ' more' : '');
-            if (pubSharedCommCard) {
-              pubSharedCommCard.onclick = function() {
-                if (typeof openCampusPage === 'function') openCampusPage(sharedComms[0].name);
-              };
+            if (commNames.length) {
+              pubSharedCommText.textContent = commNames[0] + (extraComm > 0 ? ' + ' + extraComm + ' more' : '');
+              if (pubSharedCommCard && typeof openCampusPage === 'function') {
+                pubSharedCommCard.setAttribute('role', 'button');
+                pubSharedCommCard.onclick = function() { openCampusPage(commNames[0]); };
+              }
+            } else {
+              pubSharedCommText.textContent = sharedComms.length + (sharedComms.length === 1 ? ' shared community' : ' shared communities');
             }
           } else {
-            pubSharedCommText.textContent = 'Explore communities together';
-            if (pubSharedCommCard) {
-              pubSharedCommCard.onclick = function() {
-                openCommunitySwitcher();
-              };
-            }
+            pubSharedCommText.textContent = 'No shared communities yet';
           }
         }
 
         if (pubMutualConnText) {
           if (mutualConns.length > 0) {
-            var firstNames = mutualConns.slice(0, 2).map(function(c) { return c.name; }).join(', ');
-            var extraConn = mutualConns.length - 2;
-            pubMutualConnText.textContent = firstNames + (extraConn > 0 ? ' +' + extraConn : '');
+            var connNames = mutualConns.map(function(c) { return cleanProfileText(c && c.name); }).filter(Boolean);
+            if (connNames.length) {
+              var shownNames = connNames.slice(0, 2).join(', ');
+              var extraConn = mutualConns.length - 2;
+              pubMutualConnText.textContent = shownNames + (extraConn > 0 ? ' +' + extraConn : '');
+            } else {
+              pubMutualConnText.textContent = mutualConns.length + (mutualConns.length === 1 ? ' mutual connection' : ' mutual connections');
+            }
           } else {
             pubMutualConnText.textContent = 'No mutual connections yet';
           }
         }
+      } else {
+        if (pubSharedCommText) pubSharedCommText.textContent = 'Shared communities unavailable';
+        if (pubMutualConnText) pubMutualConnText.textContent = 'Mutual connections unavailable';
       }
     } catch (e) {
+      if (!_peerRequestIsCurrent()) return;
       console.warn('[Profile] shared context error:', e);
+      if (pubSharedCommText) pubSharedCommText.textContent = 'Shared communities unavailable';
+      if (pubMutualConnText) pubMutualConnText.textContent = 'Mutual connections unavailable';
     }
   }
 }
@@ -10521,15 +10568,15 @@ function updatePeerConnectionUI(status) {
   if (declineBtn) declineBtn.style.display = 'none';
   if (msgBtn) {
     msgBtn.style.display = 'flex';
-    msgBtn.className = 'px-2.5 py-1.5 bg-transparent border border-neutral-700 hover:border-neutral-500 rounded-full text-[10px] font-semibold text-gray-200 flex items-center space-x-1 transition cursor-pointer active:scale-95 flex-shrink-0';
+    msgBtn.className = 'peer-action peer-action-message';
   }
   if (privBtn) privBtn.style.display = 'flex';
 
   if (status === 'connected') {
     if (connectText) connectText.textContent = 'CONNECTED';
-    if (connectIcon) { connectIcon.className = 'fa-solid fa-check text-[9px]'; connectIcon.textContent = ''; }
+    if (connectIcon) { connectIcon.className = 'fa-solid fa-check'; connectIcon.textContent = ''; }
     if (connectBtn) {
-      connectBtn.className = 'px-2.5 py-1.5 bg-neutral-900 border border-neutral-700 text-amber-400 rounded-full text-[10px] font-bold tracking-wide flex items-center space-x-1 transition shadow cursor-pointer active:scale-95 flex-shrink-0';
+      connectBtn.className = 'peer-action peer-action-connect is-connected';
     }
     if (privText) privText.textContent = 'CONNECTED';
     if (privIcon) { privIcon.className = 'fa-solid fa-check text-[10px]'; privIcon.textContent = ''; }
@@ -10538,9 +10585,9 @@ function updatePeerConnectionUI(status) {
     }
   } else if (status === 'pending_sent') {
     if (connectText) connectText.textContent = 'REQUESTED';
-    if (connectIcon) { connectIcon.className = 'fa-solid fa-clock text-[9px]'; connectIcon.textContent = ''; }
+    if (connectIcon) { connectIcon.className = 'fa-solid fa-clock'; connectIcon.textContent = ''; }
     if (connectBtn) {
-      connectBtn.className = 'px-2.5 py-1.5 bg-neutral-900 border border-amber-500/50 text-amber-400 rounded-full text-[10px] font-bold tracking-wide flex items-center space-x-1 transition shadow cursor-pointer active:scale-95 flex-shrink-0';
+      connectBtn.className = 'peer-action peer-action-connect is-pending';
     }
     if (privText) privText.textContent = 'REQUESTED';
     if (privIcon) { privIcon.className = 'fa-solid fa-clock text-[10px]'; privIcon.textContent = ''; }
@@ -10549,9 +10596,9 @@ function updatePeerConnectionUI(status) {
     }
   } else if (status === 'pending_received') {
     if (connectText) connectText.textContent = 'ACCEPT';
-    if (connectIcon) { connectIcon.className = 'fa-solid fa-user-check text-[9px]'; connectIcon.textContent = ''; }
+    if (connectIcon) { connectIcon.className = 'fa-solid fa-user-check'; connectIcon.textContent = ''; }
     if (connectBtn) {
-      connectBtn.className = 'px-2.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-full text-[10px] font-bold tracking-wide flex items-center space-x-1 transition shadow-lg shadow-amber-500/10 cursor-pointer active:scale-95 flex-shrink-0';
+      connectBtn.className = 'peer-action peer-action-connect';
     }
     if (declineBtn) declineBtn.style.display = 'inline-block';
 
@@ -10567,9 +10614,9 @@ function updatePeerConnectionUI(status) {
   } else {
     // NOT_CONNECTED / 'none'
     if (connectText) connectText.textContent = 'CONNECT';
-    if (connectIcon) { connectIcon.className = 'fa-solid fa-user-plus text-[9px]'; connectIcon.textContent = ''; }
+    if (connectIcon) { connectIcon.className = 'fa-solid fa-user-plus'; connectIcon.textContent = ''; }
     if (connectBtn) {
-      connectBtn.className = 'px-2.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-full text-[10px] font-bold tracking-wide flex items-center space-x-1 transition shadow-lg shadow-amber-500/10 cursor-pointer active:scale-95 flex-shrink-0';
+      connectBtn.className = 'peer-action peer-action-connect';
     }
     if (privText) privText.textContent = 'CONNECT';
     if (privIcon) { privIcon.className = 'fa-solid fa-user-plus text-[10px]'; privIcon.textContent = ''; }
@@ -12293,9 +12340,148 @@ function navigateToCampus() {
 }
 window.navigateToCampus = navigateToCampus;
 
+// =====================================================================
+// Bio character limit (150 user-perceived characters)
+// Counts grapheme clusters, so an emoji, a flag or a Devanagari syllable
+// counts as one character. The backend enforces the same limit.
+// =====================================================================
+var BIO_MAX_CHARS = 150;
+
+var BIO_FIELDS = [
+  { input: 'editProfileBio', counter: 'editProfileBioCount', message: 'editProfileBioMsg' },
+  { input: 'modalEditBio', counter: 'modalEditBioCount', message: 'modalEditBioMsg' }
+];
+
+function bioFieldFor(inputId) {
+  for (var i = 0; i < BIO_FIELDS.length; i++) {
+    if (BIO_FIELDS[i].input === inputId) return BIO_FIELDS[i];
+  }
+  return null;
+}
+
+function bioCountChars(value) {
+  var text = (value == null) ? '' : String(value);
+  if (!text) return 0;
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      var segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
+      var walker = segments[Symbol.iterator]();
+      var total = 0;
+      while (!walker.next().done) total++;
+      return total;
+    }
+  } catch (e) {
+    // Older engines fall through to the code point counter below.
+  }
+  var chars = Array.from(text);
+  var count = 0;
+  var regional = 0;
+  var joined = false;
+  for (var i = 0; i < chars.length; i++) {
+    var point = chars[i].codePointAt(0);
+    if (point === 0x200D) { joined = true; continue; }
+    if ((point >= 0xFE00 && point <= 0xFE0F) || (point >= 0x1F3FB && point <= 0x1F3FF)) continue;
+    if (/^\p{M}/u.test(chars[i])) continue;
+    if (point >= 0x1F1E6 && point <= 0x1F1FF) {
+      regional++;
+      if (regional % 2 === 1) count++;
+      joined = false;
+      continue;
+    }
+    if (joined) { joined = false; continue; }
+    count++;
+  }
+  return count;
+}
+
+function bioLimitChars(value, max) {
+  var text = (value == null) ? '' : String(value);
+  var limit = max || BIO_MAX_CHARS;
+  if (bioCountChars(text) <= limit) return text;
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      var segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text);
+      var walker = segments[Symbol.iterator]();
+      var kept = '';
+      var used = 0;
+      var step = walker.next();
+      while (!step.done && used < limit) {
+        kept += step.value.segment;
+        used++;
+        step = walker.next();
+      }
+      return kept;
+    }
+  } catch (e) {
+    // Older engines fall through to the code point slice below.
+  }
+  var prefix = '';
+  var used = 0;
+  var kept = Array.from(text);
+  for (var j = 0; j < kept.length; j++) {
+    var next = prefix + kept[j];
+    if (bioCountChars(next) > limit) break;
+    prefix = next;
+    used++;
+  }
+  return prefix;
+}
+
+function bioShowMessage(inputId, text) {
+  var pair = bioFieldFor(inputId);
+  if (!pair) return;
+  var messageEl = document.getElementById(pair.message);
+  if (!messageEl) return;
+  messageEl.textContent = text || '';
+  messageEl.style.display = text ? 'block' : 'none';
+}
+
+function bioRefreshCounter(inputId) {
+  var pair = bioFieldFor(inputId);
+  if (!pair) return 0;
+  var input = document.getElementById(pair.input);
+  var counterEl = document.getElementById(pair.counter);
+  var count = bioCountChars(input ? input.value : '');
+  if (counterEl) {
+    counterEl.textContent = count + '/' + BIO_MAX_CHARS;
+    counterEl.classList.toggle('is-over', count > BIO_MAX_CHARS);
+  }
+  return count;
+}
+
+function onBioInput(input) {
+  if (!input) return;
+  if (bioCountChars(input.value) > BIO_MAX_CHARS) {
+    input.value = bioLimitChars(input.value, BIO_MAX_CHARS);
+    bioShowMessage(input.id, 'Bio is limited to ' + BIO_MAX_CHARS + ' characters.');
+  } else {
+    bioShowMessage(input.id, '');
+  }
+  bioRefreshCounter(input.id);
+}
+window.onBioInput = onBioInput;
+
+// Returns true when the bio fits. Never truncates saved text: an over-long
+// bio is reported so the user can shorten it and choose to save.
+function bioValidateForSave(inputId, value) {
+  var count = bioCountChars(value);
+  bioRefreshCounter(inputId);
+  if (count > BIO_MAX_CHARS) {
+    bioShowMessage(inputId, 'Bio is ' + count + '/' + BIO_MAX_CHARS + ' characters. Shorten it to ' + BIO_MAX_CHARS + ' or fewer to save.');
+    return false;
+  }
+  bioShowMessage(inputId, '');
+  return true;
+}
+window.bioValidateForSave = bioValidateForSave;
+window.bioCountChars = bioCountChars;
+window.bioLimitChars = bioLimitChars;
+window.bioRefreshCounter = bioRefreshCounter;
+
 function openYouSettings() {
   var modal = document.getElementById('youSettingsModal');
   if (modal) modal.style.display = 'flex';
+  bioRefreshCounter('editProfileBio');
 }
 window.openYouSettings = openYouSettings;
 
@@ -12309,6 +12495,11 @@ async function saveProfileSettings() {
   var name = document.getElementById('editProfileName').value.trim();
   var bio = document.getElementById('editProfileBio').value.trim();
   var campus = document.getElementById('editProfileCampus').value.trim();
+
+  if (!bioValidateForSave('editProfileBio', bio)) {
+    showToast('Bio must be ' + BIO_MAX_CHARS + ' characters or fewer');
+    return;
+  }
 
   var res = await apiRequest('/api/user/update', {
     method: 'POST',
@@ -19367,6 +19558,8 @@ function openEditProfileModal() {
     if (nameInp) nameInp.value = state.currentUser.name || '';
     if (userInp) userInp.value = (state.currentUser.handle || state.currentUser.username || '').replace('@', '');
     if (bioInp) bioInp.value = cleanProfileText(state.currentUser.bio);
+    bioRefreshCounter('modalEditBio');
+    bioValidateForSave('modalEditBio', bioInp ? bioInp.value : '');
     var campusNameStr = cleanProfileText(state.currentUser.campus || state.currentUser.community || '');
     if (campusInp) {
       if (campusNameStr === 'Independent Creator / City') {
@@ -19488,6 +19681,11 @@ async function saveUserProfileChanges() {
 
   if (!newName) {
     showToast('Name cannot be empty');
+    return;
+  }
+
+  if (!bioValidateForSave('modalEditBio', newBio)) {
+    showToast('Bio must be ' + BIO_MAX_CHARS + ' characters or fewer');
     return;
   }
 

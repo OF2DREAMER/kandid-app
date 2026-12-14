@@ -229,12 +229,19 @@
       }
       #appContainer {
         width: 100% !important;
+        /* Oldest engines: percentage height. Older iOS: fill-available.
+           Every current engine: the dynamic viewport, which follows the
+           browser toolbar as it expands and collapses. The order matters:
+           the last supported value wins. */
         height: 100% !important;
+        height: -webkit-fill-available !important;
         height: 100dvh !important;
-        min-height: 100dvh !important;
+        min-height: 100% !important;
         min-height: -webkit-fill-available !important;
+        min-height: 100dvh !important;
         max-width: 100% !important;
         max-height: 100% !important;
+        max-height: 100dvh !important;
         border-radius: 0 !important;
         border: none !important;
         box-shadow: none !important;
@@ -1195,119 +1202,106 @@
              ───────────────────────────────────────────────────────────── -->
         <div id="peerPublicView" class="w-full flex-1 flex flex-col overflow-y-auto no-scrollbar relative">
 
-            <!-- Profile Cover Banner -->
-            <div class="relative w-full h-[120px] bg-gradient-to-br from-neutral-900 via-[#18181b] to-neutral-950 overflow-hidden" role="img" aria-label="Cinematic cover representing personal world">
-                <img src="" id="peerPublicCoverImg" alt="" class="w-full h-full object-cover opacity-70" style="display:none;">
-                <div class="absolute inset-0 bg-gradient-to-t from-[#0b0b0c] via-transparent to-black/30" aria-hidden="true"></div>
+            <!-- 1. CINEMATIC COVER (full width, atmospheric fallback behind the photo) -->
+            <div class="peer-hero" role="img" aria-label="Profile cover">
+                <div class="peer-hero-fallback" aria-hidden="true"></div>
+                <img src="" id="peerPublicCoverImg" alt="" class="peer-hero-img" style="display:none;">
+                <div class="peer-hero-fade" aria-hidden="true"></div>
 
-                <!-- Top Navigation -->
-                <div class="absolute top-2.5 left-4 right-4 flex justify-between items-center z-10 text-white">
-                    <button type="button" onclick="closePeerProfile()" aria-label="Back" class="hover:text-amber-400 transition p-1 cursor-pointer">
-                        <i class="fa-solid fa-arrow-left text-base" aria-hidden="true"></i>
+                <div class="peer-hero-nav">
+                    <button type="button" class="peer-hero-btn" onclick="closePeerProfile()" aria-label="Back">
+                        <i class="fa-solid fa-arrow-left" aria-hidden="true"></i>
                     </button>
-                    <button type="button" onclick="openProfileActionsMenu()" aria-label="Profile actions menu" class="hover:text-amber-400 transition p-1 cursor-pointer">
-                        <i class="fa-solid fa-ellipsis-vertical text-base" aria-hidden="true"></i>
+                    <button type="button" class="peer-hero-btn" onclick="openProfileActionsMenu()" aria-label="Profile actions menu">
+                        <i class="fa-solid fa-ellipsis-vertical" aria-hidden="true"></i>
                     </button>
                 </div>
             </div>
 
-            <!-- Profile Identity Section -->
-            <section class="px-5 -mt-10 relative z-25">
-                <div class="flex items-start justify-between">
-                    <div class="flex items-center space-x-3.5 min-w-0 flex-1 mr-2">
-                        <div class="relative flex-shrink-0">
-                            <div class="w-[82px] h-[82px] rounded-full p-[2.5px] bg-gradient-to-tr from-amber-600 via-amber-500 to-amber-300 shadow-lg shadow-amber-500/10">
-                                <div class="w-full h-full rounded-full bg-neutral-900 border-2 border-[#0b0b0c] flex items-center justify-center relative overflow-hidden">
-                                    <span id="peerPublicInitial" class="text-2xl font-black text-amber-500 font-mono-tag">U</span>
-                                    <img src="" id="peerPublicAvatar" alt="Profile picture" class="absolute inset-0 w-full h-full object-cover" style="display:none;">
-                                </div>
-                            </div>
-                        </div>
-                        <div class="pt-6 min-w-0">
-                            <h2 class="font-bold text-[19px] text-white tracking-tight leading-tight truncate" id="peerPublicName">User</h2>
-                            <p class="text-[11px] text-gray-400 font-medium mt-0.5 truncate" id="peerPublicUsername">@user</p>
+            <div class="peer-body">
+
+                <!-- 2. IDENTITY: avatar overlaps the cover, actions sit on its right side -->
+                <div class="peer-identity">
+                    <div class="peer-avatar-ring">
+                        <div class="peer-avatar-inner">
+                            <span id="peerPublicInitial" class="peer-avatar-letter font-mono-tag">U</span>
+                            <img src="" id="peerPublicAvatar" alt="Profile picture" class="peer-avatar-img" style="display:none;">
                         </div>
                     </div>
-                    
-                    <!-- Connect & Message Actions (Adjusted spacing & alignment) -->
-                    <div class="pt-6 flex items-center space-x-1.5 flex-shrink-0" id="peerPublicActionsBar">
-                        <button type="button" id="peerPublicConnectBtn" onclick="togglePeerConnection()" class="px-2.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-black rounded-full text-[10px] font-bold tracking-wide flex items-center space-x-1 transition shadow-lg shadow-amber-500/10 cursor-pointer active:scale-95" aria-label="Connect with user">
-                            <i class="fa-solid fa-user-plus text-[9px]" id="peerPublicConnectIcon" aria-hidden="true"></i>
-                            <span id="peerPublicConnectText">CONNECT</span>
-                        </button>
-                        <button type="button" id="peerPublicMessageBtn" class="px-2.5 py-1.5 bg-transparent border border-neutral-700 hover:border-neutral-500 rounded-full text-[10px] font-semibold text-gray-200 flex items-center space-x-1 transition cursor-pointer active:scale-95" aria-label="Message user">
-                            <i class="fa-regular fa-comment text-[9px]" aria-hidden="true"></i>
-                            <span id="peerPublicMessageText">MESSAGE</span>
-                        </button>
+                    <div class="peer-identity-text">
+                        <h2 class="peer-name" id="peerPublicName">User</h2>
+                        <p class="peer-handle font-mono-tag" id="peerPublicUsername">@user</p>
                     </div>
                 </div>
 
-                <!-- Privacy-Safe Campus & Location Context -->
-                <div class="flex flex-col text-[11px] text-gray-300 mt-2.5 space-y-1" id="peerPublicLocationRow" aria-label="Contextual location">
-                    <div class="flex items-center space-x-1.5" id="peerPublicCampusRow">
-                        <i class="fa-solid fa-graduation-cap text-gray-400 text-[10px]" aria-hidden="true"></i>
+                <!-- 3. CAMPUS AND LOCATION METADATA -->
+                <div class="peer-meta" id="peerPublicLocationRow" aria-label="Profile details">
+                    <div class="peer-meta-row" id="peerPublicCampusRow">
+                        <i class="fa-solid fa-graduation-cap" aria-hidden="true"></i>
                         <span id="peerPublicCampus"></span>
                     </div>
-                    <div class="flex items-center space-x-1.5" id="peerPublicCityRow">
-                        <i class="fa-solid fa-location-dot text-gray-400 text-[10px]" aria-hidden="true"></i>
+                    <div class="peer-meta-row" id="peerPublicCityRow">
+                        <i class="fa-solid fa-location-dot" aria-hidden="true"></i>
                         <span id="peerPublicCity"></span>
                     </div>
                 </div>
 
-                <!-- Bio (only rendered when the user added it) -->
-                <div class="text-[11px] text-gray-300 mt-2.5 leading-relaxed font-normal" id="peerPublicBio" aria-label="Biography" style="display:none;"></div>
-            </section>
-
-            <!-- Recent Moments Header -->
-            <section class="px-5 mt-6 flex justify-between items-center" aria-labelledby="peer-recent-moments-heading">
-                <h3 id="peer-recent-moments-heading" class="text-[11px] font-bold tracking-[0.15em] text-gray-400 uppercase">RECENT MOMENTS</h3>
-                <a href="#view-moments" id="peerPublicMomentsViewAll" class="text-[11px] font-bold text-amber-500 hover:underline flex items-center space-x-1 transition cursor-pointer">
-                    <span>VIEW ALL</span>
-                    <i class="fa-solid fa-arrow-right text-[8px]" aria-hidden="true"></i>
-                </a>
-            </section>
-
-            <!-- Recent Moments Grid (horizontal sequence) -->
-            <section class="px-5 mt-3 flex gap-2.5 overflow-x-auto no-scrollbar" id="peerPublicMomentsGrid" aria-label="Recent public moments">
-                <div class="py-8 text-center text-[10px] text-zinc-500 font-mono-meta tracking-wider w-full flex-shrink-0" id="peerPublicEmptyMoments">
-                    NO PUBLIC MOMENTS YET
+                <!-- 4. BIO: real bio directly below the metadata, no heading -->
+                <div class="peer-bio" id="peerPublicAbout" style="display:none;">
+                    <p class="peer-bio-text" id="peerPublicBio" aria-label="Biography"></p>
                 </div>
-            </section>
 
-            <!-- Shared World Section -->
-            <section class="px-5 mt-6 pb-6" id="peerPublicSharedWorld" aria-labelledby="shared-world-heading">
-                <h3 id="shared-world-heading" class="text-[11px] font-bold tracking-[0.15em] text-gray-400 uppercase mb-3">SHARED WORLD</h3>
-                
-                <div class="space-y-2.5">
-                    <!-- Shared Communities Card -->
-                    <div id="peerPublicSharedCommCard" class="bg-[#121215] border border-neutral-800/80 hover:border-neutral-700 rounded-xl p-3.5 flex items-center justify-between transition cursor-pointer">
-                        <div class="flex items-center space-x-3.5">
-                            <div class="w-8 h-8 rounded-full bg-neutral-800 flex items-center justify-center text-gray-300 text-xs" aria-hidden="true">
-                                <i class="fa-solid fa-user-group"></i>
-                            </div>
-                            <div>
-                                <h4 class="text-[11px] font-bold text-white tracking-wide">SHARED COMMUNITIES</h4>
-                                <p class="text-[10px] text-gray-400 mt-0.5" id="peerPublicSharedCommText">Kindid Builders + 1 more</p>
-                            </div>
+                <!-- 5. ACTIONS: side by side below the bio -->
+                <div class="peer-actions" id="peerPublicActionsBar">
+                    <button type="button" id="peerPublicConnectBtn" onclick="togglePeerConnection()" class="peer-action peer-action-connect" aria-label="Connect with user">
+                        <i class="fa-solid fa-user-plus" id="peerPublicConnectIcon" aria-hidden="true"></i>
+                        <span id="peerPublicConnectText">CONNECT</span>
+                    </button>
+                    <button type="button" id="peerPublicMessageBtn" class="peer-action peer-action-message" aria-label="Message user">
+                        <i class="fa-regular fa-comment" aria-hidden="true"></i>
+                        <span id="peerPublicMessageText">MESSAGE</span>
+                    </button>
+                </div>
+
+                <!-- 6. RECENT MOMENTS: two-column grid of portrait cards -->
+                <section class="peer-section" aria-labelledby="peer-recent-moments-heading">
+                    <div class="peer-section-head">
+                        <h3 id="peer-recent-moments-heading" class="peer-section-title font-mono-tag">RECENT MOMENTS</h3>
+                        <a href="#view-moments" id="peerPublicMomentsViewAll" class="peer-section-link font-mono-tag">VIEW ALL &rarr;</a>
+                    </div>
+                    <div id="peerPublicMomentsGrid" class="peer-moments-row no-scrollbar" aria-label="Recent public moments">
+                        <div class="peer-moments-empty font-mono-tag" id="peerPublicEmptyMoments">
+                            NO PUBLIC MOMENTS YET
                         </div>
-                        <i class="fa-solid fa-chevron-right text-[10px] text-gray-500" aria-hidden="true"></i>
+                    </div>
+                </section>
+
+                <!-- 7. SHARED WORLD: shared communities and mutual connections -->
+                <section class="peer-section peer-section-last" id="peerPublicSharedWorld" aria-labelledby="shared-world-heading">
+                    <div class="peer-section-head">
+                        <h3 id="shared-world-heading" class="peer-section-title font-mono-tag">SHARED WORLD</h3>
                     </div>
 
-                    <!-- Mutual Connections Card -->
-                    <div id="peerPublicMutualConnCard" class="bg-[#121215] border border-neutral-800/80 hover:border-neutral-700 rounded-xl p-3.5 flex items-center justify-between transition cursor-pointer">
-                        <div class="flex items-center space-x-3.5">
-                            <div class="w-8 h-8 rounded-full bg-neutral-800 flex items-center justify-center text-gray-300 text-xs" aria-hidden="true">
-                                <i class="fa-solid fa-network-wired"></i>
-                            </div>
-                            <div>
-                                <h4 class="text-[11px] font-bold text-white tracking-wide">MUTUAL CONNECTIONS</h4>
-                                <p class="text-[10px] text-gray-400 mt-0.5" id="peerPublicMutualConnText">You both know these people</p>
-                            </div>
+                    <div class="peer-shared-list">
+                        <button type="button" id="peerPublicSharedCommCard" class="peer-shared-card">
+                            <span class="peer-shared-icon" aria-hidden="true"><i class="fa-solid fa-user-group"></i></span>
+                            <span class="peer-shared-text">
+                                <span class="peer-shared-label font-mono-tag">SHARED COMMUNITIES</span>
+                                <span class="peer-shared-sub" id="peerPublicSharedCommText">Loading shared communities</span>
+                            </span>
+                            <i class="fa-solid fa-chevron-right peer-shared-chevron" aria-hidden="true"></i>
+                        </button>
+
+                        <div id="peerPublicMutualConnCard" class="peer-shared-card">
+                            <span class="peer-shared-icon" aria-hidden="true"><i class="fa-solid fa-network-wired"></i></span>
+                            <span class="peer-shared-text">
+                                <span class="peer-shared-label font-mono-tag">MUTUAL CONNECTIONS</span>
+                                <span class="peer-shared-sub" id="peerPublicMutualConnText">Loading mutual connections</span>
+                            </span>
                         </div>
-                        <i class="fa-solid fa-chevron-right text-[10px] text-gray-500" aria-hidden="true"></i>
                     </div>
-                </div>
-            </section>
+                </section>
+            </div>
         </div>
 
         <!-- ─────────────────────────────────────────────────────────────
@@ -1725,8 +1719,12 @@
                 <input type="text" id="editProfileName" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white font-mono-tag mt-1 focus:outline-none focus:border-amber-500">
               </div>
               <div>
-                <label class="text-[9px] text-zinc-400 font-mono-tag uppercase">Bio</label>
-                <input type="text" id="editProfileBio" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white font-mono-tag mt-1 focus:outline-none focus:border-amber-500">
+                <div class="flex items-center justify-between">
+                  <label class="text-[9px] text-zinc-400 font-mono-tag uppercase">Bio</label>
+                  <span id="editProfileBioCount" class="bio-count font-mono-tag">0/150</span>
+                </div>
+                <input type="text" id="editProfileBio" oninput="onBioInput(this)" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white font-mono-tag mt-1 focus:outline-none focus:border-amber-500">
+                <p id="editProfileBioMsg" class="bio-msg font-mono-tag" style="display:none;"></p>
               </div>
               <div>
                 <label class="text-[9px] text-zinc-400 font-mono-tag uppercase">Campus</label>
@@ -2864,7 +2862,7 @@
         <button class="w-9 h-9 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-bold flex items-center justify-center" onclick="sendSharedMomentReply()">↑</button>
     </div>
 
-    <nav class="unified-dock absolute bottom-0 left-4 right-4 bg-zinc-950/95 apple-blur border border-zinc-800/80 rounded-2xl px-5 py-2.5 flex justify-between items-center z-40 shadow-2xl" id="unifiedDock" style="bottom: max(0px, env(safe-area-inset-bottom, 0px));">
+    <nav class="unified-dock absolute bottom-0 left-4 right-4 bg-zinc-950/95 apple-blur border border-zinc-800/80 rounded-2xl px-5 py-2.5 flex justify-between items-center z-40 shadow-2xl" id="unifiedDock" style="bottom: max(0px, env(safe-area-inset-bottom, 0px)); left: max(1rem, env(safe-area-inset-left, 0px)); right: max(1rem, env(safe-area-inset-right, 0px));">
       <!-- Feed Tab -->
       <button class="dock-item text-amber-500 flex flex-col items-center cursor-pointer active" data-screen="feed" id="dockFeedBtn" onclick="switchScreenView('feed')">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6"></path></svg>
@@ -4877,8 +4875,12 @@
                     <input type="text" id="modalEditUsername" placeholder="e.g. kaushal" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-amber-400 outline-none font-mono-tag">
                 </div>
                 <div class="space-y-1">
-                    <label class="text-[9px] text-zinc-500 uppercase tracking-widest block font-bold">Bio / Tagline</label>
-                    <input type="text" id="modalEditBio" placeholder="Capturing ordinary days." class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none font-sans">
+                    <div class="flex items-center justify-between">
+                        <label class="text-[9px] text-zinc-500 uppercase tracking-widest block font-bold">Bio / Tagline</label>
+                        <span id="modalEditBioCount" class="bio-count font-mono-tag">0/150</span>
+                    </div>
+                    <input type="text" id="modalEditBio" placeholder="Capturing ordinary days." oninput="onBioInput(this)" class="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none font-sans">
+                    <p id="modalEditBioMsg" class="bio-msg font-mono-tag" style="display:none;"></p>
                 </div>
                 <div class="space-y-1">
                     <label class="text-[9px] text-zinc-500 uppercase tracking-widest block font-bold">Community / Campus / Context</label>
