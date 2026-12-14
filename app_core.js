@@ -179,12 +179,21 @@ function kandidCloudinaryFeedUrl(url, maxWidth) {
     'c_limit,w_' + Math.floor(maxWidth) + ',f_auto,q_auto/' + rest;
 }
 
+var _kandidToastTimer = null;
+
 function showToast(msg) {
   var t = document.getElementById('toastBanner');
   if (!t) return;
+  if (_kandidToastTimer) {
+    clearTimeout(_kandidToastTimer);
+    _kandidToastTimer = null;
+  }
   t.textContent = msg;
   t.classList.add('show');
-  setTimeout(function() { t.classList.remove('show'); }, 2600);
+  _kandidToastTimer = setTimeout(function() {
+    t.classList.remove('show');
+    _kandidToastTimer = null;
+  }, 2600);
 }
 
 // =====================================================================
@@ -9249,15 +9258,41 @@ async function playReviewAudio() {
   }
   if (state.capturedMomentData && state.capturedMomentData.audioData) {
     if (activeAudioInstance) {
+      activeAudioInstance._kandidAborted = true;
       activeAudioInstance.pause();
     }
-    activeAudioInstance = new Audio(state.capturedMomentData.audioData);
-    activeAudioInstance.onerror = function() {
+    var audio = new Audio(state.capturedMomentData.audioData);
+    activeAudioInstance = audio;
+    var errReported = false;
+    var playToastShown = false;
+    function reportReviewFailure() {
+      if (audio._kandidAborted || errReported) return;
+      errReported = true;
+      if (activeAudioInstance === audio) activeAudioInstance = null;
+      showToast('Ambient audio unavailable on this device');
+    }
+    audio.onerror = function() {
       console.warn('Ambient audio could not be loaded (unsupported format or blocked by content policy)');
-      showToast('Ambient audio could not be played on this device');
+      reportReviewFailure();
     };
-    activeAudioInstance.play().catch(function(e) { console.warn('Playback error', e); });
-    showToast('Playing 3.0s Ambient Sound 🔊');
+    audio.onended = function() {
+      if (activeAudioInstance === audio) activeAudioInstance = null;
+    };
+    var p = audio.play();
+    if (p && typeof p.then === 'function') {
+      p.then(function() {
+        if (!audio._kandidAborted && !errReported && activeAudioInstance === audio && !playToastShown) {
+          playToastShown = true;
+          showToast('Playing 3.0s Ambient Sound 🔊');
+        }
+      }).catch(function(e) {
+        if (e && e.name === 'AbortError') return;
+        console.warn('Playback error', e);
+        reportReviewFailure();
+      });
+    } else {
+      showToast('Playing 3.0s Ambient Sound 🔊');
+    }
   } else {
     showToast('No ambient audio recorded for this capture');
   }
@@ -9266,7 +9301,7 @@ window.playReviewAudio = playReviewAudio;
 
 function playFeedAudio(audioUrl) {
   if (!audioUrl) {
-    showToast('Ambient audio not available for this moment');
+    showToast('Ambient audio unavailable for this moment');
     return;
   }
   if (activeAudioInstance && activeAudioInstance._kandidUrl === audioUrl && !activeAudioInstance.paused && !activeAudioInstance.ended) {
@@ -9275,23 +9310,79 @@ function playFeedAudio(audioUrl) {
     return;
   }
   if (activeAudioInstance) {
+    activeAudioInstance._kandidAborted = true;
     activeAudioInstance.pause();
   }
-  var audio = new Audio(audioUrl);
+
+  function cloudinaryAudioMp3Url(url) {
+    if (typeof url !== 'string') return '';
+    var trimmed = url.trim();
+    var m = /^(https:\/\/res\.cloudinary\.com\/[^/]+\/video\/upload\/)(?!s--[^/]+--\/)(.+?)\.(?:webm|ogg|wav|m4a)([?#].*)?$/i.exec(trimmed);
+    if (!m) return '';
+    return m[1] + m[2] + '.mp3' + (m[3] || '');
+  }
+
+  var mp3Fallback = cloudinaryAudioMp3Url(audioUrl);
+  var ua = typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '';
+  var isAppleWebKit = /safari/i.test(ua) && !/chrome|crios|fxios|edg|android/i.test(ua);
+  var initialSrc = (isAppleWebKit && mp3Fallback) ? mp3Fallback : audioUrl;
+  var alternateSrc = (initialSrc === mp3Fallback && mp3Fallback !== audioUrl)
+    ? audioUrl
+    : ((mp3Fallback && mp3Fallback !== initialSrc) ? mp3Fallback : '');
+
+  var audio = new Audio(initialSrc);
   audio._kandidUrl = audioUrl;
   activeAudioInstance = audio;
-  audio.onerror = function() {
-    console.warn('Ambient audio could not be loaded (unsupported format or blocked by content policy)');
-    showToast('Ambient audio could not be played on this device');
-  };
+
+  var attemptToken = 0;
+  var triedAlternate = false;
+  var errorReported = false;
+  var playToastShown = false;
+
   audio.onended = function() {
     if (activeAudioInstance === audio) activeAudioInstance = null;
   };
-  audio.play().catch(function(e) {
-    console.warn('Audio play error', e);
-    showToast('Unable to play ambient sound right now');
-  });
-  showToast('Playing 3.0s Ambient Sound 🔊');
+
+  function runAttempt(srcUrl) {
+    var myToken = ++attemptToken;
+    function handleFailure() {
+      if (myToken !== attemptToken || audio._kandidAborted || errorReported) return;
+      if (!triedAlternate && alternateSrc && alternateSrc !== srcUrl) {
+        triedAlternate = true;
+        audio.src = alternateSrc;
+        runAttempt(alternateSrc);
+        return;
+      }
+      errorReported = true;
+      if (activeAudioInstance === audio) activeAudioInstance = null;
+      showToast('Ambient audio unavailable for this moment');
+    }
+
+    audio.onerror = function() {
+      console.warn('Ambient audio could not be loaded (unsupported format or blocked by content policy)');
+      handleFailure();
+    };
+
+    var playPromise = audio.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise.then(function() {
+        if (myToken !== attemptToken || audio._kandidAborted || errorReported || activeAudioInstance !== audio) return;
+        if (!playToastShown) {
+          playToastShown = true;
+          showToast('Playing 3.0s Ambient Sound 🔊');
+        }
+      }).catch(function(e) {
+        if (e && e.name === 'AbortError') return;
+        console.warn('Audio play error', e);
+        handleFailure();
+      });
+    } else if (!audio._kandidAborted && !errorReported && !playToastShown) {
+      playToastShown = true;
+      showToast('Playing 3.0s Ambient Sound 🔊');
+    }
+  }
+
+  runAttempt(initialSrc);
 }
 window.playFeedAudio = playFeedAudio;
 

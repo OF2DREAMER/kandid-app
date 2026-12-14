@@ -135,11 +135,16 @@ body {
 
 .toast-banner {
   position: absolute;
-  top: 18px;
-  left: 50%;
-  transform: translateX(-50%) translateY(-60px);
-  background: #18181b;
-  border: 1px solid #f59e0b;
+  top: max(56px, calc(env(safe-area-inset-top, 0px) + 48px));
+  left: 16px;
+  right: 16px;
+  margin-left: auto;
+  margin-right: auto;
+  transform: translateY(-12px);
+  background: rgba(24, 24, 27, 0.96);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(245, 158, 11, 0.8);
   color: #ffffff;
   padding: 8px 14px;
   border-radius: 14px;
@@ -149,18 +154,20 @@ body {
   z-index: 9999;
   box-shadow: 0 10px 25px rgba(0,0,0,0.8);
   opacity: 0;
-  transition: all 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.28s cubic-bezier(0.16, 1, 0.3, 1);
   pointer-events: none;
   max-width: calc(100% - 32px);
-  width: max-content;
+  width: fit-content;
   white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   text-align: center;
   line-height: 1.35;
   box-sizing: border-box;
 }
 
 .toast-banner.show {
-  transform: translateX(-50%) translateY(0);
+  transform: translateY(0);
   opacity: 1;
 }
 
