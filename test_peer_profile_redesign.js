@@ -158,9 +158,9 @@ function setText(el, id) {
       previous = at;
     });
     check("profile follows cover → identity → meta → bio → actions → moments → shared world", ordered);
-    check("cover is a cinematic hero capped at 160px", /\.peer-hero\s*\{[^}]*height:\s*clamp\([^)]*160px\)/.test(css));
+    check("cover is a cinematic hero capped at 130px", /\.peer-hero\s*\{[^}]*height:\s*clamp\([^)]*130px\)/.test(css));
     check("avatar overlaps the lower cover", /\.peer-body\s*\{[^}]*margin-top:\s*-\d+px/.test(css));
-    check("avatar matches the reference scale (68px cap)", /\.peer-avatar-ring\s*\{[^}]*width:\s*clamp\([^)]*68px\)/.test(css));
+    check("avatar matches the YOU / prototype scale (82px cap)", /\.peer-avatar-ring\s*\{[^}]*width:\s*clamp\([^)]*82px\)/.test(css));
     check("avatar keeps the amber ring", /\.peer-avatar-ring\s*\{[^}]*linear-gradient\([^;]*245,\s*158,\s*11/.test(css));
     check("actions sit below the bio, not in the identity row", view.indexOf('id="peerPublicActionsBar"') > view.indexOf('id="peerPublicBio"') && /\.peer-actions\s*\{[^}]*margin-top:\s*clamp\([^)]*16px\)/.test(css));
     check("both actions share one row", /\.peer-action\s*\{[^}]*flex:\s*1\s+1\s+0/.test(css) && /\.peer-actions\s*\{[^}]*display:\s*flex/.test(css));
@@ -310,8 +310,13 @@ function setText(el, id) {
     check("no loading spinner is left behind on the switcher", h.doc.els["peerProfileLoading"].style.display === "flex");
   }
 
-  /* ─── 8. Connection pill classes ─────────────────────────────────── */
+  /* ─── 8. Connection pill classes & prototype visual parity ──────────── */
   {
+    check("action buttons use full pill border radius", /\.peer-action\s*\{[^}]*border-radius:\s*9999px/.test(css));
+    check("peer hero keeps deeper overlap ratio", /\.peer-body\s*\{[^}]*margin-top:\s*-38px/.test(css));
+    check("camera fallback rule exists in CSS", /\.peer-moment-fallback\s*\{/.test(css));
+    check("empty shared communities hides non-clickable chevron", /\.peer-shared-card:not\(\[role="button"\]\)\s+\.peer-shared-chevron\s*\{[^}]*display:\s*none/.test(css));
+
     const doc = makeDocument();
     const factory = new Function("document", sliceConnectUi(app) + "\nreturn updatePeerConnectionUI;");
     const update = factory(doc);
@@ -326,6 +331,32 @@ function setText(el, id) {
     check("pending uses the outline pill", btn.className === "peer-action peer-action-connect is-pending", btn.className);
     update("pending_received");
     check("incoming request asks to accept", doc.getElementById("peerPublicConnectText").textContent === "ACCEPT");
+  }
+
+  /* ─── 9. Peer moments fallback, concise city, 1 DAY AGO & View All ─── */
+  {
+    const h = harness(async function (url) {
+      if (url.indexOf("/api/user/profile") === 0) {
+        return makeProfileResponse("Shyam Verma", "shyamverma", {
+          connection_status: "connected",
+          user: { id: "u_shyam", name: "Shyam Verma", handle: "shyamverma", campus: "North City Community", location_city: "Supaul, Bihar", bio: "Capturing ordinary days." },
+          moments: [
+            { id: "pm1", main_img: "javascript:alert(1)", campus: "Near Quad · North City Community", locationCity: "Supaul, Bihar", timeAgo: "1 DAYS AGO" },
+            { id: "pm2", main_img: "/media/p2.jpg", campus: "Near Quad · North City Community", timeAgo: "2 DAYS AGO" }
+          ]
+        });
+      }
+      return { success: true, shared_communities: [], mutual_connections: [] };
+    });
+    await h.open("u_shyam");
+    const grid = h.doc.els["peerPublicMomentsGrid"];
+    check("unsafe javascript: URL stripped in peer moments", grid.children[0].innerHTML.indexOf("javascript:") < 0);
+    check("missing/stripped moment renders camera fallback", grid.children[0].innerHTML.indexOf("peer-moment-fallback") >= 0);
+    check("1 DAYS AGO normalized to 1 DAY AGO", grid.children[0].innerHTML.indexOf("1 DAY AGO") >= 0 && grid.children[0].innerHTML.indexOf("1 DAYS AGO") < 0);
+    check("concise locationCity preferred cleanly", grid.children[0].innerHTML.indexOf("Supaul, Bihar") >= 0);
+    check("Near Quad prefix stripped from fallback campus", grid.children[1].innerHTML.indexOf("North City Community") >= 0 && grid.children[1].innerHTML.indexOf("Near Quad") < 0);
+    const viewAll = h.doc.els["peerPublicMomentsViewAll"];
+    check("VIEW ALL attaches click handler", typeof viewAll.onclick === "function");
   }
 
   console.log("\n" + (failures === 0 ? "PASS" : "FAIL") + " " + (checks - failures) + "/" + checks + " checks");
