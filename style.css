@@ -719,6 +719,16 @@ video,
   }
 }
 
+#unifiedDock .dock-label {
+  font-size: 10px;
+  line-height: 1.2;
+  letter-spacing: 0.08em;
+}
+
+#unifiedDock .dock-item.active .dock-label {
+  font-weight: 700;
+}
+
 /* ==========================================================================
    GOOGLE SIGN-IN MODAL
    Presentation only; the GIS button and its OAuth callback are unchanged.
