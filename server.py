@@ -17966,7 +17966,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 primary_comm = target_comm["id"]
                 conn_check.close()
 
-            caption = body.get("caption", "Unfiltered moment.")
+            caption = str(body.get("caption") or "").strip()
             circle = body.get("circle", "campus")
             region = body.get("region", "all")
             raw_main = body.get("mainImg") or body.get("main_img") or ""

@@ -431,18 +431,18 @@
         </div>
       </div>
 
-      <!-- Spontaneous Daily Alert Banner: "⚠️ Time to Kindid!" -->
+      <!-- Spontaneous Daily Alert Banner -->
       <div id="dailyKandidAlertBanner" style="display:none;" class="mx-4 mt-3 bg-gradient-to-r from-amber-950/90 via-zinc-950 to-zinc-950 border border-amber-500/50 rounded-2xl p-3.5 flex items-center justify-between shadow-2xl relative overflow-hidden">
         <div class="space-y-0.5 z-10">
           <div class="flex items-center gap-2">
-            <span class="px-2 py-0.5 bg-amber-500 text-black font-extrabold text-[8px] font-mono-tag rounded-full uppercase tracking-wider">⚠️ TIME FOR KINDID</span>
+            <span class="px-2 py-0.5 bg-amber-500 text-black font-extrabold text-[8px] font-mono-tag rounded-full uppercase tracking-wider">MOMENT WINDOW</span>
             <span class="text-xs font-black text-amber-400 font-mono-tag" id="dailyAlertCountdown">15:00</span>
           </div>
-          <p class="text-[11px] text-zinc-300 font-sans font-medium">Your 15-minute spontaneous moment window is open!</p>
+          <p class="text-[11px] text-zinc-300 font-sans font-medium">Your daily moment window is open.</p>
         </div>
         <div class="flex items-center gap-2 z-10">
           <button onclick="openCameraStudio()" class="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-[10px] font-mono-tag rounded-xl transition shadow-lg uppercase cursor-pointer">
-            SNAP NOW 📸
+            CAPTURE
           </button>
           <button onclick="dismissDailyAlert()" class="text-zinc-500 hover:text-white text-xs cursor-pointer p-1">✕</button>
         </div>
@@ -626,7 +626,7 @@
             <div class="flex justify-between items-center px-1">
                 <div class="flex items-center gap-2.5">
                     <button class="text-zinc-400 hover:text-white text-base cursor-pointer" onclick="closeMomentReview()">←</button>
-                    <h2 class="text-xs font-extrabold text-white uppercase tracking-wider font-mono-tag">ME + MY MOMENT</h2>
+                    <h2 class="text-xs font-extrabold text-white uppercase tracking-wider font-mono-tag">REVIEW MOMENT</h2>
                 </div>
                 <span class="text-[10px] text-zinc-400 font-mono-tag bg-zinc-900 border border-zinc-800 px-2 py-0.5 rounded-md" id="reviewTimeHUD">
                     08:42 AM
@@ -659,7 +659,7 @@
 
             <!-- Caption Input Area -->
             <div class="space-y-1 px-1">
-                <input type="text" id="reviewCaptionInput" placeholder="Add a thought about this moment..." class="bg-transparent outline-none w-full text-white placeholder-zinc-500 text-xs font-normal border-b border-zinc-800 pb-2">
+                <input type="text" id="reviewCaptionInput" placeholder="Add a caption (optional)..." class="bg-transparent outline-none w-full text-white placeholder-zinc-500 text-xs font-normal border-b border-zinc-800 pb-2">
             </div>
 
             <!-- CAPTURE CONTEXT & Community Selector -->
@@ -687,7 +687,7 @@
             <!-- Primary Action Buttons -->
             <div class="space-y-2.5 pt-2 pb-6">
                 <button class="w-full py-3.5 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-[11px] rounded-[14px] tracking-wider transition-all uppercase cursor-pointer font-mono-tag shadow-[0_4px_20px_rgba(245,158,11,0.4)]" onclick="publishCapturedMoment()">
-                    [ SHARE MOMENT ]
+                    SHARE MOMENT
                 </button>
                 <button class="w-full py-3.5 bg-[#09090b] hover:bg-zinc-900 text-zinc-300 font-bold text-[11px] rounded-[14px] tracking-wider transition-all uppercase cursor-pointer font-mono-tag border border-zinc-800" onclick="retakeMomentFromReview()">
                     RETAKE
@@ -5224,11 +5224,11 @@
         </div>
     </div>
 
-    <!-- REACTION MENU (KINDMOJI) -->
+    <!-- REACTION MENU -->
     <div id="reactionModal" class="fixed inset-0 z-[150] bg-black/70 backdrop-blur-md flex items-end" style="display:none;">
         <div class="w-full rounded-t-[30px] bg-[#0d0d0f] border-t border-white/[.08] p-6 pb-8 animate-in slide-in-from-bottom duration-200">
             <div class="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-4"></div>
-            <p class="font-mono-tag text-[9px] uppercase tracking-[.2em] text-amber-500 font-bold mb-4 text-center">React with KindMoji</p>
+            <p class="font-mono-tag text-[10px] uppercase tracking-[.2em] text-amber-400 font-bold mb-4 text-center">REACT TO MOMENT</p>
             <div class="flex justify-center gap-3">
                 <button onclick="sendReaction('❤️')" class="w-12 h-12 rounded-2xl bg-zinc-900 border border-zinc-800 text-xl hover:scale-110 active:scale-95 transition cursor-pointer flex items-center justify-center">❤️</button>
                 <button onclick="sendReaction('😂')" class="w-12 h-12 rounded-2xl bg-zinc-900 border border-zinc-800 text-xl hover:scale-110 active:scale-95 transition cursor-pointer flex items-center justify-center">😂</button>
@@ -5240,45 +5240,45 @@
         </div>
     </div>
 
-    <!-- ANTI-FILTER FLEX STORY MODAL -->
-    <div id="storyShareModal" class="fixed inset-0 z-[9999] bg-black/85 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto no-scroll" style="display:none;">
-        <div class="w-full max-w-xs rounded-3xl bg-[#0b0b0d] border border-zinc-800 p-4 space-y-4 shadow-2xl animate-in zoom-in-95 duration-200">
+    <!-- SHARE MOMENT MODAL -->
+    <div id="storyShareModal" class="fixed inset-0 z-[9999] bg-black/85 backdrop-blur-md flex items-center justify-center p-3 overflow-y-auto no-scroll" style="display:none;" onclick="if(event.target===this)closeStoryShareModal()">
+        <div class="w-full max-w-xs rounded-3xl bg-[#0b0b0d] border border-zinc-800 p-3.5 space-y-3 shadow-2xl animate-in zoom-in-95 duration-200 my-auto no-scrollbar" style="max-height: calc(100dvh - 24px); overflow-y: auto;">
             <!-- Modal Header -->
             <div class="flex justify-between items-center pb-2 border-b border-zinc-800/80">
-                <span class="text-[10px] font-mono-tag text-amber-500 font-extrabold uppercase tracking-widest">ANTI-FILTER FLEX CARD</span>
-                <button onclick="closeStoryShareModal()" class="text-zinc-400 hover:text-white text-base cursor-pointer p-1">✕</button>
+                <span class="text-[10px] font-mono-tag text-amber-400 font-extrabold uppercase tracking-widest">SHARE MOMENT</span>
+                <button type="button" onclick="closeStoryShareModal()" class="text-zinc-400 hover:text-white text-base cursor-pointer p-1" aria-label="Close share modal">✕</button>
             </div>
 
             <!-- Preview Card -->
-            <div class="rounded-2xl bg-zinc-950 border border-zinc-800 p-3 space-y-2.5 shadow-inner">
+            <div class="rounded-2xl bg-zinc-950 border border-zinc-800 p-2.5 space-y-2 shadow-inner">
                 <div class="flex items-center justify-between text-[9px] font-mono-tag font-bold tracking-wider">
-                    <span class="text-amber-400">KINDID · NO FILTERS</span>
+                    <span class="text-amber-400">KINDID · UNFILTERED</span>
                     <span id="storyModalLoc" class="text-zinc-500 uppercase">SUPAUL</span>
                 </div>
                 
-                <div class="w-full aspect-[4/5] bg-black rounded-xl overflow-hidden border border-zinc-800 relative">
-                    <img id="storyModalImg" src="" class="w-full h-full object-cover" alt="Flex Moment">
+                <div class="w-full aspect-[4/5] bg-black rounded-xl overflow-hidden border border-zinc-800 relative mx-auto" style="max-height: 270px;">
+                    <img id="storyModalImg" src="" class="w-full h-full object-cover" alt="Moment Preview">
                 </div>
 
-                <!-- Quote Box -->
+                <!-- Caption / Note Box -->
                 <div class="p-2.5 rounded-xl bg-zinc-900/90 border border-zinc-800/80 space-y-2">
-                    <p id="storyModalVibe" class="text-[11px] text-zinc-300 font-medium italic leading-relaxed">
-                        "Duniya filters ke peeche chhupi hai, main Kindid par asli history likh raha hoon."
+                    <p id="storyModalVibe" class="text-[11px] text-zinc-300 font-medium leading-relaxed">
+                        "Real moments, shared just as they happened."
                     </p>
                     <div class="flex items-center justify-between pt-1 border-t border-zinc-800/50">
                         <span id="storyModalHandle" class="text-[10px] text-zinc-400 font-mono-tag font-semibold">@user</span>
-                        <span class="text-[8px] font-mono-tag font-extrabold bg-amber-500 text-black px-2 py-0.5 rounded-full uppercase tracking-wider">Join unscripted →</span>
+                        <span class="text-[9px] font-mono-tag font-bold bg-amber-500 text-black px-2 py-0.5 rounded-full tracking-wide">kindid.in</span>
                     </div>
                 </div>
             </div>
 
             <!-- Action Buttons -->
             <div class="space-y-2">
-                <button onclick="triggerStoryShare('instagram')" class="w-full py-3 bg-gradient-to-r from-purple-600 via-pink-600 to-amber-500 hover:opacity-90 text-white font-extrabold text-[10px] rounded-xl flex items-center justify-center gap-2 font-mono-tag tracking-wider uppercase shadow-lg active:scale-[0.98] transition cursor-pointer">
-                    <span>📸</span> <span>FLEX TO INSTAGRAM STORY</span>
+                <button onclick="triggerStoryShare('instagram')" class="w-full py-3 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-white font-bold text-[10px] rounded-xl flex items-center justify-center gap-2 font-mono-tag tracking-wider uppercase active:scale-[0.98] transition cursor-pointer">
+                    <span>Share to Instagram Story</span>
                 </button>
-                <button onclick="triggerStoryShare('whatsapp')" class="w-full py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-[10px] rounded-xl flex items-center justify-center gap-2 font-mono-tag tracking-wider uppercase shadow-lg active:scale-[0.98] transition cursor-pointer">
-                    <span>💬</span> <span>SHARE VIA WHATSAPP</span>
+                <button onclick="triggerStoryShare('whatsapp')" class="w-full py-3 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-[10px] rounded-xl flex items-center justify-center gap-2 font-mono-tag tracking-wider uppercase shadow-lg active:scale-[0.98] transition cursor-pointer">
+                    <span>Share via WhatsApp</span>
                 </button>
             </div>
         </div>

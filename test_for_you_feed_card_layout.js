@@ -390,9 +390,10 @@ console.log('=== FOR YOU FEED CARD LAYOUT REGRESSION TESTS ===\n');
     n.classes.includes('border-white/10')
   )[0];
 
-  check('Fallback For You card hides default CENTRAL CAMPUS and stacks the timestamp under the handle',
+  check('Fallback For You card hides default CENTRAL CAMPUS, omits fake caption, and stacks the timestamp under the handle',
     !html.includes('CENTRAL CAMPUS') &&
-    Boolean(detailsBox && detailsBox.children[0] && detailsBox.children[0].tag === 'p') &&
+    !html.includes('Raw unfiltered moment.') &&
+    Boolean(detailsBox && (!detailsBox.children[0] || detailsBox.children[0].tag !== 'p')) &&
     Boolean(footerRow && footerRow.children[0].children[1].children[1].classes.includes('moment-live-timestamp'))
   );
 }

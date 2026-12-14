@@ -2188,7 +2188,7 @@ function renderCommunityCards(moments, container, mode) {
             '<div class="shrink-0 flex items-center gap-1.5">' +
               iWasThereHtml +
               perspectiveBtnHtml +
-              '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + postIdAttr + '\')" class="inline-flex items-center justify-center w-6 h-6 shrink-0 rounded-full bg-zinc-900/60 border border-zinc-700 text-white transition cursor-pointer active:scale-95 shadow-sm" title="Flex to Story" aria-label="Share">' +
+              '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + postIdAttr + '\')" class="inline-flex items-center justify-center w-6 h-6 shrink-0 rounded-full bg-zinc-900/60 border border-zinc-700 text-white transition cursor-pointer active:scale-95 shadow-sm" title="Share Moment" aria-label="Share">' +
                 '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>' +
               '</button>' +
             '</div>' +
@@ -6358,7 +6358,10 @@ function renderFeedCards(moments, container, options) {
     var cardTime = isCompactCard
       ? escapeHtml((m.created_at || m.createdAt) ? formatFeedCardTime(m.created_at || m.createdAt) : formatFeedCardTime(m.timeAgo || m.time_ago || ''))
       : '';
-    var captionText = escapeHtml(m.caption || 'Raw unfiltered moment.');
+    var rawCaption = String(m.caption || '').trim();
+    var captionHtml = rawCaption
+      ? '<p class="text-[12px] text-zinc-200 font-normal leading-relaxed">"' + escapeHtml(rawCaption) + '"</p>'
+      : '';
 
     var avatarSrc = m.avatar_url;
     var avatarLetter = escapeHtml((m.author_handle || m.user_handle || 'K').replace(/^@/, '').charAt(0).toUpperCase() || 'K');
@@ -6494,9 +6497,7 @@ function renderFeedCards(moments, container, options) {
       '<div class="' + (isCompactCard ? 'space-y-1.5 px-0.5' : 'space-y-2 px-0.5') + '">' +
         metaBannerHtml +
 
-        '<p class="text-[12px] text-zinc-200 font-normal leading-relaxed">' +
-          '"' + captionText + '"' +
-        '</p>' +
+        captionHtml +
 
         audioPlayerBarHtml +
 
@@ -6505,7 +6506,7 @@ function renderFeedCards(moments, container, options) {
 
           '<div class="' + (isCompactCard ? 'shrink-0 ' : '') + 'flex items-center gap-1.5">' +
             '<div class="collective-reaction-slot" data-reaction-slot="' + escapeHtml(String(m.id || '')) + '" onclick="event.stopPropagation();">' + reactionPillHtml + '</div>' +
-            '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + m.id + '\')" class="inline-flex items-center justify-center w-6 h-6 shrink-0 rounded-full bg-zinc-900/60 border border-zinc-700 text-white transition cursor-pointer active:scale-95 shadow-sm" title="Flex to Story" aria-label="Share">' +
+            '<button type="button" onclick="event.stopPropagation(); openStoryShareModal(\'' + m.id + '\')" class="inline-flex items-center justify-center w-6 h-6 shrink-0 rounded-full bg-zinc-900/60 border border-zinc-700 text-white transition cursor-pointer active:scale-95 shadow-sm" title="Share Moment" aria-label="Share">' +
               '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>' +
             '</button>' +
             iWasThereHtml +
@@ -6747,7 +6748,7 @@ function attachCardInteractions(card, momentData) {
       var selfieBtn = document.createElement('button');
       selfieBtn.className = 'reaction-popover-emoji text-sm bg-amber-500/20 border border-amber-500/40 rounded-lg flex items-center justify-center';
       selfieBtn.textContent = '🤳';
-      selfieBtn.title = 'Snap KindMoji Reaction';
+      selfieBtn.title = 'Selfie Reaction';
       selfieBtn.addEventListener('click', function(ev) {
         ev.stopPropagation();
         pop.remove();
@@ -9300,7 +9301,6 @@ async function publishCapturedMoment() {
   var mutToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
   var captionInput = document.getElementById('reviewCaptionInput');
   var caption = captionInput ? captionInput.value.trim() : '';
-  if (!caption) caption = 'Late evening. Finally quiet.';
 
   var origText = pubBtn ? pubBtn.innerHTML : '';
   var data = null;
@@ -12367,13 +12367,12 @@ function shareCurrentModalToWhatsAppStatus() {
 }
 window.shareCurrentModalToWhatsAppStatus = shareCurrentModalToWhatsAppStatus;
 
-// Dynamic Anti-Filter Vibe Quotes Array
+// Calm Kindid Share Quotes
 var antiFilterVibes = [
-  "Instagram par highlight reel, Kindid par asli zindagi. ✨",
-  "Filters se face badalna aasan hai, par real life flex karna alag level hai.™",
-  "Perfection is fake. Kindid is real. Choose your side.",
-  "Duniya filters ke peeche chhupi hai, main Kindid par asli history likh raha hoon.",
-  "No likes, no follower counts, bas main, meri memories aur mera world."
+  "Real moments, shared just as they happened.",
+  "No likes, no followers — just real life as it happens.",
+  "An ordinary moment, kept unfiltered.",
+  "Real people, real places, real life on Kindid."
 ];
 
 var activeStoryMoment = null;
@@ -12415,8 +12414,9 @@ function openStoryShareModal(momentId) {
     locEl.textContent = rawLoc.replace(/^Near\s+/i, '').toUpperCase();
   }
   if (vibeEl) {
-    var randomVibe = antiFilterVibes[Math.floor(Math.random() * antiFilterVibes.length)];
-    vibeEl.textContent = '"' + randomVibe + '"';
+    var realCap = String(m.caption || '').trim();
+    var shareQuote = realCap || antiFilterVibes[Math.floor(Math.random() * antiFilterVibes.length)];
+    vibeEl.textContent = '"' + shareQuote + '"';
   }
   if (handleEl) {
     handleEl.textContent = '@' + (m.author_handle || m.user_handle || (state.currentUser ? state.currentUser.handle : 'user'));
@@ -12438,20 +12438,20 @@ async function triggerStoryShare(platform) {
   closeStoryShareModal();
 
   var shareUrl = window.location.origin + (m.id ? ('/?moment=' + m.id) : '');
-  var vibeText = document.getElementById('storyModalVibe') ? document.getElementById('storyModalVibe').textContent.replace(/"/g, '') : 'No filters. Just real life.';
-  var viralCaption = 'No filter · Just real moments ✨\n"' + vibeText + '"\nCheck this on Kindid: ' + shareUrl + '\nJoin unscripted → ' + window.location.origin;
+  var vibeText = document.getElementById('storyModalVibe') ? document.getElementById('storyModalVibe').textContent.replace(/"/g, '') : 'Real moments, shared just as they happened.';
+  var viralCaption = 'Kindid · Unfiltered\n"' + vibeText + '"\nView on Kindid: ' + shareUrl;
 
   if (platform === 'whatsapp') {
     var waUrl = 'https://api.whatsapp.com/send?text=' + encodeURIComponent(viralCaption);
     window.open(waUrl, '_blank');
     shareMomentToWhatsAppStatus(m.id);
   } else if (platform === 'instagram') {
-    showToast('Preparing Instagram Flex Card... 📸');
+    showToast('Preparing share text for Instagram Story...');
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(viralCaption).catch(function() {});
     }
     shareMomentToWhatsAppStatus(m.id);
-    showToast('Flex Card ready! Add to Instagram Story 📸✨');
+    showToast('Copied for Instagram Story');
   }
 }
 window.triggerStoryShare = triggerStoryShare;
@@ -20472,8 +20472,8 @@ async function openRealmojiCapture(postId) {
       video.play().catch(function(e){ console.warn(e); });
     }
   } catch(e) {
-    console.warn('KindMoji camera error:', e);
-    showToast('Front camera permission needed for selfie KindMoji');
+    console.warn('Selfie reaction camera error:', e);
+    showToast('Front camera permission needed for a selfie reaction');
   }
 }
 window.openRealmojiCapture = openRealmojiCapture;
@@ -20499,7 +20499,7 @@ async function snapAndSendRealmoji() {
   ctx.drawImage(video, 0, 0, 200, 200);
   var dataUrl = canvas.toDataURL('image/jpeg', 0.8);
 
-  showToast('Sending your Selfie KindMoji... 🤳');
+  showToast('Sending your selfie reaction... 🤳');
   closeRealmojiCapture();
 
   var res = await apiRequest('/api/react', {
@@ -20512,7 +20512,7 @@ async function snapAndSendRealmoji() {
   });
 
   if (res && res.success) {
-    showToast('Selfie KindMoji posted! 🔥 +15 XP');
+    showToast('Selfie reaction posted! +15 XP');
     if (typeof loadFeedMoments === 'function') loadFeedMoments(state.activeCircle || 'foryou');
   } else {
     showToast('Reaction failed: ' + (res ? res.error : 'Network error'));
@@ -20797,7 +20797,7 @@ async function openMomentClusterModal(clusterId, momentId) {
         '<div class="aspect-[16/10] bg-black rounded-xl overflow-hidden relative">' +
           '<img src="' + escapeHtml(pm.main_img || '') + '" class="w-full h-full object-cover" alt="" onerror="this.style.opacity=\'0\';">' +
         '</div>' +
-        '<p class="text-xs text-zinc-200 font-normal leading-relaxed">"' + escapeHtml(pm.caption || 'Unfiltered moment.') + '"</p>' +
+        (String(pm.caption || '').trim() ? '<p class="text-xs text-zinc-200 font-normal leading-relaxed">"' + escapeHtml(pm.caption) + '"</p>' : '') +
       '</div>';
   }
 
