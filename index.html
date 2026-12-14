@@ -515,10 +515,10 @@
               </div>
               <div class="cursor-pointer overflow-hidden" onclick="viewChatPartnerProfile()">
                   <div class="flex items-center gap-1.5">
-                      <h2 id="headerChatName" class="text-sm font-bold text-white truncate max-w-[150px] tracking-wide">Student</h2>
+                      <h2 id="headerChatName" class="text-sm font-bold text-white truncate max-w-[150px] tracking-wide">Kindid Member</h2>
                   </div>
                   <div class="flex items-center gap-1.5 pt-0.5">
-                      <span id="headerChatHandle" class="text-[10px] text-zinc-400 font-mono-tag truncate">@student</span>
+                      <span id="headerChatHandle" class="text-[10px] text-zinc-400 font-mono-tag truncate">@member</span>
                       <span class="text-[8px] text-zinc-700 font-mono-tag">·</span>
                       <span id="headerChatPrivateBadge" class="text-[9px] text-zinc-500 font-mono-tag flex items-center gap-1 shrink-0 cursor-pointer hover:text-zinc-300 transition" onclick="event.stopPropagation(); openChatPrivacyScreen()" title="End-to-End Encrypted">
                           <svg aria-hidden="true" focusable="false" class="w-2.5 h-2.5 inline" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path></svg>
@@ -739,8 +739,8 @@
               </button>
               <button 
                 onclick="openCampusPage((document.getElementById('communityActiveName') && document.getElementById('communityActiveName').dataset.communityId) || state.activeCommunityId || state.activeCommunity || 'North City University')"
-                class="font-mono-tag text-[9px] text-amber-400 hover:text-white uppercase tracking-wider bg-zinc-900/90 border border-amber-500/30 px-2.5 py-1 rounded-md cursor-pointer hover:border-amber-400 transition active:scale-95 flex items-center gap-1">
-                <span>◉ VIEW COMMUNITY</span> <span>→</span>
+                class="font-mono-tag text-[10px] text-amber-400 hover:text-white uppercase tracking-wider bg-zinc-900/90 border border-amber-500/30 px-2.5 py-1 rounded-md cursor-pointer hover:border-amber-400 transition active:scale-95 flex items-center gap-1">
+                <span>VIEW COMMUNITY</span> <span>→</span>
               </button>
             </div>
 
@@ -755,22 +755,22 @@
             <div class="flex items-center justify-between">
               <div class="flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" id="communityPulseDot"></span>
-                <p class="font-mono-tag text-[8px] uppercase tracking-[.2em] text-amber-500 font-bold" id="communityPulseStatusLabel">HAPPENING NOW</p>
+                <p class="font-mono-tag text-[10px] uppercase tracking-widest text-amber-400 font-bold" id="communityPulseStatusLabel">HAPPENING NOW</p>
               </div>
-              <span class="font-mono-tag text-[8px] text-zinc-400" id="communityActiveCount">4 people active</span>
+              <span class="font-mono-tag text-[10px] text-zinc-400" id="communityActiveCount">Live pulse</span>
             </div>
 
             <!-- Horizontal preview tiles with OPEN PULSE card -->
             <div class="flex gap-2 overflow-x-auto no-scroll" id="communityPulsePreviewTiles">
-              <div class="w-14 h-16 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[9px]" onclick="openLivePulse()">
+              <div class="w-14 h-16 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-400 font-mono-tag text-[10px]" onclick="openLivePulse()">
                 <span>PULSE</span>
               </div>
-              <div class="w-14 h-16 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-600 font-mono-tag text-[9px]" onclick="openLivePulse()">
+              <div class="w-14 h-16 shrink-0 rounded-xl overflow-hidden relative border border-white/10 bg-zinc-900 shadow-md cursor-pointer flex items-center justify-center text-zinc-400 font-mono-tag text-[10px]" onclick="openLivePulse()">
                 <span>LIVE</span>
               </div>
               <div onclick="openLivePulse()" class="w-14 h-16 shrink-0 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-col items-center justify-center text-center cursor-pointer hover:bg-amber-500/20 active:scale-95 transition shadow-sm">
                 <span class="text-amber-400 text-[11px] font-bold font-mono-tag">OPEN</span>
-                <span class="text-[8px] text-amber-300 font-mono-tag font-bold">PULSE →</span>
+                <span class="text-[10px] text-amber-300 font-mono-tag font-bold">PULSE →</span>
               </div>
             </div>
           </div>
@@ -778,11 +778,7 @@
           <!-- 3. Recent Moments Feed -->
           <div class="space-y-3 pt-1">
             <div class="flex items-center justify-between px-1">
-              <div class="flex items-center gap-2">
-                <p class="font-mono-tag text-[9px] uppercase tracking-[.2em] text-zinc-400 font-bold">RECENT MOMENTS</p>
-                <span class="font-mono-tag text-[8px] text-zinc-500 bg-zinc-900 border border-zinc-800 px-2 py-0.5 rounded-full">PUBLIC COMMUNITIES</span>
-              </div>
-              <span class="font-mono-tag text-[9px] text-zinc-500">SCROLL DOWN ↓</span>
+              <p class="font-mono-tag text-[10px] uppercase tracking-widest text-zinc-400 font-bold">RECENT MOMENTS</p>
             </div>
 
             <!-- Loading Skeleton -->
@@ -895,7 +891,7 @@
                                 <rect x="25" y="20" width="75" height="45" rx="3" fill="#1F1F24" />
                                 <rect x="135" y="105" width="110" height="55" rx="3" fill="#1F1F24" />
                                 <rect x="275" y="85" width="75" height="75" rx="3" fill="#1F1F24" />
-                                <text x="145" y="138" fill="#71717A" font-size="8" font-family="monospace">CAMPUS BLK</text>
+                                <text x="145" y="138" fill="#71717A" font-size="8" font-family="monospace">LOCAL AREA</text>
                             </svg>
                         </div>
 
@@ -1591,7 +1587,7 @@
               <span class="text-[9px] text-zinc-500 font-mono-tag tracking-widest uppercase font-bold block">NEED AN IDEA?</span>
               <div class="grid grid-cols-3 gap-2">
                   <div class="bg-zinc-900 border border-zinc-800/80 rounded-xl p-2.5 text-center flex items-center justify-center min-h-[52px]">
-                      <p class="text-[10px] text-zinc-300 font-medium leading-tight">Your walk to class</p>
+                      <p class="text-[10px] text-zinc-300 font-medium leading-tight">Your walk outside</p>
                   </div>
                   <div class="bg-zinc-900 border border-zinc-800/80 rounded-xl p-2.5 text-center flex items-center justify-center min-h-[52px]">
                       <p class="text-[10px] text-zinc-300 font-medium leading-tight">What your desk looks like</p>
@@ -4664,8 +4660,8 @@
                     <img id="chatActionAvatar" src="" class="w-full h-full object-cover">
                 </div>
                 <div class="overflow-hidden min-w-0 flex-1">
-                    <h3 id="chatActionName" class="text-sm font-bold text-white truncate">Student</h3>
-                    <p id="chatActionHandle" class="text-xs text-zinc-500 font-mono-tag truncate">@student</p>
+                    <h3 id="chatActionName" class="text-sm font-bold text-white truncate">Kindid Member</h3>
+                    <p id="chatActionHandle" class="text-xs text-zinc-500 font-mono-tag truncate">@member</p>
                 </div>
             </div>
             <div class="space-y-1.5 text-xs">

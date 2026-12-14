@@ -12632,7 +12632,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 m_type = last_m.get("message_type") or ("moment" if last_m.get("moment_id") else "text")
                 preview_text = last_m.get("content") or ""
                 if m_type == "moment" or last_m.get("moment_id"):
-                    preview_text = "Shared a Moment · Campus"
+                    preview_text = "Shared a Moment · Community"
                     if last_m.get("moment_id"):
                         cursor.execute("SELECT campus FROM posts WHERE id = ?", (last_m["moment_id"],))
                         m_post = cursor.fetchone()
