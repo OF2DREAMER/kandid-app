@@ -1742,48 +1742,48 @@
       </div>
 
       <!-- Moment Detail Viewer Modal -->
-      <div class="modal-fullscreen" id="momentDetailModal" style="display:none;">
-        <div class="w-[90%] max-w-[360px] bg-zinc-950 border border-zinc-800 rounded-3xl p-3.5 space-y-3 shadow-2xl">
-          <div class="flex justify-between items-center pb-2 border-b border-zinc-900">
-            <div class="flex items-center gap-2">
-              <span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
-              <span class="text-[10px] font-mono-tag text-zinc-300 font-bold" id="momentDetailCampus">NORTH CITY UNIVERSITY</span>
+      <div class="modal-fullscreen" id="momentDetailModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="momentDetailCampus" onclick="if(event.target===this) closeMomentDetail()">
+        <div class="moment-detail-card w-full max-w-[360px] bg-zinc-950 border border-zinc-800 rounded-3xl p-3.5 shadow-2xl">
+          <div class="flex justify-between items-center pb-2 border-b border-zinc-900 gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span>
+              <span class="text-[10px] font-mono-tag text-zinc-300 font-bold truncate" id="momentDetailCampus">KINDID</span>
             </div>
-            <button class="text-zinc-400 hover:text-white font-mono-tag text-xs p-1 cursor-pointer" onclick="closeMomentDetail()">✕</button>
+            <button type="button" class="w-8 h-8 rounded-full bg-zinc-900/80 border border-zinc-800 text-zinc-400 hover:text-white font-mono-tag text-xs flex items-center justify-center shrink-0 cursor-pointer transition-colors" onclick="closeMomentDetail()" aria-label="Close moment detail">✕</button>
           </div>
           <!-- 4:5 Photographic Canvas with PiP -->
-          <div class="aspect-[4/5] rounded-2xl overflow-hidden relative border border-zinc-800 bg-black">
-            <img src="" id="momentDetailMainImg" class="w-full h-full object-cover">
-            <div class="absolute top-3 left-3 w-20 h-28 rounded-xl overflow-hidden border-2 border-white/40 shadow-xl bg-black cursor-pointer" onclick="swapMomentDetailPip()">
-              <img src="" id="momentDetailPipImg" class="w-full h-full object-cover">
+          <div class="moment-detail-stage aspect-[4/5] rounded-2xl overflow-hidden relative border border-zinc-800 bg-black">
+            <img src="" id="momentDetailMainImg" class="w-full h-full object-cover" alt="Moment photo" decoding="async" onerror="this.style.opacity='0';">
+            <div class="moment-detail-pip absolute top-3 left-3 w-20 h-28 rounded-xl overflow-hidden border-2 border-white/40 shadow-xl bg-black cursor-pointer" onclick="swapMomentDetailPip()" title="Tap to swap views">
+              <img src="" id="momentDetailPipImg" class="w-full h-full object-cover" alt="Front camera view" decoding="async" onerror="this.style.opacity='0';">
             </div>
-            <div class="absolute bottom-2.5 left-2.5 right-2.5 flex justify-between items-center text-[8px] text-zinc-300 font-mono-tag bg-black/70 px-2 py-1 rounded-lg backdrop-blur">
-              <span id="momentDetailExif">ISO 400 · f/2.8 · 1/250s</span>
-              <span id="momentDetailTime" class="text-amber-400 font-bold">TODAY</span>
+            <div class="moment-detail-meta-bar absolute bottom-2.5 left-2.5 right-2.5 flex justify-between items-center gap-2 text-[10px] text-zinc-300 font-mono-tag bg-black/75 px-2.5 py-1 rounded-lg backdrop-blur">
+              <span id="momentDetailExif" class="truncate">RAW DUAL CAPTURE</span>
+              <span id="momentDetailTime" class="text-amber-400 font-bold shrink-0">TODAY</span>
             </div>
           </div>
-          <p class="text-xs text-zinc-200 font-normal leading-relaxed px-1" id="momentDetailCaption"></p>
+          <p class="text-xs text-zinc-200 font-normal leading-relaxed px-0.5" id="momentDetailCaption"></p>
 
           <!-- Audio Player Bar (if moment has audio) -->
-          <div id="momentDetailAudioBar" style="display:none;" class="bg-zinc-900 border border-amber-500/30 rounded-xl px-3 py-2 flex items-center justify-between shadow-inner">
-            <div class="flex items-center gap-2">
-              <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-              <span class="text-[9px] text-zinc-300 font-mono-tag font-bold">3.0s Ambient Sound</span>
+          <div id="momentDetailAudioBar" style="display:none;" class="bg-zinc-900 border border-amber-500/30 rounded-xl px-3 py-2 flex items-center justify-between gap-2 shadow-inner">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"></span>
+              <span class="text-[10px] text-zinc-300 font-mono-tag font-bold truncate">3.0s Ambient Sound</span>
             </div>
-            <button id="momentDetailPlayAudioBtn" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-[8px] font-mono-tag rounded-lg flex items-center gap-1 transition shadow-sm cursor-pointer" onclick="playCurrentModalAudio()">
-              <span>▶ PLAY SOUND</span>
+            <button type="button" id="momentDetailPlayAudioBtn" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-[10px] font-mono-tag rounded-lg flex items-center gap-1 transition shadow-sm cursor-pointer shrink-0" onclick="playCurrentModalAudio()">
+              <span>▶ PLAY</span>
             </button>
           </div>
 
           <!-- Bottom Action Row: Author Tag, Share Button & Delete Button -->
-          <div class="flex items-center justify-between pt-2 border-t border-zinc-900 gap-2 flex-wrap">
-            <span class="text-[9px] text-zinc-500 font-mono-tag" id="momentDetailAuthorHandle">@author</span>
-            <div class="flex items-center gap-2">
-              <button id="momentDetailShareWhatsAppBtn" class="px-2.5 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 font-mono-tag text-[9px] font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 shadow-sm active:scale-95" onclick="shareCurrentModalToWhatsAppStatus()" title="Share to WhatsApp Status">
-                <span>↗</span> <span>Share to WhatsApp Status</span>
+          <div class="flex items-center justify-between pt-2 border-t border-zinc-900 gap-2">
+            <span class="text-[11px] text-zinc-400 font-mono-tag min-w-0 flex-1 truncate" id="momentDetailAuthorHandle">@author</span>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" id="momentDetailShareWhatsAppBtn" class="px-2.5 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 font-mono-tag text-[10px] font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 whitespace-nowrap" onclick="shareCurrentModalToWhatsAppStatus()" title="Share to WhatsApp Status" aria-label="Share to WhatsApp Status">
+                <span>↗</span> <span>WhatsApp</span>
               </button>
-              <button id="momentDetailDeleteBtn" class="px-2.5 py-1.5 bg-red-950/40 hover:bg-red-900/60 border border-red-500/40 text-red-400 hover:text-red-300 font-mono-tag text-[9px] font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1" onclick="handleDeleteCurrentMoment()">
-                <span>🗑️</span> <span>DELETE</span>
+              <button type="button" id="momentDetailDeleteBtn" class="px-2.5 py-1.5 bg-red-950/40 hover:bg-red-900/60 border border-red-500/40 text-red-400 hover:text-red-300 font-mono-tag text-[10px] font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1 whitespace-nowrap" onclick="handleDeleteCurrentMoment()">
+                <span>🗑️</span> <span>Delete</span>
               </button>
             </div>
           </div>
