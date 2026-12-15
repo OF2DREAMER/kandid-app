@@ -1916,8 +1916,6 @@ def destroy_cloudinary_asset(public_id, resource_type="image"):
         print(f"❌ [CLOUDINARY CLEANUP ERROR] {e}")
         return False
 
-
-
 class ChatAttachmentStorageError(Exception):
     """Sanitized storage failure carrying HTTP status, error_code, and client-safe message."""
 
