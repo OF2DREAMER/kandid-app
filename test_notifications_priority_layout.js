@@ -152,6 +152,76 @@ check('filter "all" reveals #notificationsRequestsSection and hides empty placeh
     listContainer.children[1].innerHTML.includes('line-clamp-2') &&
     listContainer.children[1].innerHTML.includes('text-[10px] text-zinc-400'));
 
+  // Regression: "1 MONTH AGO" must never match "h ago" into TODAY while "12 MIN AGO".."41 MIN AGO" fall into EARLIER
+  const now = Date.now();
+  listContainer.children = [];
+  ctx.apiRequest = async () => ({
+    success: true,
+    notifications: [
+      { type: 'reaction', title: 'Reaction from @founder', time_ago: '1 MONTH AGO', created_at: new Date(now - 32 * 86400 * 1000).toISOString(), is_read: 0 },
+      { type: 'message', title: 'Message from @suraj0786kumar9yu', time_ago: '40 MIN AGO', created_at: new Date(now - 40 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19), is_read: 0 },
+      { type: 'message', title: 'Message from @suraj0786kumar9yu', time_ago: '12 MIN AGO', created_at: new Date(now - 12 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19), is_read: 0 },
+      { type: 'connection_accepted', title: 'suraj kumar accepted your connection request', time_ago: '41 MIN AGO', created_at: new Date(now - 41 * 60 * 1000).toISOString(), is_read: 0 },
+    ],
+    unreadCount: 4,
+  });
+  await ctx.loadNotifications();
+  const labelsWithTs = listContainer.children.map((c) => c.innerHTML);
+  const idxToday = labelsWithTs.findIndex((s) => s.includes('>TODAY<'));
+  const idxEarlier = labelsWithTs.findIndex((s) => s.includes('>EARLIER<'));
+  const idx12Min = labelsWithTs.findIndex((s) => s.includes('12 MIN AGO'));
+  const idx41Min = labelsWithTs.findIndex((s) => s.includes('41 MIN AGO'));
+  const idxMonth = labelsWithTs.findIndex((s) => s.includes('1 MONTH AGO'));
+  check('mixed timestamps sort newest-first and group recent MIN AGO under TODAY and 1 MONTH AGO under EARLIER',
+    idxToday === 0 &&
+    idx12Min > idxToday &&
+    idx41Min > idx12Min &&
+    idxEarlier > idx41Min &&
+    idxMonth > idxEarlier);
+
+  // Regression: time_ago fallback without created_at uses strict word-boundary token matching
+  listContainer.children = [];
+  ctx.apiRequest = async () => ({
+    success: true,
+    notifications: [
+      { type: 'reaction', title: 'Reaction from @founder', time_ago: '1 MONTH AGO', is_read: 0 },
+      { type: 'message', title: 'Message from @suraj0786kumar9yu', time_ago: '12 MIN AGO', is_read: 0 },
+      { type: 'reaction', title: 'Rohan reacted', time_ago: '3 HR AGO', is_read: 0 },
+      { type: 'reaction', title: 'Ananya reacted', time_ago: 'JUST NOW', is_read: 0 },
+      { type: 'connection_request', title: 'Priya requested', time_ago: '2 DAYS AGO', is_read: 0 },
+    ],
+    unreadCount: 5,
+  });
+  await ctx.loadNotifications();
+  const labelsFallback = listContainer.children.map((c) => c.innerHTML);
+  const fToday = labelsFallback.findIndex((s) => s.includes('>TODAY<'));
+  const fEarlier = labelsFallback.findIndex((s) => s.includes('>EARLIER<'));
+  check('time_ago fallback keeps MIN AGO, HR AGO, and JUST NOW under TODAY and pushes 1 MONTH AGO & 2 DAYS AGO to EARLIER',
+    fToday === 0 &&
+    fEarlier > fToday &&
+    labelsFallback.slice(fToday + 1, fEarlier).some((s) => s.includes('12 MIN AGO')) &&
+    labelsFallback.slice(fToday + 1, fEarlier).some((s) => s.includes('3 HR AGO')) &&
+    labelsFallback.slice(fToday + 1, fEarlier).some((s) => s.includes('JUST NOW')) &&
+    labelsFallback.slice(fEarlier + 1).some((s) => s.includes('1 MONTH AGO')) &&
+    labelsFallback.slice(fEarlier + 1).some((s) => s.includes('2 DAYS AGO')));
+
+  // Regression: 0 today notifications must not label old items as TODAY
+  listContainer.children = [];
+  ctx.apiRequest = async () => ({
+    success: true,
+    notifications: [
+      { type: 'connection_request', title: 'Priya requested', time_ago: '2 DAYS AGO', created_at: new Date(now - 2 * 86400 * 1000).toISOString(), is_read: 0 },
+      { type: 'reaction', title: 'Reaction from @founder', time_ago: '1 MONTH AGO', created_at: new Date(now - 32 * 86400 * 1000).toISOString(), is_read: 0 },
+    ],
+    unreadCount: 2,
+  });
+  await ctx.loadNotifications();
+  const labelsNoToday = listContainer.children.map((c) => c.innerHTML);
+  check('omits TODAY section when all alerts are older than today instead of faking old alerts under TODAY',
+    !labelsNoToday.some((s) => s.includes('>TODAY<')) &&
+    labelsNoToday[0].includes('>EARLIER<') &&
+    labelsNoToday.length === 3);
+
   console.log('\n' + (checks - failures) + '/' + checks + ' checks passed');
   if (failures > 0) process.exit(1);
 })();

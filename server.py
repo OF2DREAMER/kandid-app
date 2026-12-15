@@ -7130,16 +7130,30 @@ def get_creator_intelligence_context(conn, user_id: str, community_id: str):
         "insights": insights
     }
 
-def format_time_ago(created_at_str: str) -> str:
+def _parse_utc_timestamp(created_at_str: str):
     if not created_at_str:
-        return "JUST NOW"
+        return None
     try:
         s = str(created_at_str).strip()
+        if not s:
+            return None
         if " " in s and "T" not in s:
-            s = s.replace(" ", "T")
+            s = s.replace(" ", "T", 1)
         if not s.endswith("Z") and "+" not in s and "-" not in s[10:]:
             s += "Z"
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except Exception:
+        return None
+
+def _notif_sort_key(row):
+    dt = _parse_utc_timestamp(row.get("created_at", ""))
+    return (dt or datetime.min.replace(tzinfo=timezone.utc), str(row.get("id") or ""))
+
+def format_time_ago(created_at_str: str) -> str:
+    dt = _parse_utc_timestamp(created_at_str)
+    if dt is None:
+        return "JUST NOW"
+    try:
         now = datetime.now(timezone.utc)
         diff = (now - dt).total_seconds()
         if diff < 60:
@@ -13218,7 +13232,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
             user_id = user["id"]
             conn = get_db()
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30", (user_id,))
+            cursor.execute(
+                "SELECT * FROM notifications WHERE user_id = ? ORDER BY REPLACE(COALESCE(created_at, ''), ' ', 'T') DESC, id DESC LIMIT 30",
+                (user_id,),
+            )
             rows = cursor.fetchall()
             notifs = []
             for r in rows:
@@ -13231,6 +13248,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     item["avatar_url"] = item.get("actor_avatar") or ""
                 item["time_ago"] = format_time_ago(item.get("created_at", ""))
                 notifs.append(item)
+
+            notifs.sort(key=_notif_sort_key, reverse=True)
 
             unread = sum(1 for n in notifs if n.get("is_read") == 0)
 
@@ -19869,9 +19888,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 cursor.execute("SELECT COUNT(*) FROM friendships WHERE friend_id = ? AND status = 'pending'", (user["id"],))
                 pending_requests_count = cursor.fetchone()[0]
 
-                cursor.execute("SELECT id, title, body, type, created_at, sender_id, actor_name, actor_avatar FROM notifications WHERE user_id = ? AND is_read = 0 ORDER BY created_at DESC LIMIT 1", (user["id"],))
-                latest_notif = cursor.fetchone()
-                latest_dict = dict(latest_notif) if latest_notif else None
+                cursor.execute(
+                    "SELECT id, title, body, type, created_at, sender_id, actor_name, actor_avatar FROM notifications WHERE user_id = ? AND is_read = 0 ORDER BY REPLACE(COALESCE(created_at, ''), ' ', 'T') DESC, id DESC LIMIT 30",
+                    (user["id"],),
+                )
+                unread_rows = [dict(r) for r in cursor.fetchall()]
+                latest_dict = max(unread_rows, key=_notif_sort_key) if unread_rows else None
                 if latest_dict:
                     latest_dict["time_ago"] = format_time_ago(latest_dict.get("created_at", ""))
                 

@@ -16344,23 +16344,61 @@ async function loadNotifications() {
       return;
     }
 
-    // Partition notifications into TODAY and EARLIER
+    // Sort newest-first when timestamps exist, then partition into TODAY vs EARLIER
+    // using parsed UTC timestamps and strict word-boundary token matching (never naive .includes('h ago')).
+    function parseNotifTimestamp(raw) {
+      if (typeof raw !== 'string') return NaN;
+      var s = raw.trim();
+      if (!s) return NaN;
+      if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s) && s.indexOf('T') === -1) {
+        s = s.replace(' ', 'T');
+      }
+      if (/^\d{4}-\d{2}-\d{2}T/.test(s) && !/[zZ]|[+\-]\d{2}:?\d{2}$/.test(s)) {
+        s += 'Z';
+      }
+      var ms = Date.parse(s);
+      return Number.isFinite(ms) ? ms : NaN;
+    }
+
+    function isTodayNotification(n, nowMs) {
+      var ts = parseNotifTimestamp(n && (n.created_at || n.createdAt));
+      if (Number.isFinite(ts)) {
+        var ageMs = nowMs - ts;
+        if (ageMs < 0) return true;
+        var dt = new Date(ts);
+        var now = new Date(nowMs);
+        var sameLocalDay =
+          dt.getFullYear() === now.getFullYear() &&
+          dt.getMonth() === now.getMonth() &&
+          dt.getDate() === now.getDate();
+        return sameLocalDay || ageMs < 24 * 3600 * 1000;
+      }
+      var tAgo = String((n && (n.time_ago || n.timeAgo)) || '').toLowerCase().trim();
+      if (/^(just now|today|recent)$/.test(tAgo)) return true;
+      return /\b\d+\s*(?:min|mins|minute|minutes|hr|hrs|hour|hours|m|h)\s+ago\b/.test(tAgo) ||
+        /^\d+\s*(?:m|h)$/.test(tAgo);
+    }
+
+    var nowMs = Date.now();
+    var orderedNotifs = notifs.slice().sort(function(a, b) {
+      var ta = parseNotifTimestamp(a && (a.created_at || a.createdAt));
+      var tb = parseNotifTimestamp(b && (b.created_at || b.createdAt));
+      if (Number.isFinite(ta) && Number.isFinite(tb)) return tb - ta;
+      if (Number.isFinite(ta)) return -1;
+      if (Number.isFinite(tb)) return 1;
+      return 0;
+    });
+
     var todayNotifs = [];
     var earlierNotifs = [];
 
-    notifs.forEach(function(n) {
-      var tAgo = (n.time_ago || n.timeAgo || '').toLowerCase();
-      if (tAgo.includes('just now') || tAgo.includes('m ago') || tAgo.includes('h ago') || tAgo.includes('today')) {
+    orderedNotifs.forEach(function(n) {
+      if (isTodayNotification(n, nowMs)) {
         todayNotifs.push(n);
       } else {
         earlierNotifs.push(n);
       }
     });
-
-    if (todayNotifs.length === 0 && earlierNotifs.length > 0) {
-      todayNotifs = earlierNotifs.slice(0, 3);
-      earlierNotifs = earlierNotifs.slice(3);
-    }
 
     function renderNotifItem(n) {
       var item = document.createElement('div');
