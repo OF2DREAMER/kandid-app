@@ -285,7 +285,7 @@ class ReactionNotificationBase(unittest.TestCase):
         conn.close()
         try:
             status, body = self._react("🔥")
-            self.assertGreaterEqual(status, 500, body)
+            self.assertEqual(status, 503, body)
             self.assertFalse(body.get("success"), body)
             self.assertEqual(body.get("code"), "REACTION_NOT_SAVED", body)
             self.assertEqual(self._reaction_rows(), [], "no reaction may be persisted")

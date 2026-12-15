@@ -1,7 +1,11 @@
 """Authorization parity between POST /api/react and GET /api/moment/<id>.
 
-Every case asserts the two endpoints make the same allow/reject decision.
-Documented differences are status codes only (blocked, moderated, suspended).
+Every shared rule asserts the two endpoints make the same allow/reject
+decision. Documented differences are status codes only (blocked, moderated,
+suspended), plus two intentional fail-closed denials where reactions are
+stricter: an explicit community_suspensions row also denies a public community
+moment, and a malformed (non-string) cluster reference denies reactions while
+retrieval ignores an unresolvable cluster id.
 """
 import base64
 import json
@@ -444,6 +448,82 @@ class ReactionAuthorizationParityTests(unittest.TestCase):
         self.assertEqual(react_status, 403)
         self.assertEqual(get_status, 404)
         self.assertEqual(self._counts("p_matrix_block"), (0, 0))
+
+    # --- P2-1 mixed-case moderation --------------------------------------
+    def test_09_mixed_case_moderation_rejected_before_side_effects(self):
+        upload_dir = tempfile.mkdtemp(prefix="kandid_mod_uploads_")
+        server.STATIC_DIR = upload_dir
+        try:
+            photo = _png_data_url()
+            variants = (
+                "hidden", "Hidden", "HIDDEN",
+                "removed", "Removed", "REMOVED",
+                "suspended", "Suspended", "SUSPENDED",
+            )
+            for index, value in enumerate(variants):
+                pid = "p_mod_%d" % index
+                self._post(pid, moderation_status=value)
+                status, body = self._react(pid, photo=photo)
+                self.assertEqual(status, 403, (value, body))
+                self.assertFalse(body.get("success"), (value, body))
+                self.assertEqual(body.get("code"), "MOMENT_MODERATED", (value, body))
+                self.assertEqual(self._counts(pid), (0, 0), value)
+                get_status, get_body = self._get(pid)
+                self.assertEqual(get_status, 404, (value, get_body))
+                self.assertFalse(os.path.isdir(os.path.join(upload_dir, "uploads")), value)
+        finally:
+            server.STATIC_DIR = self._orig_static
+            shutil.rmtree(upload_dir, ignore_errors=True)
+
+    # --- P3-2 intentional stricter denial for explicit suspension ----------
+    def test_10_public_community_explicit_suspension_reaction_denied(self):
+        self._community("c_pub_susp", "public")
+        self._post("p_pub_susp", primary_community_id="c_pub_susp")
+        conn = server.get_db()
+        conn.execute(
+            "INSERT INTO community_suspensions (id, community_id, user_id) VALUES (?,?,?)",
+            ("susp_pub_1", "c_pub_susp", "u_other"),
+        )
+        conn.commit()
+        conn.close()
+
+        status, body = self._react("p_pub_susp")
+        self.assertEqual(status, 403, body)
+        self.assertFalse(body.get("success"), body)
+        self.assertEqual(body.get("code"), "COMMUNITY_SUSPENDED", body)
+        self.assertEqual(self._counts("p_pub_susp"), (0, 0))
+
+        # Retrieval is intentionally unchanged and still allows the public
+        # moment. The reaction endpoint is the stricter fail-closed endpoint.
+        get_status, get_body = self._get("p_pub_susp")
+        self.assertEqual(get_status, 200, get_body)
+
+    # --- Owner Drop and malformed association references ------------------
+    def test_11_owner_drop_and_malformed_refs_denied(self):
+        self._post("p_owner_drop", drop_id="drop_owner")
+        self.assertEqual(self._react("p_owner_drop", token=OWNER_TOKEN)[0], 404)
+        self.assertEqual(self._get("p_owner_drop", token=OWNER_TOKEN)[0], 404)
+        self.assertEqual(self._counts("p_owner_drop"), (0, 0))
+
+        self.assertEqual(server._moment_ref("  c1  "), ("c1", False))
+        self.assertEqual(server._moment_ref(""), ("", False))
+        self.assertEqual(server._moment_ref(None), ("", False))
+        self.assertEqual(server._moment_ref(["c1"]), ("", True))
+        self.assertEqual(server._moment_ref({"id": "c1"}), ("", True))
+        self.assertEqual(server._moment_ref(123), ("", True))
+
+        self._community("c_ref_ok", "public")
+        self._post("p_bad_context", context_community_id=b"c_ref_ok")
+        react_status, get_status = self._assert_rejected("p_bad_context")
+        self.assertEqual(react_status, 404)
+        self.assertEqual(get_status, 404)
+
+        # Malformed cluster reference: reaction denies fail-closed. Retrieval
+        # ignores the unresolvable cluster id (documented difference).
+        self._post("p_bad_cluster", cluster_id=b"cl_malformed")
+        status, body = self._react("p_bad_cluster")
+        self.assertEqual(status, 404, body)
+        self.assertEqual(self._counts("p_bad_cluster"), (0, 0))
 
 
 if __name__ == "__main__":
