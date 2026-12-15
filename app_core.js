@@ -7787,15 +7787,55 @@ const KandidCameraEngine = {
     }
   },
 
+  _stopStreamTracksSafe(stream) {
+    if (!stream || !stream.getTracks) return;
+    try {
+      var tracks = stream.getTracks();
+      for (var i = 0; i < tracks.length; i++) {
+        var t = tracks[i];
+        if (!t) continue;
+        if (t.kind === 'video' && t.applyConstraints && t.getCapabilities) {
+          try {
+            var caps = t.getCapabilities();
+            if (caps && caps.torch) {
+              var p = t.applyConstraints({ advanced: [{ torch: false }] });
+              if (p && p.catch) p.catch(function() {});
+            }
+          } catch (e) {}
+        }
+        try { t.stop(); } catch (e) {}
+      }
+    } catch (e) {}
+  },
+
+  async _applyTorchToStream(stream, enableTorch) {
+    var target = Boolean(enableTorch);
+    if (!target) this._hardwareTorchApplied = false;
+    if (!stream || !stream.getVideoTracks) return false;
+    var track = stream.getVideoTracks()[0];
+    if (!track || !track.getCapabilities || !track.applyConstraints) return false;
+    try {
+      var caps = track.getCapabilities();
+      if (!caps || !caps.torch) return false;
+      await track.applyConstraints({ advanced: [{ torch: target }] });
+      this._hardwareTorchApplied = target;
+      return true;
+    } catch (e) {
+      if (!target) this._hardwareTorchApplied = false;
+      return false;
+    }
+  },
+
   // Releases every stream this engine owns, without touching UI state.
   _releaseStreams() {
+    this._hardwareTorchApplied = false;
     if (this.mainStream) {
-      try { this.mainStream.getTracks().forEach(function(t) { t.stop(); }); } catch(e){}
+      this._stopStreamTracksSafe(this.mainStream);
       this.mainStream = null;
     }
     var mainVideo = document.getElementById('cameraMainVideo');
     if (mainVideo && mainVideo.srcObject) {
-      try { mainVideo.srcObject.getTracks().forEach(function(t) { t.stop(); }); } catch(e){}
+      this._stopStreamTracksSafe(mainVideo.srcObject);
       try { mainVideo.srcObject = null; } catch(e){}
     }
     state.mainMediaStream = null;
@@ -8116,23 +8156,20 @@ const KandidCameraEngine = {
 
     // 1. Fully stop and release previous camera hardware streams
     this._detachTrackHandlers();
+    this._hardwareTorchApplied = false;
+    if (state && typeof state === 'object') state.cameraZoom = 1.0;
+    var zoomEl = document.getElementById('cameraZoomIndicator');
+    if (zoomEl) zoomEl.textContent = '1.0x';
     if (this.mainStream) {
-      try {
-        this.mainStream.getTracks().forEach(function(t) { t.stop(); });
-      } catch(e){}
+      this._stopStreamTracksSafe(this.mainStream);
       this.mainStream = null;
     }
     if (state.mainMediaStream) {
-      try {
-        state.mainMediaStream.getTracks().forEach(function(t) { t.stop(); });
-      } catch(e){}
+      this._stopStreamTracksSafe(state.mainMediaStream);
       state.mainMediaStream = null;
     }
     if (mainVideo && mainVideo.srcObject) {
-      try {
-        var oldTracks = mainVideo.srcObject.getTracks ? mainVideo.srcObject.getTracks() : [];
-        oldTracks.forEach(function(t) { t.stop(); });
-      } catch(e){}
+      this._stopStreamTracksSafe(mainVideo.srcObject);
       mainVideo.srcObject = null;
     }
 
@@ -8247,6 +8284,9 @@ const KandidCameraEngine = {
 
       // C2: watch this specific track for interruption while it is the live one.
       if (gen === this._gen) this._attachTrackHandlers(stream);
+      if (gen === this._gen && this.activeFacing === 'environment' && state && state.cameraFlashEnabled) {
+        await this._applyTorchToStream(stream, true);
+      }
       if (mainImg) mainImg.classList.add('hidden');
       return true;
     }
@@ -8277,14 +8317,36 @@ const KandidCameraEngine = {
     var statusSub = document.getElementById('cameraDualStatusSub');
 
     var startFacing = this.activeFacing || 'environment';
+    var engineRef = this;
+    var flashEnabled = Boolean(state && state.cameraFlashEnabled);
+    var triggerCaptureFlash = async function(facingMode) {
+      if (!flash) return;
+      var activeTrack = (state && state.mainMediaStream && state.mainMediaStream.getVideoTracks)
+        ? state.mainMediaStream.getVideoTracks()[0]
+        : null;
+      var hardwareTorchActive = Boolean(
+        flashEnabled &&
+        facingMode === 'environment' &&
+        activeTrack &&
+        activeTrack.getCapabilities &&
+        activeTrack.getCapabilities().torch &&
+        engineRef._hardwareTorchApplied
+      );
+      var useScreenFlash = flashEnabled && !hardwareTorchActive;
+      flash.style.opacity = useScreenFlash ? '1' : '0.32';
+      if (useScreenFlash) {
+        await new Promise(function(r) { setTimeout(r, 90); });
+      }
+    };
+    var clearCaptureFlash = function() {
+      if (!flash) return;
+      setTimeout(function() { flash.style.opacity = '0'; }, 120);
+    };
 
     // ==========================================
     // STEP 1: SNAP FIRST FRAME (CURRENT VIEW)
     // ==========================================
-    if (flash) {
-      flash.style.opacity = '1';
-      setTimeout(function() { flash.style.opacity = '0'; }, 120);
-    }
+    await triggerCaptureFlash(startFacing);
     if (navigator.vibrate) try { navigator.vibrate(45); } catch(e){}
 
     var firstCanvas = null;
@@ -8295,6 +8357,7 @@ const KandidCameraEngine = {
         firstFrameData = await kandidSerializeCanvasJpeg(firstCanvas, 0.98);
       }
     }
+    clearCaptureFlash();
 
     if (startFacing === 'user') {
       this.frontFrame = firstFrameData;
@@ -8362,10 +8425,7 @@ const KandidCameraEngine = {
     // STEP 3: SNAP SECOND FRAME
     // ==========================================
     this.setState('CAPTURING_FRONT');
-    if (flash) {
-      flash.style.opacity = '1';
-      setTimeout(function() { flash.style.opacity = '0'; }, 120);
-    }
+    await triggerCaptureFlash(nextFacing);
     if (navigator.vibrate) try { navigator.vibrate(40); } catch(e){}
 
     var secondCanvas = null;
@@ -8376,6 +8436,7 @@ const KandidCameraEngine = {
         secondFrameData = await kandidSerializeCanvasJpeg(secondCanvas, 0.98);
       }
     }
+    clearCaptureFlash();
 
     if (nextFacing === 'user') {
       this.frontFrame = secondFrameData;
@@ -8565,6 +8626,7 @@ const KandidCameraEngine = {
     this.clearCameraError();
     this._lastError = null;
     this._readyInfo = null;
+    this._hardwareTorchApplied = false;
     this._detachTrackHandlers();
     this._clearMuteGrace();
     this._studioActiveAtHide = false;
@@ -8574,27 +8636,24 @@ const KandidCameraEngine = {
     this._recoveredThisCycle = false;
     this._autoRecoveryCount = 0;
     if (this.mainStream) {
-      try {
-        this.mainStream.getTracks().forEach(function(t) { t.stop(); });
-      } catch(e){}
+      this._stopStreamTracksSafe(this.mainStream);
       this.mainStream = null;
     }
     if (this.pipStream) {
-      try {
-        this.pipStream.getTracks().forEach(function(t) { t.stop(); });
-      } catch(e){}
+      this._stopStreamTracksSafe(this.pipStream);
       this.pipStream = null;
     }
     var mainVideo = document.getElementById('cameraMainVideo');
     if (mainVideo && mainVideo.srcObject) {
-      try {
-        var liveTracks = mainVideo.srcObject.getTracks ? mainVideo.srcObject.getTracks() : [];
-        liveTracks.forEach(function(t) { t.stop(); });
-      } catch(e){}
+      this._stopStreamTracksSafe(mainVideo.srcObject);
       mainVideo.srcObject = null;
     }
     state.mainMediaStream = null;
     state.pipMediaStream = null;
+    if (state && typeof state === 'object') {
+      state.cameraFlashEnabled = false;
+      state.cameraZoom = 1.0;
+    }
     this._setShutterEnabled(true);
     this.setState('IDLE');
   }
@@ -8647,6 +8706,9 @@ async function openCameraStudio(source, communityId) {
     state.activeClusterContextName = null;
     state.reviewCameraContext = null;
   }
+  if (KandidCameraEngine.state === 'IDLE' || KandidCameraEngine.state === 'ERROR') {
+    if (typeof resetCameraControlsUI === 'function') resetCameraControlsUI();
+  }
   await KandidCameraEngine.initialize();
 }
 window.openCameraStudio = openCameraStudio;
@@ -8654,6 +8716,7 @@ window.openCameraStudio = openCameraStudio;
 var cameraModalHideTimer = null;
 function closeCameraStudio() {
   KandidCameraEngine.stop();
+  if (typeof resetCameraControlsUI === 'function') resetCameraControlsUI();
   var hud = document.getElementById('cameraDualCaptureHUD');
   if (hud) hud.style.display = 'none';
   var modal = document.getElementById('cameraStudioModal');
@@ -8708,49 +8771,90 @@ window.retryCameraStudio = async function () {
 };
 
 var isFlashEnabled = false;
-async function triggerFlashSimulation() {
-  isFlashEnabled = !isFlashEnabled;
+var currentCameraZoom = 1.0;
+
+function syncCameraFlashUI(enabled) {
+  var active = Boolean(enabled);
   var flashBtn = document.getElementById('cameraPreviewFlashBtn');
   var flashSlash = document.getElementById('cameraFlashSlashLine');
-  if (flashSlash) flashSlash.style.display = isFlashEnabled ? 'none' : 'block';
+  if (flashSlash) flashSlash.style.display = active ? 'none' : 'block';
   if (flashBtn) {
-    if (isFlashEnabled) {
-      flashBtn.classList.add('text-amber-400');
-      flashBtn.classList.remove('text-white/90');
+    flashBtn.classList.remove('text-white/90');
+    if (active) {
+      flashBtn.classList.add('text-amber-400', 'border-amber-400/50', 'bg-amber-500/20');
+      flashBtn.classList.remove('text-white', 'border-white/15', 'bg-black/50', 'hover:bg-black/65');
     } else {
-      flashBtn.classList.remove('text-amber-400');
-      flashBtn.classList.add('text-white/90');
+      flashBtn.classList.remove('text-amber-400', 'border-amber-400/50', 'bg-amber-500/20');
+      flashBtn.classList.add('text-white', 'border-white/15', 'bg-black/50', 'hover:bg-black/65');
     }
+    if (flashBtn.setAttribute) {
+      flashBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    flashBtn.title = active ? 'Flash: On' : 'Flash: Off';
   }
+}
 
-  // If rear camera supports hardware torch, toggle torch constraint
-  if (state.mainMediaStream && state.cameraFacingMode === 'environment') {
-    try {
-      var track = state.mainMediaStream.getVideoTracks()[0];
-      if (track && track.getCapabilities && track.getCapabilities().torch) {
-        await track.applyConstraints({ advanced: [{ torch: isFlashEnabled }] });
-      }
-    } catch(e) {}
+function resetCameraControlsUI() {
+  isFlashEnabled = false;
+  currentCameraZoom = 1.0;
+  if (typeof state === 'object' && state) {
+    state.cameraFlashEnabled = false;
+    state.cameraZoom = 1.0;
   }
-
+  syncCameraFlashUI(false);
   var flash = document.getElementById('cameraFlashOverlay');
-  if (flash) {
-    flash.style.opacity = '1';
-    setTimeout(function() { flash.style.opacity = '0'; }, 160);
+  if (flash) flash.style.opacity = '0';
+  var zoomEl = document.getElementById('cameraZoomIndicator');
+  if (zoomEl) zoomEl.textContent = '1.0x';
+}
+
+async function triggerFlashSimulation() {
+  isFlashEnabled = !isFlashEnabled;
+  if (typeof state === 'object' && state) {
+    state.cameraFlashEnabled = isFlashEnabled;
   }
-  showToast(isFlashEnabled ? 'Flash Active ⚡' : 'Flash Off');
+  syncCameraFlashUI(isFlashEnabled);
+
+  var stream = (KandidCameraEngine && KandidCameraEngine.mainStream) || (state && state.mainMediaStream) || null;
+  var flash = document.getElementById('cameraFlashOverlay');
+
+  if (!isFlashEnabled) {
+    if (flash) flash.style.opacity = '0';
+    if (KandidCameraEngine && typeof KandidCameraEngine._applyTorchToStream === 'function') {
+      await KandidCameraEngine._applyTorchToStream(stream, false);
+    }
+    showToast('Flash Off');
+    return;
+  }
+
+  var facing = (KandidCameraEngine && KandidCameraEngine.activeFacing) || (state && state.cameraFacingMode) || 'environment';
+  if (facing === 'user') {
+    if (KandidCameraEngine) KandidCameraEngine._hardwareTorchApplied = false;
+    showToast('Screen Selfie Flash ON ⚡');
+    return;
+  }
+
+  var torchApplied = false;
+  if (KandidCameraEngine && typeof KandidCameraEngine._applyTorchToStream === 'function') {
+    torchApplied = await KandidCameraEngine._applyTorchToStream(stream, true);
+  }
+  showToast(torchApplied ? 'Flash Torch ON ⚡' : 'Screen Flash ON ⚡ (Torch N/A)');
 }
 window.triggerFlashSimulation = triggerFlashSimulation;
 
-var currentCameraZoom = 1.0;
 async function cycleCameraZoom() {
-  currentCameraZoom = (currentCameraZoom === 1.0) ? 2.0 : 1.0;
+  var curr = (typeof state === 'object' && state && state.cameraZoom) ? state.cameraZoom : currentCameraZoom;
+  currentCameraZoom = (curr === 1.0) ? 2.0 : 1.0;
+  if (typeof state === 'object' && state) {
+    state.cameraZoom = currentCameraZoom;
+  }
   var zoomEl = document.getElementById('cameraZoomIndicator');
   if (zoomEl) zoomEl.textContent = currentCameraZoom.toFixed(1) + 'x';
 
-  if (state.mainMediaStream) {
+  var activeStream = (KandidCameraEngine && KandidCameraEngine.mainStream) || (state && state.mainMediaStream) || null;
+  if (activeStream && activeStream.getVideoTracks) {
     try {
-      var track = state.mainMediaStream.getVideoTracks()[0];
+      var track = activeStream.getVideoTracks()[0];
       if (track && track.getCapabilities && track.getCapabilities().zoom) {
         var caps = track.getCapabilities().zoom;
         var targetZoom = (currentCameraZoom === 2.0) ? Math.min(caps.max || 2, 2.0) : Math.max(caps.min || 1, 1.0);
