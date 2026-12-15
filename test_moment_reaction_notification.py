@@ -337,9 +337,9 @@ class ReactionNotificationBase(unittest.TestCase):
         conn.close()
         try:
             status, body = self._react("🔥", post_id=secret_post)
-            self.assertEqual(status, 403, body)
+            self.assertEqual(status, 404, body)
             self.assertFalse(body.get("success"), body)
-            self.assertEqual(body.get("code"), "COMMUNITY_RESTRICTED", body)
+            self.assertEqual(body.get("code"), "MOMENT_NOT_FOUND", body)
             self.assertEqual(self._reaction_rows_for(secret_post), [])
             self.assertEqual(self._notifications(), [])
 

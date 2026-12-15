@@ -246,8 +246,11 @@ class ReactionConcurrencyBase(unittest.TestCase):
         self.assertEqual(self._notifications(), [])
 
     def test_07_private_community_requires_membership(self):
+        # Retrieval parity: a non-member gets the same not-found shape as
+        # GET /api/moment/<id>, and nothing is written.
         status, body = self._react("🔥", post_id=PRIVATE_COMMUNITY_POST)
-        self.assertEqual(status, 403, body)
+        self.assertEqual(status, 404, body)
+        self.assertEqual(body.get("code"), "MOMENT_NOT_FOUND", body)
         self.assertEqual(self._notifications(), [])
 
         conn = server.get_db()

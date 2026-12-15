@@ -761,6 +761,126 @@ def get_user_community_role(community_id, user_id, cursor):
         return "member"
     return None
 
+def _moment_ref(value):
+    """Return (ref, malformed) for a community/cluster reference column.
+
+    Only a string is a valid reference. NULL/empty means "no reference"; any
+    other type is malformed and must never be treated as public access.
+    """
+    if value is None:
+        return "", False
+    if not isinstance(value, str):
+        return "", True
+    return value.strip(), False
+
+
+def _moment_reaction_access_denial(post, user, cursor):
+    """Return (status, payload) when the viewer may not react, else None.
+
+    Mirrors GET /api/moment/<id>: Drop moments, perspective moments, missing
+    community associations, moderated associations and private/secret
+    membership are decided here, before any write. Campus names are never an
+    authorization input, and platform role grants no extra access.
+    """
+    user_id = user["id"]
+
+    drop_ref, drop_malformed = _moment_ref(post.get("drop_id"))
+    if drop_malformed or drop_ref:
+        return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    # Retrieval applies the remaining rules only to non-owners: the author can
+    # always read their own moment. Match that exactly.
+    if post.get("user_id") == user_id:
+        return None
+
+    cursor.execute(
+        "SELECT 1 FROM moment_cluster_members WHERE moment_id = ? AND participation_type = 'perspective' LIMIT 1",
+        (post.get("id"),),
+    )
+    if cursor.fetchone():
+        return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    refs = []
+    malformed = False
+    for key in ("primary_community_id", "context_community_id"):
+        ref, bad = _moment_ref(post.get(key))
+        malformed = malformed or bad
+        if ref and ref not in refs:
+            refs.append(ref)
+
+    cluster_id, cluster_malformed = _moment_ref(post.get("cluster_id"))
+    malformed = malformed or cluster_malformed
+    cluster_row = None
+    if cluster_id:
+        cursor.execute("SELECT community_id, visibility FROM moment_clusters WHERE id = ?", (cluster_id,))
+        cluster_fetch = cursor.fetchone()
+        if cluster_fetch:
+            cluster_row = dict(cluster_fetch)
+            cluster_ref, cluster_ref_bad = _moment_ref(cluster_row.get("community_id"))
+            malformed = malformed or cluster_ref_bad
+            if cluster_ref and cluster_ref not in refs:
+                refs.append(cluster_ref)
+
+    if malformed:
+        return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    comm_rows = {}
+    missing_assoc = False
+    for ref in refs:
+        cursor.execute(
+            "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
+            (ref,),
+        )
+        crow = cursor.fetchone()
+        if not crow:
+            cursor.execute(
+                "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
+                (ref.lower(),),
+            )
+            crow = cursor.fetchone()
+        if crow:
+            comm_rows[ref] = dict(crow)
+        else:
+            missing_assoc = True
+
+    if missing_assoc:
+        return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    for ref in refs:
+        assoc_row = comm_rows[ref]
+        if (assoc_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+            return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+        cursor.execute(
+            "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
+            (user_id, assoc_row["id"]),
+        )
+        if cursor.fetchone():
+            return 403, {"success": False, "error": "You are suspended from interacting in this community", "code": "COMMUNITY_SUSPENDED"}
+
+        if (assoc_row.get("visibility") or "").lower() in ("private", "secret"):
+            cursor.execute(
+                "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
+                (assoc_row["id"], user_id),
+            )
+            is_member = bool(cursor.fetchone())
+            if not is_member and assoc_row.get("creator_id") != user_id:
+                return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    if not refs:
+        if cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
+            cursor.execute(
+                "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? LIMIT 1",
+                (cluster_id, user_id),
+            )
+            if not cursor.fetchone():
+                return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+        elif str(post.get("circle") or "").lower() == "community":
+            return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    return None
+
+
 def validate_drop_ownership(drop_id, user_id, cursor):
     drop_row = validate_drop_existence(drop_id, cursor)
     if not drop_row:
@@ -18458,15 +18578,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
             except ValueError:
                 return self.send_json(400, {"error": "Invalid reaction emoji", "success": False, "code": "INVALID_EMOJI"})
             custom_photo = body.get("customPhoto") or body.get("photo") or ""
-            photo_url = ""
-            if custom_photo and custom_photo.startswith("data:image"):
-                photo_url = save_base64_image(custom_photo, "realmoji")
 
             conn = get_db()
             cursor = conn.cursor()
 
             # Parent post validation and community authorization
-            cursor.execute("SELECT id, user_id, primary_community_id, context_community_id, campus, is_private, moderation_status FROM posts WHERE id = ?", (post_id,))
+            cursor.execute("SELECT id, user_id, primary_community_id, context_community_id, cluster_id, campus, circle, is_private, moderation_status, drop_id FROM posts WHERE id = ?", (post_id,))
             p_row = cursor.fetchone()
             if not p_row:
                 conn.close()
@@ -18498,35 +18615,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(403, {"success": False, "error": "Cannot react to this moment", "code": "BLOCKED"})
 
-            # Determine parent Community
-            comm_id = (post_dict.get("primary_community_id") or post_dict.get("context_community_id") or "").strip()
-            comm_row = None
-            if comm_id:
-                cursor.execute("SELECT id, name, visibility, creator_id FROM communities WHERE id = ?", (comm_id,))
-                comm_row = cursor.fetchone()
+            # Same authorization policy as GET /api/moment/<id>: Drop and
+            # perspective moments, missing associations, moderated communities
+            # and private/secret membership are decided by one shared rule set.
+            denial = _moment_reaction_access_denial(post_dict, user, cursor)
+            if denial:
+                conn.close()
+                return self.send_json(denial[0], denial[1])
 
-            if not comm_row and post_dict.get("campus"):
-                c_name = post_dict["campus"].replace("Near ", "").strip()
-                cursor.execute("SELECT id, name, visibility, creator_id FROM communities WHERE LOWER(name) = ? OR id = ?", (c_name.lower(), c_name))
-                comm_row = cursor.fetchone()
-
-            if comm_row:
-                target_cid = comm_row["id"]
-                # Community suspension check
-                cursor.execute("SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ?", (user_id, target_cid))
-                if cursor.fetchone():
-                    conn.close()
-                    return self.send_json(403, {"success": False, "error": "You are suspended from interacting in this community", "code": "COMMUNITY_SUSPENDED"})
-
-                # Private and secret communities both require an active
-                # membership (or the creator) to interact. `secret` is not a
-                # weaker `private`: /api/moment/<id> treats both the same way.
-                if (comm_row["visibility"] or "").lower() in ("private", "secret"):
-                    role = get_user_community_role(target_cid, user_id, cursor)
-                    is_creator = (comm_row["creator_id"] or "") == user_id
-                    if not role and not is_creator and user.get("role") not in ("admin", "founder"):
-                        conn.close()
-                        return self.send_json(403, {"success": False, "error": "Community membership required to react", "code": "COMMUNITY_RESTRICTED"})
+            # Authorization is complete. Only now may a realmoji file be
+            # written, so a rejected request leaves no upload behind.
+            photo_url = ""
+            if custom_photo and custom_photo.startswith("data:image"):
+                photo_url = save_base64_image(custom_photo, "realmoji")
 
             # Persist the reaction first so a notification failure can never
             # roll back or fail a successful reaction.
