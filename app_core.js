@@ -1013,6 +1013,9 @@ function selectSubTab(circleName) {
     if (statusMode) statusMode.textContent = 'LIVE';
     loadFeedMoments(circleName);
   }
+  if (typeof window !== 'undefined' && window._kandidNav && typeof window._kandidNav.onCircleSwitch === 'function') {
+    window._kandidNav.onCircleSwitch(circleName, prevCircle);
+  }
 }
 window.selectSubTab = selectSubTab;
 
@@ -1517,6 +1520,9 @@ function switchScreenView(screenName) {
 
   var vp = document.getElementById('mainViewport');
   if (vp) vp.scrollTop = 0;
+  if (typeof window !== 'undefined' && window._kandidNav && typeof window._kandidNav.onScreenSwitch === 'function') {
+    window._kandidNav.onScreenSwitch(screenName, prevScreen);
+  }
 }
 window.switchScreenView = switchScreenView;
 
@@ -3530,7 +3536,8 @@ async function checkIncomingInviteUrl() {
 
   try {
     if (window.history && window.history.replaceState && (window.location.pathname.startsWith('/invite/') || window.location.pathname.startsWith('/i/') || window.location.search.includes('invite='))) {
-      window.history.replaceState({}, document.title, window.location.pathname.replace(/^\/(?:invite|i)\/[^/?#]+/, '/') || '/');
+      var _preservedHistoryState = (window.history.state && window.history.state.__kandidNav) ? window.history.state : {};
+      window.history.replaceState(_preservedHistoryState, document.title, window.location.pathname.replace(/^\/(?:invite|i)\/[^/?#]+/, '/') || '/');
     }
   } catch (e) {}
 
@@ -13273,6 +13280,9 @@ window.switchScreen = function(screenId) {
             inviteDisplay.textContent = 'kindid.in/invite/@' + (handle || 'you');
         }
     }
+    if (typeof window !== 'undefined' && window._kandidNav && typeof window._kandidNav.onOnboardingSwitch === 'function') {
+        window._kandidNav.onOnboardingSwitch(screenId);
+    }
 };
 
 const aboutText = `
@@ -15658,6 +15668,9 @@ function logoutUser() {
   state._nearbyPagination = null;
   if (typeof _nearbyGeoFixCache !== 'undefined' && _nearbyGeoFixCache) {
     _nearbyGeoFixCache = { lat: null, lon: null, accuracy: 0, at: 0 };
+  }
+  if (typeof window !== 'undefined' && window._kandidNav && typeof window._kandidNav.resetForLogout === 'function') {
+    window._kandidNav.resetForLogout();
   }
   showToast('Logged out successfully. Redirecting...');
   setTimeout(function() {
@@ -21429,3 +21442,696 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     }
   });
 }
+
+// =====================================================================
+// IN-APP BROWSER BACK BUTTON & HISTORY COORDINATOR (FB/IG WEB STYLE)
+// =====================================================================
+(function initKandidBrowserHistoryNav() {
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !window.history || typeof window.history.pushState !== 'function') {
+    return;
+  }
+
+  var SUB_SCREENS = {
+    'notifications': true,
+    'memories': true,
+    'progress': true,
+    'settings': true,
+    'block-list': true,
+    'recently-deleted': true,
+    'peer-profile': true,
+    'campus-page': true,
+    'memories-directory': true,
+    'collective-memory': true,
+    'live-pulse': true,
+    'chat-new': true,
+    'chat-conversation': true,
+    'chat-shared': true,
+    'chat-request': true,
+    'chat-settings': true,
+    'chat-privacy': true,
+    'report': true,
+    'block': true,
+    'report-confirm': true,
+    'block-confirm': true
+  };
+
+  function safeCall(fnName, arg) {
+    var fn = window[fnName];
+    if (typeof fn === 'function') {
+      fn(arg);
+    }
+  }
+
+  // Ordered highest visual z-index / topmost layer first.
+  var OVERLAY_REGISTRY = [
+    { id: 'chatPhotoViewer', close: function() { safeCall('closeChatPhotoViewer'); } },
+    { id: 'storyShareModal', close: function() { safeCall('closeStoryShareModal'); } },
+    { id: 'resetPasswordModal', close: function() { safeCall('closeResetPasswordModal'); } },
+    { id: 'googleAuthModal', close: function() { safeCall('closeGoogleAuthModal'); } },
+    { id: 'publishCollectiveMemoryModal', close: function() { safeCall('closePublishCollectiveMemoryModal'); } },
+    { id: 'campusRequestModal', close: function() { safeCall('closeCampusRequestModal'); } },
+    { id: 'founderWelcomeModal', close: function() { safeCall('dismissFounderModal'); } },
+    { id: 'communityReportModal', close: function() { safeCall('closeCommunityReportModal'); } },
+    { id: 'communityModerationModal', close: function() { safeCall('closeCommunityModerationModal'); } },
+    { id: 'creatorOnboardingModal', close: function() { safeCall('closeCreatorOnboardingModal'); } },
+    { id: 'creatorDashboardModal', close: function() { safeCall('closeCreatorDashboardModal'); } },
+    { id: 'reviewCommunityPickerModal', close: function() { safeCall('closeReviewCommunityPicker'); } },
+    { id: 'createCommunityModal', close: function() { safeCall('closeCreateCommunityModal'); } },
+    { id: 'creatorOperationsModal', close: function() { safeCall('closeCreatorOperationsModal'); } },
+    { id: 'profileActionsOverlay', close: function() { safeCall('closeProfileActionsMenu'); } },
+    { id: 'campusOptionsMenuModal', close: function() { safeCall('closeCampusOptions'); } },
+    { id: 'livePulseModal', close: function() { safeCall('closeLivePulse'); } },
+    { id: 'switcherModal', close: function() { safeCall('closeCommunitySwitcher'); } },
+    { id: 'momentModal', close: function() { safeCall('closeMomentMenu'); } },
+    { id: 'reactionModal', close: function() { safeCall('closeReactions'); } },
+    { id: 'chatActionSheetModal', close: function() { safeCall('closeChatActionMenu'); } },
+    { id: 'chatPrivacyModalContainer', close: function() { safeCall('closeChatPrivacyModal'); } },
+    { id: 'legal-modal', close: function() { safeCall('closeLegalModal'); } },
+    { id: 'place-modal', close: function() { safeCall('closePlaceModal'); } },
+    { id: 'momentDetailModal', close: function() { safeCall('closeMomentDetail'); } },
+    { id: 'momentClusterModal', close: function() { safeCall('closeMomentClusterModal'); } },
+    { id: 'youSettingsModal', close: function() { safeCall('closeYouSettings'); } },
+    { id: 'cameraStudioModal', close: function() { safeCall('closeCameraStudio'); } },
+    { id: 'momentSuccessModal', close: function() { safeCall('closeMomentSuccess', false); } },
+    { id: 'chatReactionSheetModal', close: function() { safeCall('closeChatReactionSheet'); } },
+    { id: 'chatMessageActionSheetModal', close: function() { safeCall('closeChatMessageActionMenu'); } },
+    { id: 'chatMomentPickerModal', close: function() { safeCall('closeChatMomentPicker'); } },
+    { id: 'realmojiCaptureModal', close: function() { safeCall('closeRealmojiCapture'); } },
+    { id: 'editProfileModal', close: function() { safeCall('closeEditProfileModal'); } },
+    { id: 'privacyModal', close: function() { safeCall('closePrivacyModal'); } },
+    { id: 'changePasswordModal', close: function() { safeCall('closeChangePasswordModal'); } },
+    { id: 'search-activity-sheet', parentScreen: 'search', close: function() { safeCall('closeSearchActivitySheet'); } },
+    { id: 'chatAttachmentMenu', parentScreen: 'chat-conversation', close: function() { safeCall('closeChatAttachmentMenu'); } },
+    { id: 'reviewContentStream', parentScreen: 'feed', close: function() { safeCall('closeMomentReview'); } },
+    { id: 'state-newmsg', parentScreen: 'chat-home', close: function() { safeCall('exitChatNewMsgState'); } }
+  ];
+
+  var _logicalStack = [];
+  var _historyDepth = 0;
+  var _programmaticPopPending = 0;
+  var _isHandlingPopstate = false;
+  var _hasUserNavigated = false;
+  var _initialized = false;
+  var _lastOverlayOpenMap = {};
+  var _lastOnboardingVisible = false;
+  var _syncDownScheduled = false;
+  var _observer = null;
+
+  function _normalizeCircle(c) {
+    var val = String(c || 'foryou').trim().toLowerCase();
+    if (val === 'community') return 'campus';
+    return val || 'foryou';
+  }
+
+  function _getActiveScreen() {
+    if (typeof state !== 'undefined' && state && state.activeScreen) {
+      return state.activeScreen;
+    }
+    var activeEl = document.querySelector('.app-screen.active');
+    if (activeEl && activeEl.id && activeEl.id.indexOf('screen-') === 0) {
+      return activeEl.id.slice(7);
+    }
+    return 'feed';
+  }
+
+  function _getActiveCircle() {
+    if (typeof state !== 'undefined' && state && state.activeCircle) {
+      return _normalizeCircle(state.activeCircle);
+    }
+    return 'foryou';
+  }
+
+  function _isOnboardingVisible() {
+    var ob = document.getElementById('onboardingFlow');
+    if (!ob) return false;
+    if (ob.classList && ob.classList.contains('hidden')) return false;
+    if (ob.style && ob.style.display === 'none') return false;
+    if (!ob.style || !ob.style.display) {
+      if (typeof window.getComputedStyle === 'function') {
+        return window.getComputedStyle(ob).display !== 'none';
+      }
+      return false;
+    }
+    return true;
+  }
+
+  function _getActiveOnboardingScreenId() {
+    var active = document.querySelector('.kandid-screen.active');
+    if (active && active.id && active.id.indexOf('screen-') === 0) {
+      return active.id.slice(7);
+    }
+    return 'entry';
+  }
+
+  function _isOverlayVisible(entry) {
+    if (entry.parentScreen && _getActiveScreen() !== entry.parentScreen) {
+      return false;
+    }
+    var el = document.getElementById(entry.id);
+    if (!el) return false;
+    if (el.classList && el.classList.contains('hidden')) return false;
+    if (entry.id === 'cameraStudioModal' && el.classList && el.classList.contains('translate-y-full')) {
+      return false;
+    }
+    if (el.style && el.style.display === 'none') return false;
+    if ((!el.style || !el.style.display) && typeof window.getComputedStyle === 'function') {
+      return window.getComputedStyle(el).display !== 'none';
+    }
+    return true;
+  }
+
+  function _captureOverlayStates() {
+    var map = {};
+    for (var i = 0; i < OVERLAY_REGISTRY.length; i++) {
+      var entry = OVERLAY_REGISTRY[i];
+      map[entry.id] = _isOverlayVisible(entry);
+    }
+    _lastOverlayOpenMap = map;
+    return map;
+  }
+
+  function _makeTabEntry(screenName, circleName) {
+    var screen = String(screenName || _getActiveScreen() || 'feed');
+    var circle = _normalizeCircle(circleName || _getActiveCircle());
+    var entry = {
+      kind: 'tab',
+      screen: screen,
+      circle: circle
+    };
+    if (typeof state !== 'undefined' && state) {
+      if (screen === 'peer-profile' && state.activePeerUserId) {
+        entry.peerUserId = String(state.activePeerUserId);
+      } else if (screen === 'campus-page') {
+        entry.communityId = state.activeCommunityId ? String(state.activeCommunityId) : '';
+        entry.communityName = state.activeCommunity ? String(state.activeCommunity) : '';
+      } else if (screen === 'chat-conversation' && state.activeChatUser) {
+        entry.chatUserId = String(state.activeChatUser);
+        if (state.activeChatPartner) {
+          entry.chatPartner = {
+            id: state.activeChatPartner.id || entry.chatUserId,
+            name: state.activeChatPartner.name || 'Kindid Member',
+            handle: state.activeChatPartner.handle || '@member',
+            avatarUrl: state.activeChatPartner.avatarUrl || '',
+            isOnline: !!state.activeChatPartner.isOnline,
+            campus: state.activeChatPartner.campus || ''
+          };
+        }
+      } else if (screen === 'collective-memory' && state.activeCollectiveMemoryId) {
+        entry.memoryId = String(state.activeCollectiveMemoryId);
+      }
+    }
+    return entry;
+  }
+
+  function _makeRootEntry() {
+    if (_isOnboardingVisible()) {
+      return {
+        kind: 'onboarding',
+        screenId: _getActiveOnboardingScreenId()
+      };
+    }
+    return _makeTabEntry('feed', 'foryou');
+  }
+
+  function _sameTabEntry(a, b) {
+    if (!a || !b || a.kind !== 'tab' || b.kind !== 'tab') return false;
+    if (a.screen !== b.screen) return false;
+    if (a.screen === 'feed' && _normalizeCircle(a.circle) !== _normalizeCircle(b.circle)) return false;
+    if (a.screen === 'peer-profile' && (a.peerUserId || '') !== (b.peerUserId || '')) return false;
+    if (a.screen === 'campus-page' && ((a.communityId || '') !== (b.communityId || '') || (a.communityName || '') !== (b.communityName || ''))) return false;
+    if (a.screen === 'chat-conversation' && (a.chatUserId || '') !== (b.chatUserId || '')) return false;
+    return true;
+  }
+
+  function _buildBrowserState(entry, depth) {
+    var payload = Object.assign({}, entry || _makeRootEntry());
+    payload.__kandidNav = true;
+    payload.__kandidDepth = depth;
+    return payload;
+  }
+
+  function _replaceBrowserState(entry, depth) {
+    try {
+      var url = window.location ? window.location.href : '/';
+      window.history.replaceState(_buildBrowserState(entry, depth), document.title || '', url);
+    } catch (e) {}
+  }
+
+  function _pushBrowserState(entry, depth) {
+    try {
+      var url = window.location ? window.location.href : '/';
+      window.history.pushState(_buildBrowserState(entry, depth), document.title || '', url);
+      _historyDepth = depth;
+    } catch (e) {}
+  }
+
+  function _topEntry() {
+    return _logicalStack.length ? _logicalStack[_logicalStack.length - 1] : null;
+  }
+
+  function _scheduleDownSync() {
+    if (_syncDownScheduled) return;
+    _syncDownScheduled = true;
+    var flush = function() {
+      _syncDownScheduled = false;
+      if (_isHandlingPopstate) return;
+      var desiredDepth = Math.max(0, _logicalStack.length - 1);
+      if (desiredDepth < _historyDepth) {
+        var delta = desiredDepth - _historyDepth;
+        _programmaticPopPending += 1;
+        try {
+          window.history.go(delta);
+        } catch (e) {
+          _programmaticPopPending = Math.max(0, _programmaticPopPending - 1);
+        }
+      } else if (desiredDepth === _historyDepth && _logicalStack.length > 0) {
+        _replaceBrowserState(_topEntry(), desiredDepth);
+      }
+    };
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(flush);
+    } else {
+      Promise.resolve().then(flush);
+    }
+  }
+
+  function _commitForwardOrReplace(newEntry) {
+    var desiredDepth = Math.max(0, _logicalStack.length - 1);
+    if (desiredDepth > _historyDepth) {
+      _pushBrowserState(newEntry, desiredDepth);
+    } else {
+      _replaceBrowserState(newEntry, _historyDepth);
+    }
+  }
+
+  function _ensureInitialized() {
+    if (_initialized) return;
+    _initialized = true;
+    var root = _makeRootEntry();
+    _logicalStack = [root];
+    _historyDepth = 0;
+    _lastOnboardingVisible = _isOnboardingVisible();
+    _captureOverlayStates();
+    _replaceBrowserState(root, 0);
+  }
+
+  function _reconcileOverlaysNow() {
+    if (_isHandlingPopstate) return;
+    _ensureInitialized();
+
+    // Detect onboarding -> main app transition (e.g. login / signup completion)
+    // or main app -> onboarding transition (e.g. expired session / sign-in open)
+    var nowOnboarding = _isOnboardingVisible();
+    if (_lastOnboardingVisible && !nowOnboarding) {
+      _lastOnboardingVisible = false;
+      _resetStackToAuthenticatedRoot();
+      return;
+    }
+    if (!_lastOnboardingVisible && nowOnboarding) {
+      _lastOnboardingVisible = true;
+      var obRoot = { kind: 'onboarding', screenId: _getActiveOnboardingScreenId() };
+      _logicalStack = [obRoot];
+      _hasUserNavigated = false;
+      _captureOverlayStates();
+      if (_historyDepth > 0) {
+        _programmaticPopPending += 1;
+        try {
+          window.history.go(-_historyDepth);
+        } catch (e) {
+          _programmaticPopPending = Math.max(0, _programmaticPopPending - 1);
+          _historyDepth = 0;
+          _replaceBrowserState(obRoot, 0);
+        }
+      } else {
+        _replaceBrowserState(obRoot, 0);
+      }
+      return;
+    }
+    _lastOnboardingVisible = nowOnboarding;
+
+    var prevMap = _lastOverlayOpenMap;
+    var currMap = _captureOverlayStates();
+
+    // Process closes first so replacement modals (closeX(); openY()) replace cleanly.
+    var i;
+    for (i = 0; i < OVERLAY_REGISTRY.length; i++) {
+      var closeEntry = OVERLAY_REGISTRY[i];
+      if (prevMap[closeEntry.id] && !currMap[closeEntry.id]) {
+        for (var idx = _logicalStack.length - 1; idx > 0; idx--) {
+          if (_logicalStack[idx].kind === 'overlay' && _logicalStack[idx].overlayId === closeEntry.id) {
+            _logicalStack.splice(idx, 1);
+            break;
+          }
+        }
+      }
+    }
+
+    var pushedAny = false;
+    for (i = OVERLAY_REGISTRY.length - 1; i >= 0; i--) {
+      var openEntry = OVERLAY_REGISTRY[i];
+      if (!prevMap[openEntry.id] && currMap[openEntry.id]) {
+        var alreadyInStack = false;
+        for (var j = _logicalStack.length - 1; j >= 0; j--) {
+          if (_logicalStack[j].kind === 'overlay' && _logicalStack[j].overlayId === openEntry.id) {
+            alreadyInStack = true;
+            break;
+          }
+        }
+        if (!alreadyInStack) {
+          _hasUserNavigated = true;
+          _logicalStack.push({
+            kind: 'overlay',
+            overlayId: openEntry.id
+          });
+          _commitForwardOrReplace(_topEntry());
+          pushedAny = true;
+        }
+      }
+    }
+
+    if (!pushedAny) {
+      var desiredDepth = Math.max(0, _logicalStack.length - 1);
+      if (desiredDepth < _historyDepth) {
+        _scheduleDownSync();
+      } else if (desiredDepth === _historyDepth && _logicalStack.length > 0) {
+        _replaceBrowserState(_topEntry(), desiredDepth);
+      }
+    }
+  }
+
+  function _resetStackToAuthenticatedRoot() {
+    var root = _makeTabEntry(_getActiveScreen(), _getActiveCircle());
+    if (root.screen !== 'feed') {
+      root = _makeTabEntry('feed', 'foryou');
+    }
+    _logicalStack = [root];
+    _hasUserNavigated = false;
+    _captureOverlayStates();
+    if (_historyDepth > 0) {
+      _programmaticPopPending += 1;
+      try {
+        window.history.go(-_historyDepth);
+      } catch (e) {
+        _programmaticPopPending = Math.max(0, _programmaticPopPending - 1);
+        _historyDepth = 0;
+        _replaceBrowserState(root, 0);
+      }
+    } else {
+      _replaceBrowserState(root, 0);
+    }
+  }
+
+  function _findOverlayConfig(overlayId) {
+    for (var i = 0; i < OVERLAY_REGISTRY.length; i++) {
+      if (OVERLAY_REGISTRY[i].id === overlayId) return OVERLAY_REGISTRY[i];
+    }
+    return null;
+  }
+
+  function _restoreTabContext(entry) {
+    if (!entry) return;
+    var targetScreen = entry.screen || 'feed';
+    var targetCircle = _normalizeCircle(entry.circle || 'foryou');
+    var curScreen = _getActiveScreen();
+    var curCircle = _getActiveCircle();
+
+    if (targetScreen === 'peer-profile' && entry.peerUserId) {
+      if (curScreen !== 'peer-profile' || (typeof state !== 'undefined' && state && state.activePeerUserId !== entry.peerUserId)) {
+        if (typeof window.openUserProfile === 'function') {
+          window.openUserProfile(entry.peerUserId);
+          return;
+        }
+      }
+    } else if (targetScreen === 'campus-page' && (entry.communityId || entry.communityName)) {
+      var curCommId = (typeof state !== 'undefined' && state && state.activeCommunityId) ? String(state.activeCommunityId) : '';
+      var curCommName = (typeof state !== 'undefined' && state && state.activeCommunity) ? String(state.activeCommunity) : '';
+      if (curScreen !== 'campus-page' || (entry.communityId && curCommId !== entry.communityId) || (!entry.communityId && curCommName !== entry.communityName)) {
+        if (typeof window.openCampusPage === 'function') {
+          window.openCampusPage(entry.communityId || entry.communityName);
+          return;
+        }
+      }
+    } else if (targetScreen === 'chat-conversation' && entry.chatUserId) {
+      var curChatId = (typeof state !== 'undefined' && state && state.activeChatUser) ? String(state.activeChatUser) : '';
+      if (curScreen !== 'chat-conversation' || curChatId !== entry.chatUserId) {
+        var p = entry.chatPartner || { id: entry.chatUserId };
+        if (typeof window.openChatThread === 'function') {
+          window.openChatThread(p.id, p.name, p.handle, p.avatarUrl, p.isOnline, p.campus);
+          return;
+        }
+      }
+    } else if (targetScreen === 'collective-memory' && entry.memoryId) {
+      if (curScreen !== 'collective-memory' && typeof window.openCollectiveMemoryPage === 'function') {
+        window.openCollectiveMemoryPage(entry.memoryId);
+        return;
+      }
+    }
+
+    if (targetScreen === 'feed') {
+      if (curScreen !== 'feed' && typeof window.switchScreenView === 'function') {
+        window.switchScreenView('feed');
+      }
+      if (curCircle !== targetCircle && typeof window.selectSubTab === 'function') {
+        window.selectSubTab(targetCircle);
+      } else if (curScreen !== 'feed' && typeof window.selectSubTab === 'function') {
+        // Ensure visible sub-stream matches feed circle without pushing
+        window.selectSubTab(targetCircle);
+      }
+    } else if (curScreen !== targetScreen && typeof window.switchScreenView === 'function') {
+      window.switchScreenView(targetScreen);
+    }
+  }
+
+  function _handleTabOrScreenTransition(screenName, prevScreen, circleName) {
+    if (_isHandlingPopstate) return;
+    _ensureInitialized();
+
+    // Flush synchronous overlay changes first (e.g. closeMomentDetail() before openUserProfile())
+    _reconcileOverlaysNow();
+
+    if (_isOnboardingVisible()) {
+      return;
+    }
+
+    if (_lastOnboardingVisible && !_isOnboardingVisible()) {
+      _lastOnboardingVisible = false;
+      _resetStackToAuthenticatedRoot();
+      return;
+    }
+
+    var nextEntry = _makeTabEntry(screenName, circleName);
+    var top = _topEntry();
+
+    // Remove any remaining overlay markers when navigating away to a new screen
+    var topTab = null;
+    for (var i = _logicalStack.length - 1; i >= 0; i--) {
+      if (_logicalStack[i].kind === 'tab') {
+        topTab = _logicalStack[i];
+        break;
+      }
+    }
+
+    // Initial boot settling on Feed root should stay anchored at depth 0
+    if (!_hasUserNavigated && nextEntry.screen === 'feed' && nextEntry.circle === 'foryou' && _logicalStack.length === 1) {
+      _logicalStack[0] = nextEntry;
+      _replaceBrowserState(nextEntry, _historyDepth);
+      return;
+    }
+
+    if (_sameTabEntry(topTab, nextEntry) && top && top.kind === 'tab') {
+      _replaceBrowserState(nextEntry, _historyDepth);
+      return;
+    }
+
+    // If leaving a sub-screen (e.g. notifications/peer-profile/settings/chat-conversation)
+    // and returning via UI Back button to the exact entry directly below it in stack,
+    // unwind the stack instead of pushing a circular duplicate.
+    var cleanStackBeforeOverlays = _logicalStack.filter(function(item) { return item.kind !== 'overlay'; });
+    if (
+      prevScreen &&
+      SUB_SCREENS[prevScreen] &&
+      cleanStackBeforeOverlays.length >= 2 &&
+      _sameTabEntry(cleanStackBeforeOverlays[cleanStackBeforeOverlays.length - 2], nextEntry)
+    ) {
+      // Pop sub-screen (and any overlay markers above it)
+      while (_logicalStack.length > 1) {
+        var popped = _logicalStack[_logicalStack.length - 1];
+        if (popped.kind === 'tab' && popped.screen === prevScreen) {
+          _logicalStack.pop();
+          break;
+        }
+        _logicalStack.pop();
+      }
+      var targetDepth = Math.max(0, _logicalStack.length - 1);
+      if (targetDepth < _historyDepth) {
+        _scheduleDownSync();
+      } else {
+        _replaceBrowserState(_topEntry(), _historyDepth);
+      }
+      return;
+    }
+
+    // Standard forward navigation (Option A): push step onto history stack
+    _hasUserNavigated = true;
+    _logicalStack.push(nextEntry);
+    _commitForwardOrReplace(nextEntry);
+  }
+
+  function handlePopstate(event) {
+    if (_programmaticPopPending > 0) {
+      _programmaticPopPending -= 1;
+      var syncedDepth = (event && event.state && typeof event.state.__kandidDepth === 'number')
+        ? Math.max(0, event.state.__kandidDepth)
+        : Math.max(0, Math.min(_historyDepth, _logicalStack.length - 1));
+      _historyDepth = syncedDepth;
+      if (_logicalStack.length > 0) {
+        _replaceBrowserState(_topEntry(), _historyDepth);
+      }
+      return;
+    }
+
+    _ensureInitialized();
+    _isHandlingPopstate = true;
+    try {
+      var evState = (event && event.state && event.state.__kandidNav) ? event.state : null;
+      var targetDepth = (evState && typeof evState.__kandidDepth === 'number')
+        ? Math.max(0, evState.__kandidDepth)
+        : 0;
+      _historyDepth = targetDepth;
+
+      // Pop and close all logical overlays/screens above targetDepth
+      var closedOverlayIds = {};
+      while (_logicalStack.length - 1 > targetDepth) {
+        var popped = _logicalStack.pop();
+        if (popped && popped.kind === 'overlay') {
+          closedOverlayIds[popped.overlayId] = true;
+          var cfg = _findOverlayConfig(popped.overlayId);
+          if (cfg && _isOverlayVisible(cfg)) {
+            cfg.close();
+          }
+        }
+      }
+
+      // Defensive fallback: if DOM has any visible overlay not allowed by target state
+      var targetEntry = _topEntry() || evState || _makeRootEntry();
+      var allowedOverlayId = (targetEntry && targetEntry.kind === 'overlay') ? targetEntry.overlayId : null;
+      for (var i = 0; i < OVERLAY_REGISTRY.length; i++) {
+        var item = OVERLAY_REGISTRY[i];
+        if (item.id === allowedOverlayId) continue;
+        // Keep lower-stacked overlays if still present below targetDepth
+        var stillInStack = false;
+        for (var k = 0; k < _logicalStack.length; k++) {
+          if (_logicalStack[k].kind === 'overlay' && _logicalStack[k].overlayId === item.id) {
+            stillInStack = true;
+            break;
+          }
+        }
+        if (!stillInStack && !closedOverlayIds[item.id] && _isOverlayVisible(item)) {
+          item.close();
+        }
+      }
+
+      if (targetEntry.kind === 'onboarding') {
+        if (_isOnboardingVisible() && typeof window.switchScreen === 'function') {
+          window.switchScreen(targetEntry.screenId || 'entry');
+        } else {
+          var fallbackRoot = _makeTabEntry('feed', 'foryou');
+          _logicalStack = [fallbackRoot];
+          _replaceBrowserState(fallbackRoot, 0);
+        }
+      } else {
+        // Restore underlying tab if target is a tab (or find nearest tab below overlay)
+        var tabToRestore = (targetEntry.kind === 'tab') ? targetEntry : null;
+        if (!tabToRestore) {
+          for (var j = _logicalStack.length - 1; j >= 0; j--) {
+            if (_logicalStack[j].kind === 'tab') {
+              tabToRestore = _logicalStack[j];
+              break;
+            }
+          }
+        }
+        if (tabToRestore) {
+          _restoreTabContext(tabToRestore);
+        }
+      }
+    } finally {
+      _isHandlingPopstate = false;
+      _captureOverlayStates();
+    }
+  }
+
+  function startObserver() {
+    if (_observer || typeof MutationObserver === 'undefined') return;
+    _observer = new MutationObserver(function() {
+      _reconcileOverlaysNow();
+    });
+    var observed = 0;
+    for (var i = 0; i < OVERLAY_REGISTRY.length; i++) {
+      var el = document.getElementById(OVERLAY_REGISTRY[i].id);
+      if (el) {
+        _observer.observe(el, { attributes: true, attributeFilter: ['style', 'class'] });
+        observed++;
+      }
+    }
+    var ob = document.getElementById('onboardingFlow');
+    if (ob) {
+      _observer.observe(ob, { attributes: true, attributeFilter: ['style', 'class'] });
+    }
+    return observed;
+  }
+
+  window.addEventListener('popstate', handlePopstate);
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function() {
+      _ensureInitialized();
+      startObserver();
+    });
+  } else {
+    _ensureInitialized();
+    startObserver();
+  }
+
+  window._kandidNav = {
+    onScreenSwitch: function(screenName, prevScreen) {
+      _handleTabOrScreenTransition(screenName, prevScreen, _getActiveCircle());
+    },
+    onCircleSwitch: function(circleName, prevCircle) {
+      _handleTabOrScreenTransition(_getActiveScreen(), _getActiveScreen(), circleName);
+    },
+    onOnboardingSwitch: function(screenId) {
+      if (_isHandlingPopstate) return;
+      _ensureInitialized();
+      if (!_isOnboardingVisible()) return;
+      _lastOnboardingVisible = true;
+      var top = _topEntry();
+      var next = { kind: 'onboarding', screenId: String(screenId || 'entry') };
+      if (top && top.kind === 'onboarding' && top.screenId === next.screenId) {
+        return;
+      }
+      if (!_hasUserNavigated && next.screenId === 'entry' && _logicalStack.length <= 1) {
+        _logicalStack = [next];
+        _replaceBrowserState(next, _historyDepth);
+        return;
+      }
+      _hasUserNavigated = true;
+      _logicalStack.push(next);
+      _commitForwardOrReplace(next);
+    },
+    resetForLogout: function() {
+      _logicalStack = [{ kind: 'onboarding', screenId: 'entry' }];
+      _historyDepth = 0;
+      _hasUserNavigated = false;
+      _replaceBrowserState(_logicalStack[0], 0);
+    },
+    reconcileOverlaysNow: _reconcileOverlaysNow,
+    getStateSnapshot: function() {
+      return {
+        stack: _logicalStack.slice(),
+        historyDepth: _historyDepth,
+        programmaticPopPending: _programmaticPopPending,
+        hasUserNavigated: _hasUserNavigated
+      };
+    }
+  };
+})();
