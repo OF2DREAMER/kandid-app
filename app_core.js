@@ -18355,6 +18355,7 @@ async function handleChatPhotoSelected(event) {
     try {
       var uploadRes = await apiRequest('/api/chat/attachments', {
         method: 'POST',
+        _timeout: 20000,
         body: JSON.stringify({
           partner_id: state.activeChatUser,
           data: base64Data,
