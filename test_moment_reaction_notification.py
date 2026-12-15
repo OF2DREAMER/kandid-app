@@ -275,5 +275,105 @@ class ReactionNotificationBase(unittest.TestCase):
         self.assertEqual(self._notifications(), [])
 
 
+    def test_10_reaction_persist_failure_returns_error(self):
+        conn = server.get_db()
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS test_block_reaction_insert "
+            "BEFORE INSERT ON reactions BEGIN SELECT RAISE(ABORT, 'simulated reaction persist failure'); END"
+        )
+        conn.commit()
+        conn.close()
+        try:
+            status, body = self._react("🔥")
+            self.assertGreaterEqual(status, 500, body)
+            self.assertFalse(body.get("success"), body)
+            self.assertEqual(body.get("code"), "REACTION_NOT_SAVED", body)
+            self.assertEqual(self._reaction_rows(), [], "no reaction may be persisted")
+            self.assertEqual(self._notifications(), [], "no notification may be created")
+        finally:
+            conn = server.get_db()
+            conn.execute("DROP TRIGGER IF EXISTS test_block_reaction_insert")
+            conn.commit()
+            conn.close()
+
+    def test_11_private_moment_reaction_rejected(self):
+        conn = server.get_db()
+        conn.execute("UPDATE posts SET is_private = 1 WHERE id = ?", (POST_ID,))
+        conn.commit()
+        conn.close()
+        try:
+            status, body = self._react("🔥")
+            self.assertEqual(status, 404, body)
+            self.assertFalse(body.get("success"), body)
+            self.assertEqual(body.get("code"), "MOMENT_NOT_FOUND", body)
+            self.assertEqual(self._reaction_rows(), [], "no reaction may be persisted")
+            self.assertEqual(self._notifications(), [], "no notification may be created")
+
+            # The owner keeps access to their own private moment.
+            owner_status, owner_body = self._react("🔥", token=OWNER_TOKEN)
+            self.assertEqual(owner_status, 200, owner_body)
+            self.assertEqual(len(self._reaction_rows()), 1)
+            self.assertEqual(self._notifications(), [], "self-reaction never notifies")
+        finally:
+            conn = server.get_db()
+            conn.execute("UPDATE posts SET is_private = 0 WHERE id = ?", (POST_ID,))
+            conn.commit()
+            conn.close()
+
+    def test_12_secret_community_requires_membership(self):
+        secret_post = "p_secret_react_test"
+        secret_comm = "c_secret_react_test"
+        conn = server.get_db()
+        conn.execute(
+            "INSERT INTO communities (id, name, visibility, creator_id) VALUES (?, ?, 'secret', ?)",
+            (secret_comm, "Secret Reaction Test Community", "u_owner"),
+        )
+        conn.execute(
+            "INSERT INTO posts (id, user_id, author_name, author_handle, main_img, pip_img, primary_community_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (secret_post, "u_owner", "Owner User", "owner_handle", "main.jpg", "pip.jpg", secret_comm),
+        )
+        conn.commit()
+        conn.close()
+        try:
+            status, body = self._react("🔥", post_id=secret_post)
+            self.assertEqual(status, 403, body)
+            self.assertFalse(body.get("success"), body)
+            self.assertEqual(body.get("code"), "COMMUNITY_RESTRICTED", body)
+            self.assertEqual(self._reaction_rows_for(secret_post), [])
+            self.assertEqual(self._notifications(), [])
+
+            conn = server.get_db()
+            conn.execute(
+                "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'member', 'active')",
+                (secret_comm, "u_reactor"),
+            )
+            conn.commit()
+            conn.close()
+
+            status, body = self._react("🔥", post_id=secret_post)
+            self.assertEqual(status, 200, body)
+            self.assertTrue(body.get("success"), body)
+            self.assertEqual(len(self._reaction_rows_for(secret_post)), 1)
+            self.assertEqual(len(self._notifications()), 1)
+        finally:
+            conn = server.get_db()
+            conn.execute("DELETE FROM reactions WHERE post_id = ?", (secret_post,))
+            conn.execute("DELETE FROM notifications")
+            conn.execute("DELETE FROM community_members WHERE community_id = ?", (secret_comm,))
+            conn.execute("DELETE FROM posts WHERE id = ?", (secret_post,))
+            conn.execute("DELETE FROM communities WHERE id = ?", (secret_comm,))
+            conn.commit()
+            conn.close()
+
+    def _reaction_rows_for(self, post_id):
+        conn = server.get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM reactions WHERE post_id = ?", (post_id,))
+        rows = [dict(r) for r in cursor.fetchall()]
+        conn.close()
+        return rows
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

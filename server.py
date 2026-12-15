@@ -18477,6 +18477,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "Cannot react to moderated content", "code": "MOMENT_MODERATED"})
 
+            # Private moments are not readable through the authorized retrieval
+            # route (/api/moment/<id> answers MOMENT_NOT_FOUND), so they must not
+            # be writable through reactions either. Same 404 shape: the endpoint
+            # must not confirm that a private moment exists.
+            if (str(post_dict.get("is_private") or "0").lower() in ("1", "true")
+                    and post_dict.get("user_id") != user_id):
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"})
+
             # Block enforcement: a block in either direction prevents reacting
             # to the post owner's moment (the same bidirectional policy used by
             # Feed, chat and community endpoints).
@@ -18509,10 +18518,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(403, {"success": False, "error": "You are suspended from interacting in this community", "code": "COMMUNITY_SUSPENDED"})
 
-                # Private community check: non-members cannot react
-                if (comm_row["visibility"] or "").lower() == "private":
+                # Private and secret communities both require an active
+                # membership (or the creator) to interact. `secret` is not a
+                # weaker `private`: /api/moment/<id> treats both the same way.
+                if (comm_row["visibility"] or "").lower() in ("private", "secret"):
                     role = get_user_community_role(target_cid, user_id, cursor)
-                    if not role and user.get("role") not in ("admin", "founder"):
+                    is_creator = (comm_row["creator_id"] or "") == user_id
+                    if not role and not is_creator and user.get("role") not in ("admin", "founder"):
                         conn.close()
                         return self.send_json(403, {"success": False, "error": "Community membership required to react", "code": "COMMUNITY_RESTRICTED"})
 
@@ -18530,6 +18542,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 except Exception:
                     pass
                 print("Reaction persist error:", e)
+                # The reaction was not saved. Never report success for a write
+                # that rolled back: the client would show a reaction that does
+                # not exist. No notification is attempted on this path.
+                conn.close()
+                return self.send_json(503, {"success": False, "error": "Reaction could not be saved", "code": "REACTION_NOT_SAVED"})
 
             # One notification per (moment owner, actor, moment), so repeated or
             # duplicate reaction requests and reaction-type changes never duplicate
