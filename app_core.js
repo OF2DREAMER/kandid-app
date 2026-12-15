@@ -6782,15 +6782,19 @@ function attachCardInteractions(card, momentData) {
 
 async function triggerReaction(postId, emoji, btnEl) {
   playTactileFeedback('xp');
-  showToast('Reacted ' + emoji + ' ✦');
   var data = await apiRequest('/api/react', {
     method: 'POST',
     body: JSON.stringify({ postId: postId, emoji: emoji })
   });
   // Same reaction request as before; the pill re-renders from the server's
-  // authoritative reactor list so the viewer's own state stays accurate.
+  // authoritative reactor list so the viewer's own state stays accurate. The
+  // success toast is emitted only after the server confirms the write, so a
+  // rejected reaction is never announced as applied.
   if (data && data.success) {
+    showToast('Reacted ' + emoji + ' ✦');
     updateCollectiveReactionPills(postId, data);
+  } else {
+    showToast((data && data.error) ? data.error : 'Reaction could not be saved');
   }
 }
 

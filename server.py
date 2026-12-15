@@ -801,6 +801,133 @@ def get_user_community_role(community_id, user_id, cursor):
         return "member"
     return None
 
+def _moment_ref(value):
+    """Return (ref, malformed) for a community/cluster reference column.
+
+    Only a string is a valid reference. NULL/empty means "no reference"; any
+    other type is malformed and must never be treated as public access.
+    """
+    if value is None:
+        return "", False
+    if not isinstance(value, str):
+        return "", True
+    return value.strip(), False
+
+
+def _moment_reaction_access_denial(post, user, cursor):
+    """Return (status, payload) when the viewer may not react, else None.
+
+    Matches GET /api/moment/<id>: Drop moments, perspective moments, missing
+    community associations, moderated associations and private/secret
+    membership are decided here, before any write. Campus names are never an
+    authorization input, and platform role grants no extra access.
+
+    Two intentional fail-closed differences: (1) an explicit
+    community_suspensions row denies reactions even when the associated
+    community is public, while retrieval applies suspensions only to
+    private/secret communities; (2) a malformed (non-string) cluster reference
+    denies reactions, while retrieval ignores an unresolvable cluster id.
+    Reactions stay the stricter endpoint; retrieval is not changed.
+    """
+    user_id = user["id"]
+
+    drop_ref, drop_malformed = _moment_ref(post.get("drop_id"))
+    if drop_malformed or drop_ref:
+        return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    # Retrieval applies the remaining rules only to non-owners: the author can
+    # always read their own moment. Match that exactly.
+    if post.get("user_id") == user_id:
+        return None
+
+    cursor.execute(
+        "SELECT 1 FROM moment_cluster_members WHERE moment_id = ? AND participation_type = 'perspective' LIMIT 1",
+        (post.get("id"),),
+    )
+    if cursor.fetchone():
+        return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    refs = []
+    malformed = False
+    for key in ("primary_community_id", "context_community_id"):
+        ref, bad = _moment_ref(post.get(key))
+        malformed = malformed or bad
+        if ref and ref not in refs:
+            refs.append(ref)
+
+    cluster_id, cluster_malformed = _moment_ref(post.get("cluster_id"))
+    malformed = malformed or cluster_malformed
+    cluster_row = None
+    if cluster_id:
+        cursor.execute("SELECT community_id, visibility FROM moment_clusters WHERE id = ?", (cluster_id,))
+        cluster_fetch = cursor.fetchone()
+        if cluster_fetch:
+            cluster_row = dict(cluster_fetch)
+            cluster_ref, cluster_ref_bad = _moment_ref(cluster_row.get("community_id"))
+            malformed = malformed or cluster_ref_bad
+            if cluster_ref and cluster_ref not in refs:
+                refs.append(cluster_ref)
+
+    if malformed:
+        return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    comm_rows = {}
+    missing_assoc = False
+    for ref in refs:
+        cursor.execute(
+            "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
+            (ref,),
+        )
+        crow = cursor.fetchone()
+        if not crow:
+            cursor.execute(
+                "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
+                (ref.lower(),),
+            )
+            crow = cursor.fetchone()
+        if crow:
+            comm_rows[ref] = dict(crow)
+        else:
+            missing_assoc = True
+
+    if missing_assoc:
+        return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    for ref in refs:
+        assoc_row = comm_rows[ref]
+        if (assoc_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+            return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+        cursor.execute(
+            "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
+            (user_id, assoc_row["id"]),
+        )
+        if cursor.fetchone():
+            return 403, {"success": False, "error": "You are suspended from interacting in this community", "code": "COMMUNITY_SUSPENDED"}
+
+        if (assoc_row.get("visibility") or "").lower() in ("private", "secret"):
+            cursor.execute(
+                "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
+                (assoc_row["id"], user_id),
+            )
+            is_member = bool(cursor.fetchone())
+            if not is_member and assoc_row.get("creator_id") != user_id:
+                return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    if not refs:
+        if cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
+            cursor.execute(
+                "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? LIMIT 1",
+                (cluster_id, user_id),
+            )
+            if not cursor.fetchone():
+                return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+        elif str(post.get("circle") or "").lower() == "community":
+            return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
+
+    return None
+
+
 def validate_drop_ownership(drop_id, user_id, cursor):
     drop_row = validate_drop_existence(drop_id, cursor)
     if not drop_row:
@@ -1698,7 +1825,7 @@ def _normalize_cloudinary_data_uri(data_str):
     clean_payload = "".join(payload.split())
     return f"data:{base_mime};base64,{clean_payload}"
 
-def upload_to_cloudinary(data_str, resource_type="image", folder="kandid/moments"):
+def upload_to_cloudinary(data_str, resource_type="image", folder="kandid/moments", with_meta=False):
     cloud_name = CLOUDINARY_CLOUD_NAME
     api_key = CLOUDINARY_API_KEY
     api_secret = CLOUDINARY_API_SECRET
@@ -1733,11 +1860,61 @@ def upload_to_cloudinary(data_str, resource_type="image", folder="kandid/moments
         ctx = ssl.create_default_context()
         with urllib.request.urlopen(req, context=ctx, timeout=15) as response:
             res_json = json.loads(response.read().decode("utf-8"))
-            return res_json.get("secure_url") or res_json.get("url")
+            asset_url = res_json.get("secure_url") or res_json.get("url")
+            if with_meta:
+                # Return the identifiers Cloudinary itself issued for this
+                # upload so a failed caller can destroy exactly this asset.
+                return {
+                    "url": asset_url or "",
+                    "public_id": res_json.get("public_id") or "",
+                    "resource_type": res_json.get("resource_type") or resource_type,
+                }
+            return asset_url
     except Exception as e:
         print(f"❌ [CLOUDINARY UPLOAD ERROR] {e}")
         return None
 
+def destroy_cloudinary_asset(public_id, resource_type="image"):
+    """Delete exactly one Cloudinary asset by the public_id its upload returned.
+
+    Never guesses a public_id or builds an asset URL. Returns True only when
+    Cloudinary confirms the asset is gone ("ok" or "not found"), False on any
+    other result or error.
+    """
+    if not isinstance(public_id, str) or not public_id.strip():
+        return False
+    cloud_name = CLOUDINARY_CLOUD_NAME
+    api_key = CLOUDINARY_API_KEY
+    api_secret = CLOUDINARY_API_SECRET
+    if (not cloud_name or not api_key or not api_secret) and CLOUDINARY_URL:
+        _k, _s, _c = parse_cloudinary_url(CLOUDINARY_URL)
+        if _k and _s and _c:
+            api_key = api_key or _k
+            api_secret = api_secret or _s
+            cloud_name = cloud_name or _c
+    if not (cloud_name and api_key and api_secret):
+        print("❌ [CLOUDINARY CLEANUP ERROR] Missing credentials")
+        return False
+    try:
+        timestamp = str(int(time.time()))
+        to_sign = f"public_id={public_id}&timestamp={timestamp}{api_secret}"
+        signature = hashlib.sha1(to_sign.encode("utf-8")).hexdigest()
+        endpoint = f"https://api.cloudinary.com/v1_1/{cloud_name}/{resource_type}/destroy"
+        payload = {
+            "public_id": public_id,
+            "api_key": api_key,
+            "timestamp": timestamp,
+            "signature": signature,
+        }
+        req_data = urllib.parse.urlencode(payload).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=req_data, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as response:
+            res_json = json.loads(response.read().decode("utf-8"))
+            return res_json.get("result") in ("ok", "not found")
+    except Exception as e:
+        print(f"❌ [CLOUDINARY CLEANUP ERROR] {e}")
+        return False
 
 class ChatAttachmentStorageError(Exception):
     """Sanitized storage failure carrying HTTP status, error_code, and client-safe message."""
@@ -3341,21 +3518,28 @@ def inspect_image_binary(data: bytes):
             return ("webp", w, h)
     return None
 
-def save_base64_image(data_str, prefix="img"):
+def save_base64_image_asset(data_str, prefix="img"):
+    """Save an image and return (url, asset).
+
+    `asset` describes only the exact object this call created (a local file
+    path or the public_id Cloudinary returned), so a caller can remove it with
+    discard_saved_image_asset() if a later step fails. Existing URLs are
+    passed through and produce no asset.
+    """
     if not data_str or not isinstance(data_str, str):
-        return ""
+        return "", None
     if len(data_str) > MAX_MEDIA_PAYLOAD_BYTES:
-        return ""
+        return "", None
     if data_str.startswith("http://") or data_str.startswith("https://") or data_str.startswith("/uploads/"):
-        return data_str
+        return data_str, None
     if not data_str.startswith("data:image"):
-        return ""
+        return "", None
         
     try:
         header, encoded = data_str.split(",", 1)
         mime = header.split(";")[0].replace("data:", "").lower()
         if mime not in ALLOWED_IMAGE_MIMES:
-            return ""
+            return "", None
 
         expected_format = "jpg"
         if "png" in mime:
@@ -3365,20 +3549,24 @@ def save_base64_image(data_str, prefix="img"):
 
         file_bytes = base64.b64decode(encoded, validate=True)
         if len(file_bytes) < 16 or len(file_bytes) > MAX_MEDIA_PAYLOAD_BYTES:
-            return ""
+            return "", None
 
         img_info = inspect_image_binary(file_bytes)
         if not img_info:
-            return ""
+            return "", None
         actual_format, width, height = img_info
         if actual_format != expected_format:
-            return ""
+            return "", None
         if width < 10 or height < 10 or width > 8192 or height > 8192:
-            return ""
+            return "", None
 
-        cloud_url = upload_to_cloudinary(data_str, resource_type="image", folder="kandid/images")
-        if cloud_url:
-            return cloud_url
+        cloud_asset = upload_to_cloudinary(data_str, resource_type="image", folder="kandid/images", with_meta=True)
+        if cloud_asset and cloud_asset.get("url"):
+            return cloud_asset["url"], {
+                "kind": "cloudinary",
+                "public_id": cloud_asset.get("public_id") or "",
+                "resource_type": cloud_asset.get("resource_type") or "image",
+            }
 
         cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
         if cloudinary_is_setup:
@@ -3391,10 +3579,41 @@ def save_base64_image(data_str, prefix="img"):
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         with open(filepath, "wb") as f:
             f.write(file_bytes)
-        return f"/uploads/{filename}"
+        return f"/uploads/{filename}", {"kind": "local", "path": filepath}
     except Exception as e:
         print(f"Error saving base64 image: {e}")
-        return ""
+        return "", None
+
+def save_base64_image(data_str, prefix="img"):
+    url, _asset = save_base64_image_asset(data_str, prefix)
+    return url
+
+def discard_saved_image_asset(asset):
+    """Remove only the exact asset created for one request.
+
+    Returns True when no orphan remains (deleted, already gone, or nothing was
+    created) and False when cleanup failed; callers must then report a
+    residual storage issue and must never delete anything else.
+    """
+    if not asset:
+        return True
+    try:
+        kind = asset.get("kind")
+        if kind == "local":
+            filepath = asset.get("path")
+            if filepath and os.path.isfile(filepath):
+                os.remove(filepath)
+            return True
+        if kind == "cloudinary":
+            public_id = asset.get("public_id") or ""
+            if not public_id:
+                print("❌ [CLOUDINARY CLEANUP ERROR] upload returned no public_id; refusing to guess")
+                return False
+            return destroy_cloudinary_asset(public_id, asset.get("resource_type") or "image")
+    except Exception as e:
+        print(f"Realmoji cleanup error: {e}")
+        return False
+    return False
 
 def hash_password(password: str, salt: str = None) -> tuple:
     if not salt:
@@ -19411,30 +19630,44 @@ class KandidHandler(SimpleHTTPRequestHandler):
             post_id = body.get("postId") or body.get("post_id") or body.get("id")
             if not post_id:
                 return self.send_json(400, {"error": "postId required", "success": False, "code": "MISSING_POST_ID"})
+            if not isinstance(post_id, str):
+                return self.send_json(400, {"error": "Invalid postId", "success": False, "code": "INVALID_POST_ID"})
             emoji = body.get("emoji", "🔥")
             try:
                 emoji = validate_reaction_emoji(emoji)
             except ValueError:
                 return self.send_json(400, {"error": "Invalid reaction emoji", "success": False, "code": "INVALID_EMOJI"})
+            for photo_field in ("customPhoto", "photo"):
+                photo_value = body.get(photo_field)
+                if photo_value is not None and not isinstance(photo_value, str):
+                    return self.send_json(400, {"error": "Invalid customPhoto", "success": False, "code": "INVALID_CUSTOM_PHOTO"})
             custom_photo = body.get("customPhoto") or body.get("photo") or ""
-            photo_url = ""
-            if custom_photo and custom_photo.startswith("data:image"):
-                photo_url = save_base64_image(custom_photo, "realmoji")
 
             conn = get_db()
             cursor = conn.cursor()
 
             # Parent post validation and community authorization
-            cursor.execute("SELECT id, user_id, primary_community_id, context_community_id, campus, is_private, moderation_status FROM posts WHERE id = ?", (post_id,))
+            cursor.execute("SELECT id, user_id, primary_community_id, context_community_id, cluster_id, campus, circle, is_private, moderation_status, drop_id FROM posts WHERE id = ?", (post_id,))
             p_row = cursor.fetchone()
             if not p_row:
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"})
 
             post_dict = dict(p_row)
-            if post_dict.get("moderation_status") in ("hidden", "removed", "suspended"):
+            # Match retrieval's moderation decision exactly: compare the stored
+            # value case-insensitively so mixed-case rows cannot slip through.
+            if (post_dict.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "Cannot react to moderated content", "code": "MOMENT_MODERATED"})
+
+            # Private moments are not readable through the authorized retrieval
+            # route (/api/moment/<id> answers MOMENT_NOT_FOUND), so they must not
+            # be writable through reactions either. Same 404 shape: the endpoint
+            # must not confirm that a private moment exists.
+            if (str(post_dict.get("is_private") or "0").lower() in ("1", "true")
+                    and post_dict.get("user_id") != user_id):
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"})
 
             # Block enforcement: a block in either direction prevents reacting
             # to the post owner's moment (the same bidirectional policy used by
@@ -19448,32 +19681,22 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(403, {"success": False, "error": "Cannot react to this moment", "code": "BLOCKED"})
 
-            # Determine parent Community
-            comm_id = (post_dict.get("primary_community_id") or post_dict.get("context_community_id") or "").strip()
-            comm_row = None
-            if comm_id:
-                cursor.execute("SELECT id, name, visibility, creator_id FROM communities WHERE id = ?", (comm_id,))
-                comm_row = cursor.fetchone()
+            # Authorization policy matching GET /api/moment/<id>: Drop and
+            # perspective moments, missing associations, moderated communities
+            # and private/secret membership are decided before any write. An
+            # explicit community suspension is intentionally stricter here
+            # (it also denies public communities); retrieval is unchanged.
+            denial = _moment_reaction_access_denial(post_dict, user, cursor)
+            if denial:
+                conn.close()
+                return self.send_json(denial[0], denial[1])
 
-            if not comm_row and post_dict.get("campus"):
-                c_name = post_dict["campus"].replace("Near ", "").strip()
-                cursor.execute("SELECT id, name, visibility, creator_id FROM communities WHERE LOWER(name) = ? OR id = ?", (c_name.lower(), c_name))
-                comm_row = cursor.fetchone()
-
-            if comm_row:
-                target_cid = comm_row["id"]
-                # Community suspension check
-                cursor.execute("SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ?", (user_id, target_cid))
-                if cursor.fetchone():
-                    conn.close()
-                    return self.send_json(403, {"success": False, "error": "You are suspended from interacting in this community", "code": "COMMUNITY_SUSPENDED"})
-
-                # Private community check: non-members cannot react
-                if (comm_row["visibility"] or "").lower() == "private":
-                    role = get_user_community_role(target_cid, user_id, cursor)
-                    if not role and user.get("role") not in ("admin", "founder"):
-                        conn.close()
-                        return self.send_json(403, {"success": False, "error": "Community membership required to react", "code": "COMMUNITY_RESTRICTED"})
+            # Authorization is complete. Only now may a realmoji file be
+            # written, so a rejected request leaves no upload behind.
+            photo_url = ""
+            photo_asset = None
+            if custom_photo and custom_photo.startswith("data:image"):
+                photo_url, photo_asset = save_base64_image_asset(custom_photo, "realmoji")
 
             # Persist the reaction first so a notification failure can never
             # roll back or fail a successful reaction.
@@ -19489,6 +19712,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 except Exception:
                     pass
                 print("Reaction persist error:", e)
+                # The reaction was not saved. Remove the exact upload this
+                # request created so it does not stay orphaned. Never report
+                # success for a write that rolled back, and never create a
+                # notification on this path.
+                if not discard_saved_image_asset(photo_asset):
+                    print("⚠️ [REALMOJI CLEANUP RESIDUAL] upload from failed reaction could not be removed:",
+                          photo_url, photo_asset)
+                conn.close()
+                return self.send_json(503, {"success": False, "error": "Reaction could not be saved", "code": "REACTION_NOT_SAVED"})
 
             # One notification per (moment owner, actor, moment), so repeated or
             # duplicate reaction requests and reaction-type changes never duplicate
