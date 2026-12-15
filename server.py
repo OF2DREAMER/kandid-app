@@ -27,6 +27,8 @@ import ssl
 import uuid
 import ipaddress
 import shlex
+import stat
+import errno
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
@@ -254,6 +256,44 @@ if CLOUDINARY_URL and (not CLOUDINARY_CLOUD_NAME or not CLOUDINARY_API_KEY or no
         CLOUDINARY_API_KEY = CLOUDINARY_API_KEY or _c_k
         CLOUDINARY_API_SECRET = CLOUDINARY_API_SECRET or _c_s
         CLOUDINARY_CLOUD_NAME = CLOUDINARY_CLOUD_NAME or _c_n
+
+CHAT_ATTACHMENTS_FOLDER = "kandid/chat_attachments"
+CHAT_ATTACHMENTS_MAX_BYTES = 10 * 1024 * 1024
+CHAT_ATTACHMENTS_PROXY_TIMEOUT_SECONDS = 15
+CHAT_ATTACHMENTS_DOWNLOAD_TTL_SECONDS = 60
+CHAT_ATTACHMENTS_ORPHAN_TTL_HOURS = 24
+CHAT_ATTACHMENTS_LEASE_SECONDS = 120
+_CLEANUP_QUEUE_CLAIM_LOCK = threading.Lock()
+
+
+def _get_cloudinary_credentials():
+    """Return (cloud_name, api_key, api_secret) without logging or exposing values."""
+    cloud_name = os.environ.get("CLOUDINARY_CLOUD_NAME", CLOUDINARY_CLOUD_NAME).strip().strip("'\"") or CLOUDINARY_CLOUD_NAME
+    api_key = os.environ.get("CLOUDINARY_API_KEY", CLOUDINARY_API_KEY).strip().strip("'\"") or CLOUDINARY_API_KEY
+    api_secret = os.environ.get("CLOUDINARY_API_SECRET", CLOUDINARY_API_SECRET).strip().strip("'\"") or CLOUDINARY_API_SECRET
+    c_url = os.environ.get("CLOUDINARY_URL", CLOUDINARY_URL).strip().strip("'\"") or CLOUDINARY_URL
+    if (not cloud_name or not api_key or not api_secret) and c_url:
+        _k, _s, _c = parse_cloudinary_url(c_url)
+        if _k and _s and _c:
+            api_key = api_key or _k
+            api_secret = api_secret or _s
+            cloud_name = cloud_name or _c
+    return cloud_name, api_key, api_secret
+
+
+def _has_cloudinary_credentials():
+    cloud_name, api_key, api_secret = _get_cloudinary_credentials()
+    return bool(cloud_name and api_key and api_secret)
+
+
+def _get_chat_attachments_storage_mode():
+    """Resolve chat attachment write storage backend ('cloudinary' or 'local')."""
+    mode = os.environ.get("CHAT_ATTACHMENTS_STORAGE", "").strip().lower()
+    if mode in ("cloudinary", "local"):
+        return mode
+    if is_production_env():
+        return "cloudinary"
+    return "local"
 BREVO_API_KEY = os.environ.get("BREVO_API_KEY", os.environ.get("RESEND_API_KEY", "")).strip().strip("'\"")
 BREVO_FROM_EMAIL = os.environ.get("BREVO_FROM_EMAIL", os.environ.get("RESEND_FROM_EMAIL", os.environ.get("FROM_EMAIL", "onboarding@kindid.app"))).strip().strip("'\"")
 RESEND_API_KEY = BREVO_API_KEY
@@ -1875,6 +1915,288 @@ def destroy_cloudinary_asset(public_id, resource_type="image"):
     except Exception as e:
         print(f"❌ [CLOUDINARY CLEANUP ERROR] {e}")
         return False
+
+
+
+class ChatAttachmentStorageError(Exception):
+    """Sanitized storage failure carrying HTTP status, error_code, and client-safe message."""
+
+    def __init__(self, status_code, error_code, message):
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.error_code = str(error_code)
+        self.message = str(message)
+
+
+def _sign_cloudinary_params(params: dict, api_secret: str) -> str:
+    """Compute official Cloudinary SHA-1 request signature (alphabetical non-empty params)."""
+    excluded = {"file", "cloud_name", "resource_type", "api_key", "signature"}
+    items = []
+    for k in sorted(params.keys()):
+        if k in excluded:
+            continue
+        v = params[k]
+        if v is None or v == "":
+            continue
+        if isinstance(v, bool):
+            v_str = "true" if v else "false"
+        else:
+            v_str = str(v)
+        items.append(f"{k}={v_str}")
+    to_sign = "&".join(items) + api_secret
+    return hashlib.sha1(to_sign.encode("utf-8")).hexdigest()
+
+
+def _upload_chat_attachment_to_cloudinary(raw_bytes: bytes, mime_type: str, att_id: str, fallback_ext: str) -> dict:
+    """Upload private chat attachment to Cloudinary using type='authenticated'.
+
+    Uses Cloudinary's documented Upload API endpoint
+    ``POST /v1_1/<cloud_name>/image/upload`` with ``type=authenticated`` (the
+    ``authenticated`` delivery tier is passed as an upload parameter rather than
+    an invalid URL action segment). Never returns URLs, secrets, or signatures
+    to clients.
+    """
+    cloud_name, api_key, api_secret = _get_cloudinary_credentials()
+    if not (cloud_name and api_key and api_secret):
+        raise ChatAttachmentStorageError(503, "ATTACHMENT_STORAGE_UNAVAILABLE", "Attachment storage is not configured")
+
+    timestamp = str(int(time.time()))
+    sign_params = {
+        "folder": CHAT_ATTACHMENTS_FOLDER,
+        "public_id": att_id,
+        "timestamp": timestamp,
+        "type": "authenticated",
+    }
+    signature = _sign_cloudinary_params(sign_params, api_secret)
+
+    data_uri = f"data:{mime_type};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+    payload = {
+        "file": data_uri,
+        "api_key": api_key,
+        "timestamp": timestamp,
+        "folder": CHAT_ATTACHMENTS_FOLDER,
+        "public_id": att_id,
+        "type": "authenticated",
+        "signature": signature,
+    }
+    endpoint = f"https://api.cloudinary.com/v1_1/{cloud_name}/image/upload"
+    req_data = urllib.parse.urlencode(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=req_data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=CHAT_ATTACHMENTS_PROXY_TIMEOUT_SECONDS) as response:
+            status = getattr(response, "status", 200)
+            body = response.read(1024 * 1024)
+            if status != 200:
+                raise ChatAttachmentStorageError(502, "ATTACHMENT_UPLOAD_FAILED", "Attachment storage rejected upload")
+            res_json = json.loads(body.decode("utf-8"))
+    except ChatAttachmentStorageError:
+        raise
+    except urllib.error.HTTPError as exc:
+        code = getattr(exc, "code", 502)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code == 429:
+            log_operational_event("chat_attachment_upload_rate_limited", category="media", properties={"status": 429}, level="WARNING")
+            raise ChatAttachmentStorageError(503, "ATTACHMENT_STORAGE_BUSY", "Attachment storage is temporarily busy")
+        log_operational_event("chat_attachment_upload_http_error", category="media", properties={"status": int(code)}, level="ERROR")
+        raise ChatAttachmentStorageError(502, "ATTACHMENT_UPLOAD_FAILED", "Failed to store chat attachment")
+    except (TimeoutError, ssl.SSLError) as exc:
+        log_operational_event("chat_attachment_upload_timeout", category="media", properties={"error_type": type(exc).__name__}, level="ERROR")
+        raise ChatAttachmentStorageError(504, "ATTACHMENT_UPLOAD_TIMEOUT", "Attachment storage timed out")
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, TimeoutError):
+            raise ChatAttachmentStorageError(504, "ATTACHMENT_UPLOAD_TIMEOUT", "Attachment storage timed out")
+        log_operational_event("chat_attachment_upload_error", category="media", properties={"error_type": type(exc).__name__}, level="ERROR")
+        raise ChatAttachmentStorageError(502, "ATTACHMENT_UPLOAD_FAILED", "Failed to store chat attachment")
+    except Exception as exc:
+        log_operational_event("chat_attachment_upload_error", category="media", properties={"error_type": type(exc).__name__}, level="ERROR")
+        raise ChatAttachmentStorageError(502, "ATTACHMENT_UPLOAD_FAILED", "Failed to store chat attachment")
+
+    public_id = str(res_json.get("public_id") or "").strip()
+    if not public_id:
+        public_id = f"{CHAT_ATTACHMENTS_FOLDER}/{att_id}"
+    asset_format = str(res_json.get("format") or fallback_ext or "jpg").strip().lower()
+    asset_version = str(res_json.get("version") or "").strip()
+    return {
+        "public_id": public_id,
+        "format": asset_format,
+        "version": asset_version,
+    }
+
+
+def _build_cloudinary_private_download_url(public_id: str, asset_format: str = "", expires_seconds: int = CHAT_ATTACHMENTS_DOWNLOAD_TTL_SECONDS) -> str:
+    """Build a short-lived signed URL for Cloudinary's image/download endpoint."""
+    cloud_name, api_key, api_secret = _get_cloudinary_credentials()
+    if not (cloud_name and api_key and api_secret):
+        raise ChatAttachmentStorageError(503, "ATTACHMENT_STORAGE_UNAVAILABLE", "Attachment storage is not configured")
+
+    now_ts = int(time.time())
+    expires_at = str(now_ts + max(1, int(expires_seconds)))
+    timestamp = str(now_ts)
+    sign_params = {
+        "expires_at": expires_at,
+        "format": asset_format or None,
+        "public_id": public_id,
+        "timestamp": timestamp,
+        "type": "authenticated",
+    }
+    signature = _sign_cloudinary_params(sign_params, api_secret)
+
+    query_params = [
+        ("timestamp", timestamp),
+        ("public_id", public_id),
+    ]
+    if asset_format:
+        query_params.append(("format", asset_format))
+    query_params.extend([
+        ("expires_at", expires_at),
+        ("type", "authenticated"),
+        ("api_key", api_key),
+        ("signature", signature),
+    ])
+    return f"https://api.cloudinary.com/v1_1/{cloud_name}/image/download?{urllib.parse.urlencode(query_params)}"
+
+
+def _fetch_cloudinary_private_attachment(public_id: str, asset_format: str, expected_mime: str, max_bytes: int = CHAT_ATTACHMENTS_MAX_BYTES):
+    """Fetch authenticated image bytes server-side from Cloudinary without exposing URLs."""
+    download_url = _build_cloudinary_private_download_url(public_id, asset_format=asset_format)
+    req = urllib.request.Request(download_url, method="GET")
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=CHAT_ATTACHMENTS_PROXY_TIMEOUT_SECONDS) as response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                raise ChatAttachmentStorageError(502, "ATTACHMENT_FETCH_FAILED", "Failed to retrieve attachment")
+            resp_headers = getattr(response, "headers", None)
+            content_type = (resp_headers.get("Content-Type", "") if resp_headers else "").split(";", 1)[0].strip().lower()
+            cl_raw = resp_headers.get("Content-Length") if resp_headers else None
+            if cl_raw is not None:
+                try:
+                    if int(cl_raw) > max_bytes:
+                        raise ChatAttachmentStorageError(502, "ATTACHMENT_TOO_LARGE", "Attachment exceeds maximum size")
+                except (ValueError, TypeError):
+                    pass
+
+            chunks = []
+            total = 0
+            while True:
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ChatAttachmentStorageError(502, "ATTACHMENT_TOO_LARGE", "Attachment exceeds maximum size")
+                chunks.append(chunk)
+            content = b"".join(chunks)
+    except ChatAttachmentStorageError:
+        raise
+    except urllib.error.HTTPError as exc:
+        code = getattr(exc, "code", 502)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        if code == 404:
+            raise ChatAttachmentStorageError(404, "ATTACHMENT_NOT_FOUND", "Attachment not found")
+        if code == 429:
+            log_operational_event("chat_attachment_fetch_rate_limited", category="media", properties={"status": 429}, level="WARNING")
+            raise ChatAttachmentStorageError(503, "ATTACHMENT_STORAGE_BUSY", "Attachment storage is temporarily busy")
+        log_operational_event("chat_attachment_fetch_http_error", category="media", properties={"status": int(code)}, level="ERROR")
+        raise ChatAttachmentStorageError(502, "ATTACHMENT_FETCH_FAILED", "Failed to retrieve attachment")
+    except (TimeoutError, ssl.SSLError) as exc:
+        log_operational_event("chat_attachment_fetch_timeout", category="media", properties={"error_type": type(exc).__name__}, level="ERROR")
+        raise ChatAttachmentStorageError(504, "ATTACHMENT_FETCH_TIMEOUT", "Attachment retrieval timed out")
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, TimeoutError):
+            raise ChatAttachmentStorageError(504, "ATTACHMENT_FETCH_TIMEOUT", "Attachment retrieval timed out")
+        log_operational_event("chat_attachment_fetch_error", category="media", properties={"error_type": type(exc).__name__}, level="ERROR")
+        raise ChatAttachmentStorageError(502, "ATTACHMENT_FETCH_FAILED", "Failed to retrieve attachment")
+    except Exception as exc:
+        log_operational_event("chat_attachment_fetch_error", category="media", properties={"error_type": type(exc).__name__}, level="ERROR")
+        raise ChatAttachmentStorageError(502, "ATTACHMENT_FETCH_FAILED", "Failed to retrieve attachment")
+
+    if not content:
+        raise ChatAttachmentStorageError(404, "ATTACHMENT_NOT_FOUND", "Attachment not found")
+
+    if content_type.startswith("image/"):
+        final_mime = content_type
+    elif expected_mime and expected_mime.lower().startswith("image/") and content_type in ("", "application/octet-stream", "binary/octet-stream"):
+        final_mime = expected_mime.lower()
+    else:
+        raise ChatAttachmentStorageError(502, "ATTACHMENT_INVALID_TYPE", "Invalid attachment media type")
+    return content, final_mime
+
+
+def _destroy_cloudinary_authenticated_asset(public_id: str) -> tuple:
+    """Idempotently destroy an authenticated Cloudinary image asset.
+
+    Returns ``(ok: bool, error_summary: str)`` where ``ok=True`` means either
+    Cloudinary returned ``result='ok'`` or ``result='not found'``.
+    """
+    if not public_id:
+        return True, ""
+    cloud_name, api_key, api_secret = _get_cloudinary_credentials()
+    if not (cloud_name and api_key and api_secret):
+        return False, "missing_credentials"
+
+    timestamp = str(int(time.time()))
+    sign_params = {
+        "invalidate": "true",
+        "public_id": public_id,
+        "timestamp": timestamp,
+        "type": "authenticated",
+    }
+    signature = _sign_cloudinary_params(sign_params, api_secret)
+
+    payload = {
+        "public_id": public_id,
+        "timestamp": timestamp,
+        "type": "authenticated",
+        "invalidate": "true",
+        "api_key": api_key,
+        "signature": signature,
+    }
+    endpoint = f"https://api.cloudinary.com/v1_1/{cloud_name}/image/destroy"
+    req_data = urllib.parse.urlencode(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=req_data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=CHAT_ATTACHMENTS_PROXY_TIMEOUT_SECONDS) as response:
+            res_json = json.loads(response.read(256 * 1024).decode("utf-8"))
+            res_status = str(res_json.get("result") or "").strip().lower()
+            if res_status in ("ok", "not found"):
+                return True, ""
+            return False, f"unexpected_result:{res_status}"
+    except urllib.error.HTTPError as exc:
+        code = getattr(exc, "code", 0)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return False, f"http_{code}"
+    except (TimeoutError, ssl.SSLError):
+        return False, "timeout"
+    except urllib.error.URLError as exc:
+        if isinstance(getattr(exc, "reason", None), TimeoutError):
+            return False, "timeout"
+        return False, type(exc).__name__
+    except Exception as exc:
+        return False, type(exc).__name__
 
 def mask_email_safe(email_str):
     if not email_str or "@" not in email_str:
@@ -4853,12 +5175,42 @@ def _init_db_schema(conn, cursor, is_pg):
         mime_type TEXT NOT NULL,
         file_size INTEGER NOT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        storage_provider TEXT DEFAULT 'local',
+        cloudinary_public_id TEXT DEFAULT '',
+        cloudinary_format TEXT DEFAULT '',
+        cloudinary_version TEXT DEFAULT '',
+        storage_deleted_at TEXT DEFAULT NULL,
         FOREIGN KEY (uploader_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS chat_attachment_cleanup_queue (
+        att_id TEXT PRIMARY KEY,
+        storage_provider TEXT NOT NULL DEFAULT 'local',
+        cloudinary_public_id TEXT DEFAULT '',
+        cloudinary_format TEXT DEFAULT '',
+        file_path TEXT DEFAULT '',
+        attempts INTEGER DEFAULT 0,
+        last_error TEXT DEFAULT '',
+        claim_token TEXT DEFAULT NULL,
+        lease_expires_at TEXT DEFAULT NULL,
+        next_retry_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_chat_reactions_msg ON chat_reactions(message_id);
     CREATE INDEX IF NOT EXISTS idx_chat_attachments_conv ON chat_attachments(conversation_id);
+    CREATE INDEX IF NOT EXISTS idx_chat_att_cleanup_retry ON chat_attachment_cleanup_queue(next_retry_at);
     CREATE INDEX IF NOT EXISTS idx_messages_sender_receiver ON messages(sender_id, receiver_id);
     """)
+
+    cursor.execute("PRAGMA table_info(chat_attachments)")
+    chat_att_cols = [row[1] for row in cursor.fetchall()]
+    for col, col_def in [
+        ("storage_provider", "TEXT DEFAULT 'local'"),
+        ("cloudinary_public_id", "TEXT DEFAULT ''"),
+        ("cloudinary_format", "TEXT DEFAULT ''"),
+        ("cloudinary_version", "TEXT DEFAULT ''"),
+        ("storage_deleted_at", "TEXT DEFAULT NULL"),
+    ]:
+        _ensure_column(cursor, is_pg, chat_att_cols, "chat_attachments", col, col_def)
 
     # Check and migrate columns if missing
     cursor.execute("PRAGMA table_info(posts)")
@@ -8221,33 +8573,553 @@ def _mask_chat_message_row(m):
     return m
 
 
+def _utc_iso_now(offset_seconds=0):
+    return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _chat_attachment_id_from_media_url(media_url):
+    if not isinstance(media_url, str):
+        return ""
+    u = media_url.strip()
+    if not u.startswith("/api/chat/attachments/"):
+        return ""
+    att_id = u[len("/api/chat/attachments/"):].strip()
+    if not att_id or "/" in att_id or ".." in att_id or "?" in att_id or "#" in att_id:
+        return ""
+    return att_id
+
+
+def _parse_chat_attachment_participants(conv_id):
+    if not isinstance(conv_id, str):
+        return []
+    raw = conv_id.strip()
+    if not raw:
+        return []
+    rest = raw[5:] if raw.startswith("conv_") else raw
+    if ":" in rest:
+        return [p for p in rest.split(":") if p]
+    if "__" in rest:
+        return [p for p in rest.split("__") if p]
+    return []
+
+
+def _validate_chat_attachment_image(raw_bytes):
+    """Validate chat image magic bytes and container structure.
+
+    Accepts JPEG, PNG, GIF, and WEBP with dimensions in 1..8192 px (matching
+    existing tiny 1x1 test fixtures while rejecting corrupt payloads).
+    """
+    if not raw_bytes or len(raw_bytes) < 14:
+        return None, None
+    expected_ext = None
+    mime_type = None
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        expected_ext, mime_type = "jpg", "image/jpeg"
+    elif raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        expected_ext, mime_type = "png", "image/png"
+    elif raw_bytes.startswith(b"GIF87a") or raw_bytes.startswith(b"GIF89a"):
+        expected_ext, mime_type = "gif", "image/gif"
+    elif raw_bytes.startswith(b"RIFF") and b"WEBP" in raw_bytes[:12]:
+        expected_ext, mime_type = "webp", "image/webp"
+    else:
+        return None, None
+
+    if expected_ext == "gif":
+        w, h = struct.unpack("<HH", raw_bytes[6:10])
+        if w < 1 or h < 1 or w > 8192 or h > 8192:
+            return None, None
+        return expected_ext, mime_type
+
+    img_info = inspect_image_binary(raw_bytes)
+    if not img_info:
+        return None, None
+    actual_fmt, w, h = img_info
+    if actual_fmt != expected_ext or w < 1 or h < 1 or w > 8192 or h > 8192:
+        return None, None
+    return expected_ext, mime_type
+
+
+def _is_postgres_connection(conn):
+    if isinstance(conn, PostgresConnectionWrapper):
+        return True
+    inner = getattr(conn, "_conn", None)
+    return isinstance(inner, PostgresConnectionWrapper)
+
+
+def _acquire_chat_attachment_locks(conn, cursor, att_ids):
+    unique_ids = sorted(dict.fromkeys(aid for aid in att_ids if aid))
+    if not unique_ids or not _is_postgres_connection(conn):
+        return
+    for aid in unique_ids:
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"chat_att:{aid}",))
+
+
+def _load_chat_attachment_snapshots(cursor, att_ids):
+    unique_ids = sorted(dict.fromkeys(aid for aid in att_ids if aid))
+    if not unique_ids:
+        return {}
+    ph = ",".join("?" for _ in unique_ids)
+    cursor.execute(
+        f"SELECT id, conversation_id, uploader_id, file_path, mime_type, "
+        f"storage_provider, cloudinary_public_id, cloudinary_format, storage_deleted_at "
+        f"FROM chat_attachments WHERE id IN ({ph})",
+        tuple(unique_ids),
+    )
+    return {row["id"]: dict(row) for row in cursor.fetchall()}
+
+
+def _enqueue_unreferenced_chat_attachments(conn, cursor, att_ids, snapshots=None, now_iso=None, acquire_locks=True):
+    """Durably enqueue unreferenced chat attachments for outbox destruction.
+
+    Must run inside the caller's DB transaction AFTER message rows referencing
+    those attachments have been deleted or cleared. Callers that already
+    acquired one complete sorted batch of attachment advisory locks upfront
+    must pass acquire_locks=False to prevent split-batch lock inversion.
+    """
+    unique_ids = sorted(dict.fromkeys(aid for aid in att_ids if aid))
+    if not unique_ids:
+        return []
+    if acquire_locks:
+        _acquire_chat_attachment_locks(conn, cursor, unique_ids)
+    snap_map = dict(snapshots or {})
+    missing = [aid for aid in unique_ids if aid not in snap_map]
+    if missing:
+        snap_map.update(_load_chat_attachment_snapshots(cursor, missing))
+
+    ts_now = now_iso or _utc_iso_now()
+    enqueued = []
+    for aid in unique_ids:
+        snap = snap_map.get(aid)
+        if not snap:
+            continue
+        if snap.get("storage_deleted_at"):
+            continue
+        cursor.execute(
+            "SELECT id FROM messages WHERE media_url = ?",
+            (f"/api/chat/attachments/{aid}",),
+        )
+        if cursor.fetchall():
+            continue
+
+        provider = (snap.get("storage_provider") or "").strip().lower()
+        file_path = str(snap.get("file_path") or "")
+        public_id = str(snap.get("cloudinary_public_id") or "").strip()
+        if not provider:
+            provider = "cloudinary" if file_path.startswith("cloudinary://") else "local"
+        if provider == "cloudinary" and not public_id and file_path.startswith("cloudinary://authenticated/"):
+            public_id = file_path[len("cloudinary://authenticated/"):]
+        fmt = str(snap.get("cloudinary_format") or "").strip()
+
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO chat_attachment_cleanup_queue
+                (att_id, storage_provider, cloudinary_public_id, cloudinary_format,
+                 file_path, attempts, last_error, claim_token, lease_expires_at,
+                 next_retry_at, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, '', NULL, NULL, ?, ?)
+            """,
+            (aid, provider, public_id, fmt, file_path, ts_now, ts_now),
+        )
+        enqueued.append(aid)
+    return enqueued
+
+
+def _discover_orphan_chat_attachments(cursor, now_utc_aware=None):
+    """Discover unsent chat_attachments older than the orphan TTL without locking or mutating."""
+    ref_utc = now_utc_aware if now_utc_aware is not None else datetime.now(timezone.utc)
+    cutoff_utc = ref_utc - timedelta(hours=CHAT_ATTACHMENTS_ORPHAN_TTL_HOURS)
+    cursor.execute(
+        """
+        SELECT a.id, a.conversation_id, a.uploader_id, a.file_path, a.mime_type,
+               a.storage_provider, a.cloudinary_public_id, a.cloudinary_format,
+               a.storage_deleted_at, a.created_at
+        FROM chat_attachments a
+        WHERE a.storage_deleted_at IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM chat_attachment_cleanup_queue q WHERE q.att_id = a.id
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM messages m WHERE m.media_url = ('/api/chat/attachments/' || a.id)
+          )
+        """
+    )
+    rows = cursor.fetchall()
+    if not rows:
+        return [], {}
+
+    snapshots = {}
+    candidate_ids = []
+    for r in rows:
+        d = dict(r)
+        created_dt = _parse_chat_utc_instant(d.get("created_at"))
+        if created_dt is not None and created_dt <= cutoff_utc:
+            aid = d["id"]
+            snapshots[aid] = d
+            candidate_ids.append(aid)
+    return sorted(dict.fromkeys(candidate_ids)), snapshots
+
+
+def _enqueue_orphan_chat_attachments(conn, cursor, now_utc_aware=None):
+    """Find and claim unsent chat_attachments older than the orphan TTL."""
+    candidate_ids, snapshots = _discover_orphan_chat_attachments(cursor, now_utc_aware=now_utc_aware)
+    if not candidate_ids:
+        return []
+    return _enqueue_unreferenced_chat_attachments(conn, cursor, candidate_ids, snapshots=snapshots, now_iso=_utc_iso_now())
+
+
+def _resolve_contained_local_chat_attachment(file_path):
+    """Resolve `file_path` canonically and verify strict containment under STATIC_DIR/data/chat_attachments."""
+    safe_dir = os.path.realpath(os.path.join(STATIC_DIR, "data", "chat_attachments"))
+    if not file_path or not isinstance(file_path, str):
+        return safe_dir, None
+    try:
+        real_path = os.path.realpath(file_path)
+        inside = os.path.commonpath([safe_dir, real_path]) == safe_dir and real_path != safe_dir
+    except ValueError:
+        return safe_dir, None
+    return (safe_dir, real_path) if inside else (safe_dir, None)
+
+
+def _open_contained_parent_dir_fd(safe_dir, rel_dir_parts):
+    """Open intermediate directories under `safe_dir` without following symlinks."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(safe_dir, dir_flags)
+    for part in rel_dir_parts:
+        if not part or part in (".", ".."):
+            os.close(cur_fd)
+            raise OSError(errno.EINVAL, "Invalid path component")
+        try:
+            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+        finally:
+            os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
+
+
+def _read_contained_local_chat_attachment(file_path):
+    """Read a legacy local chat attachment using realpath containment + TOCTOU-safe open."""
+    safe_dir, real_path = _resolve_contained_local_chat_attachment(file_path)
+    if not real_path:
+        return False, None
+    rel_path = os.path.relpath(real_path, safe_dir)
+    parts = [p for p in rel_path.split(os.sep) if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False, None
+
+    dir_supported = (os.open in os.supports_dir_fd) and hasattr(os, "O_NOFOLLOW")
+    try:
+        if dir_supported:
+            parent_fd = _open_contained_parent_dir_fd(safe_dir, parts[:-1])
+            try:
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        else:
+            fd = os.open(real_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, getattr(errno, "ELOOP", -1)):
+            return False, None
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return False, None
+    except Exception:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "rb") as f:
+        return True, f.read()
+
+
+def _unlink_local_chat_attachment(file_path):
+    if not file_path:
+        return True, ""
+    safe_dir, real_target = _resolve_contained_local_chat_attachment(file_path)
+    if not real_target:
+        return True, ""
+    try:
+        abs_file = os.path.abspath(file_path)
+        parent_real = os.path.realpath(os.path.dirname(abs_file))
+        parent_inside = os.path.commonpath([safe_dir, parent_real]) == safe_dir
+    except ValueError:
+        parent_inside = False
+    if not parent_inside:
+        return True, ""
+
+    rel_parent = os.path.relpath(parent_real, safe_dir)
+    parent_parts = [] if rel_parent == "." else [p for p in rel_parent.split(os.sep) if p]
+    if any(p in (".", "..") for p in parent_parts):
+        return True, ""
+    leaf = os.path.basename(abs_file)
+    if not leaf or leaf in (".", ".."):
+        return True, ""
+
+    dir_supported = (
+        (os.open in os.supports_dir_fd)
+        and (os.unlink in os.supports_dir_fd)
+        and (os.lstat in os.supports_dir_fd)
+        and hasattr(os, "O_NOFOLLOW")
+    )
+    try:
+        if dir_supported:
+            parent_fd = _open_contained_parent_dir_fd(safe_dir, parent_parts)
+            try:
+                st = os.lstat(leaf, dir_fd=parent_fd)
+                if stat.S_ISDIR(st.st_mode):
+                    return True, ""
+                os.unlink(leaf, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        else:
+            st = os.lstat(abs_file)
+            if stat.S_ISDIR(st.st_mode):
+                return True, ""
+            os.unlink(abs_file)
+        return True, ""
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, getattr(errno, "ELOOP", -1)):
+            return True, ""
+        return False, type(exc).__name__
+
+
+def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
+    """Claim leased cleanup entries, destroy remote/local assets outside DB locks,
+    and confirm deletion or schedule exponential retry without rolling back user ops.
+    """
+    summary = {"processed": 0, "deleted": 0, "failed": 0, "requeued": 0}
+    target_ids = None
+    if target_att_ids is not None:
+        target_ids = sorted(dict.fromkeys(aid for aid in target_att_ids if aid))
+        if not target_ids:
+            return summary
+    claimed = []
+    now_iso = _utc_iso_now()
+    lease_iso = _utc_iso_now(CHAT_ATTACHMENTS_LEASE_SECONDS)
+
+    # Transaction 1: claim due rows with an exclusive lease.
+    conn = None
+    try:
+        with _CLEANUP_QUEUE_CLAIM_LOCK:
+            conn = get_db()
+            is_pg = isinstance(conn, PostgresConnectionWrapper)
+            cursor = conn.cursor()
+            if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                try:
+                    cursor.execute("BEGIN IMMEDIATE")
+                except Exception:
+                    pass
+            limit_val = max(1, int(batch_limit))
+            target_clause = ""
+            query_params = [now_iso, now_iso]
+            if target_ids is not None:
+                ph = ",".join("?" for _ in target_ids)
+                target_clause = f" AND att_id IN ({ph})"
+                query_params.extend(target_ids)
+            query_params.append(limit_val)
+
+            sql_lock_suffix = "\n                    FOR UPDATE SKIP LOCKED" if is_pg else ""
+            cursor.execute(
+                f"""
+                SELECT att_id, storage_provider, cloudinary_public_id, cloudinary_format,
+                       file_path, attempts, next_retry_at, lease_expires_at
+                FROM chat_attachment_cleanup_queue
+                WHERE next_retry_at <= ?
+                  AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                  {target_clause}
+                ORDER BY next_retry_at ASC, att_id ASC
+                LIMIT ?{sql_lock_suffix}
+                """,
+                tuple(query_params),
+            )
+            due_rows = [dict(r) for r in cursor.fetchall()]
+            for item in due_rows:
+                aid = item["att_id"]
+                cursor.execute(
+                    "SELECT id FROM messages WHERE media_url = ?",
+                    (f"/api/chat/attachments/{aid}",),
+                )
+                if cursor.fetchall():
+                    # Safety belt: still referenced -> drop cleanup item instead of deleting live asset.
+                    cursor.execute("DELETE FROM chat_attachment_cleanup_queue WHERE att_id = ?", (aid,))
+                    continue
+                token = secrets.token_hex(8)
+                cursor.execute(
+                    """
+                    UPDATE chat_attachment_cleanup_queue
+                    SET claim_token = ?, lease_expires_at = ?
+                    WHERE att_id = ?
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                    """,
+                    (token, lease_iso, aid, now_iso),
+                )
+                if (cursor.rowcount or 0) > 0:
+                    item["claim_token"] = token
+                    claimed.append(item)
+            conn.commit()
+            conn.close()
+            conn = None
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        log_operational_event("chat_attachment_cleanup_claim_error", category="media", properties={"error_type": type(exc).__name__}, level="WARNING")
+        return summary
+
+    if not claimed:
+        return summary
+
+    # Step 2: external Cloudinary / local destruction outside DB locks/transactions.
+    outcomes = []
+    for item in claimed:
+        summary["processed"] += 1
+        aid = item["att_id"]
+        provider = (item.get("storage_provider") or "").strip().lower()
+        if provider == "cloudinary":
+            pub_id = str(item.get("cloudinary_public_id") or "").strip()
+            if not pub_id:
+                fp = str(item.get("file_path") or "")
+                if fp.startswith("cloudinary://authenticated/"):
+                    pub_id = fp[len("cloudinary://authenticated/"):]
+            ok, err_msg = _destroy_cloudinary_authenticated_asset(pub_id)
+        else:
+            ok, err_msg = _unlink_local_chat_attachment(item.get("file_path"))
+        outcomes.append((item, ok, err_msg))
+
+    # Transaction 3: confirm deletion or release lease with exponential backoff.
+    done_iso = _utc_iso_now()
+    conn = None
+    try:
+        with _CLEANUP_QUEUE_CLAIM_LOCK:
+            conn = get_db()
+            is_pg = isinstance(conn, PostgresConnectionWrapper)
+            cursor = conn.cursor()
+            if not is_pg:
+                try:
+                    cursor.execute("BEGIN IMMEDIATE")
+                except Exception:
+                    pass
+            for item, ok, err_msg in outcomes:
+                aid = item["att_id"]
+                token = item["claim_token"]
+                if ok:
+                    cursor.execute(
+                        "UPDATE chat_attachments SET storage_deleted_at = ? WHERE id = ? AND storage_deleted_at IS NULL",
+                        (done_iso, aid),
+                    )
+                    cursor.execute(
+                        "DELETE FROM chat_attachment_cleanup_queue WHERE att_id = ? AND claim_token = ?",
+                        (aid, token),
+                    )
+                    if (cursor.rowcount or 0) > 0:
+                        summary["deleted"] += 1
+                else:
+                    new_attempts = int(item.get("attempts") or 0) + 1
+                    backoff_seconds = min(3600, 60 * (2 ** min(new_attempts - 1, 6)))
+                    retry_iso = _utc_iso_now(backoff_seconds)
+                    cursor.execute(
+                        """
+                        UPDATE chat_attachment_cleanup_queue
+                        SET attempts = ?, last_error = ?, claim_token = NULL,
+                            lease_expires_at = NULL, next_retry_at = ?
+                        WHERE att_id = ? AND claim_token = ?
+                        """,
+                        (new_attempts, str(err_msg or "cleanup_failed")[:128], retry_iso, aid, token),
+                    )
+                    summary["failed"] += 1
+                    summary["requeued"] += 1
+            conn.commit()
+            conn.close()
+            conn = None
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        log_operational_event("chat_attachment_cleanup_confirm_error", category="media", properties={"error_type": type(exc).__name__}, level="WARNING")
+    return summary
+
+
 def _run_chat_expiration_cycle(conn):
     """One chat-expiration pass on an open connection.
 
     The caller owns commit/rollback/close. Returns the media URLs the caller
     should unlink after the transaction commits. Existing retention semantics
     are unchanged: a row is purged only once BOTH sides are 'deleted'.
+
+    Global lock hierarchy (deadlock-free across PG & SQLite):
+      - Multi-table attachment transactions follow:
+        (optional chat_pair advisory lock) -> sorted attachment advisory locks
+        in ONE ascending batch before row mutations -> table/row locks.
+      - This cycle discovers candidate attachment IDs from expired trash rows,
+        existing deleted/tombstone rows, and eligible unsent orphans via pure
+        read-only queries first, acquires ONE sorted batch of attachment locks,
+        mutates/deletes only non-attachment rows or rows whose attachment ID is
+        already locked (deferring any concurrent late-arriving unlocked row to
+        the next cycle), then rechecks references under the held locks and
+        enqueues unreferenced attachments with `acquire_locks=False`.
     """
+    if isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
     cursor = conn.cursor()
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
 
     cursor.execute(
-        "SELECT id, trash_expires_at_sender FROM messages "
+        "SELECT id, trash_expires_at_sender, media_url FROM messages "
         "WHERE sender_state = 'in_trash' AND trash_expires_at_sender IS NOT NULL"
     )
-    expired_sender_ids = [
-        row["id"] for row in cursor.fetchall()
+    expired_sender_rows = [
+        row for row in cursor.fetchall()
         if _is_expired_message_timestamp(row["trash_expires_at_sender"], now_utc)
     ]
+    expired_sender_ids = [row["id"] for row in expired_sender_rows]
 
     cursor.execute(
-        "SELECT id, trash_expires_at_receiver FROM messages "
+        "SELECT id, trash_expires_at_receiver, media_url FROM messages "
         "WHERE receiver_state = 'in_trash' AND trash_expires_at_receiver IS NOT NULL"
     )
-    expired_receiver_ids = [
-        row["id"] for row in cursor.fetchall()
+    expired_receiver_rows = [
+        row for row in cursor.fetchall()
         if _is_expired_message_timestamp(row["trash_expires_at_receiver"], now_utc)
     ]
+    expired_receiver_ids = [row["id"] for row in expired_receiver_rows]
+
+    cursor.execute("""
+        SELECT id, media_url FROM messages
+        WHERE is_deleted_for_everyone = 1
+           OR (sender_state = 'deleted' AND receiver_state = 'deleted')
+    """)
+    existing_cleanup_rows = cursor.fetchall()
+
+    orphan_ids = []
+    try:
+        orphan_ids, _ = _discover_orphan_chat_attachments(cursor)
+    except Exception:
+        orphan_ids = []
+
+    pre_att_ids = []
+    for row in expired_sender_rows + expired_receiver_rows + existing_cleanup_rows:
+        aid = _chat_attachment_id_from_media_url(row["media_url"])
+        if aid:
+            pre_att_ids.append(aid)
+
+    all_candidate_att_ids = sorted(dict.fromkeys(pre_att_ids + orphan_ids))
+    locked_att_set = set(all_candidate_att_ids)
+    if all_candidate_att_ids:
+        _acquire_chat_attachment_locks(conn, cursor, all_candidate_att_ids)
 
     # The id list was read earlier in this transaction, so a message can leave
     # the trash in between: POST /api/chat/messages/restore sets the state back
@@ -8269,17 +9141,54 @@ def _run_chat_expiration_cycle(conn):
         )
 
     cursor.execute("""
-        SELECT media_url FROM messages
+        SELECT id, media_url, is_deleted_for_everyone, sender_state, receiver_state
+        FROM messages
         WHERE is_deleted_for_everyone = 1
            OR (sender_state = 'deleted' AND receiver_state = 'deleted')
     """)
     media_rows = cursor.fetchall()
 
-    cursor.execute("""
-        DELETE FROM messages
-        WHERE sender_state = 'deleted' AND receiver_state = 'deleted'
-    """)
-    return [row["media_url"] for row in media_rows]
+    delete_msg_ids = []
+    clear_tombstone_ids = []
+    processed_media_urls = []
+    att_ids_from_messages = []
+    for row in media_rows:
+        media_url = row["media_url"]
+        aid = _chat_attachment_id_from_media_url(media_url)
+        if aid and aid not in locked_att_set:
+            continue
+        processed_media_urls.append(media_url)
+        if aid:
+            att_ids_from_messages.append(aid)
+        if row["sender_state"] == "deleted" and row["receiver_state"] == "deleted":
+            delete_msg_ids.append(row["id"])
+        if row["is_deleted_for_everyone"] == 1 and media_url and str(media_url).startswith("/api/chat/attachments/"):
+            clear_tombstone_ids.append(row["id"])
+
+    if delete_msg_ids:
+        cursor.executemany(
+            "DELETE FROM messages WHERE id = ? AND sender_state = 'deleted' AND receiver_state = 'deleted'",
+            [(mid,) for mid in delete_msg_ids],
+        )
+    if clear_tombstone_ids:
+        cursor.executemany(
+            "UPDATE messages SET media_url = NULL WHERE id = ? AND is_deleted_for_everyone = 1 AND media_url LIKE ?",
+            [(mid, "/api/chat/attachments/%") for mid in clear_tombstone_ids],
+        )
+
+    locked_orphans = []
+    if orphan_ids:
+        try:
+            ref_orphans, _ = _discover_orphan_chat_attachments(cursor)
+            locked_orphans = [aid for aid in ref_orphans if aid in locked_att_set]
+        except Exception:
+            locked_orphans = []
+
+    all_enq_ids = sorted(dict.fromkeys(att_ids_from_messages + locked_orphans))
+    if all_enq_ids:
+        _enqueue_unreferenced_chat_attachments(conn, cursor, all_enq_ids, acquire_locks=False)
+
+    return processed_media_urls
 
 
 def _chat_expiration_worker():
@@ -8287,6 +9196,8 @@ def _chat_expiration_worker():
         conn = None
         try:
             conn = get_db()
+            if isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             files_to_delete = _run_chat_expiration_cycle(conn)
             conn.commit()
             conn.close()
@@ -8302,6 +9213,12 @@ def _chat_expiration_worker():
                             os.remove(filepath)
                     except Exception:
                         pass
+
+            # Drain durable attachment cleanup queue post-commit.
+            try:
+                _process_chat_attachment_cleanup_queue()
+            except Exception:
+                pass
         except Exception as e:
             # A failed transaction must be rolled back and the connection
             # released on every path; the original error is never masked.
@@ -13314,70 +14231,113 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(401, {"success": False, "error": "Unauthorized"})
             user_id = user["id"]
 
-            att_id = path.replace("/api/chat/attachments/", "").strip()
-            if not att_id or "/" in att_id or ".." in att_id:
+            att_id = path[len("/api/chat/attachments/"):].strip()
+            if not att_id or "/" in att_id or ".." in att_id or "?" in att_id or "#" in att_id:
                 return self.send_json(400, {"success": False, "error": "Invalid attachment ID"})
 
             conn = get_db()
             cursor = conn.cursor()
-            cursor.execute("SELECT id, conversation_id, uploader_id, file_path, mime_type FROM chat_attachments WHERE id = ?", (att_id,))
+            cursor.execute(
+                """
+                SELECT id, conversation_id, uploader_id, file_path, mime_type,
+                       storage_provider, cloudinary_public_id, cloudinary_format,
+                       cloudinary_version, storage_deleted_at
+                FROM chat_attachments
+                WHERE id = ?
+                """,
+                (att_id,),
+            )
             row = cursor.fetchone()
             if not row:
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Attachment not found"})
 
             att = dict(row)
-            conv_id = att.get("conversation_id", "")
-            # conv_id format is conv_<uid1>:<uid2> or conv_<uid1>__<uid2>
-            if ":" in conv_id:
-                participants = conv_id.replace("conv_", "").split(":")
-            elif "__" in conv_id:
-                participants = conv_id.replace("conv_", "").split("__")
-            else:
-                participants = [p for p in conv_id.replace("conv_", "").split("_") if p]
-            is_participant = (user_id in participants) or (user_id == att.get("uploader_id")) or (f"_{user_id}_" in f"_{conv_id}_")
+            if att.get("storage_deleted_at"):
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Attachment not found"})
 
-            if not is_participant:
-                # Also check if a message referencing this attachment was between user_id and someone else
-                cursor.execute("""
-                    SELECT 1 FROM messages
-                    WHERE (sender_id = ? OR receiver_id = ?) AND (media_url LIKE ? OR media_url = ?)
-                """, (user_id, user_id, f"%{att_id}%", att_id))
-                if cursor.fetchone():
-                    is_participant = True
+            cursor.execute("SELECT 1 FROM chat_attachment_cleanup_queue WHERE att_id = ? LIMIT 1", (att_id,))
+            if cursor.fetchone():
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Attachment not found"})
+
+            conv_id = att.get("conversation_id", "")
+            participants = _parse_chat_attachment_participants(conv_id)
+            uploader_id_att = att.get("uploader_id") or ""
+            if participants:
+                is_participant = user_id in participants
+            else:
+                is_participant = bool(uploader_id_att and user_id == uploader_id_att)
 
             if not is_participant:
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "Access denied: You are not a participant in this conversation"})
 
-            # Check if user is blocked by or has blocked the other participant
-            other_id = [p for p in participants if p != user_id]
-            if other_id:
-                cursor.execute("""
-                    SELECT 1 FROM blocks WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
-                """, (user_id, other_id[0], other_id[0], user_id))
+            # Check blocks against every other participant in the conversation
+            other_ids = list(dict.fromkeys(p for p in participants if p and p != user_id))
+            if uploader_id_att and uploader_id_att != user_id and uploader_id_att not in other_ids:
+                other_ids.append(uploader_id_att)
+            if other_ids:
+                ph = ",".join("?" for _ in other_ids)
+                cursor.execute(
+                    f"""
+                    SELECT 1 FROM blocks
+                    WHERE (user_id = ? AND blocked_user_id IN ({ph}))
+                       OR (blocked_user_id = ? AND user_id IN ({ph}))
+                    LIMIT 1
+                    """,
+                    (user_id, *other_ids, user_id, *other_ids),
+                )
                 if cursor.fetchone():
                     conn.close()
                     return self.send_json(403, {"success": False, "error": "Access denied: User is blocked"})
 
             conn.close()
 
-            # Path traversal prevention
-            safe_dir = os.path.abspath(os.path.join(STATIC_DIR, "data", "chat_attachments"))
-            real_path = os.path.abspath(att["file_path"])
-            if not real_path.startswith(safe_dir) or not os.path.exists(real_path):
-                return self.send_json(404, {"success": False, "error": "Attachment file not found on disk"})
+            provider = (att.get("storage_provider") or "").strip().lower()
+            raw_file_path = str(att.get("file_path") or "")
+            if not provider:
+                provider = "cloudinary" if raw_file_path.startswith("cloudinary://") else "local"
 
+            if provider == "cloudinary":
+                public_id = str(att.get("cloudinary_public_id") or "").strip()
+                if not public_id and raw_file_path.startswith("cloudinary://authenticated/"):
+                    public_id = raw_file_path[len("cloudinary://authenticated/"):]
+                if not public_id:
+                    return self.send_json(404, {"success": False, "error": "Attachment not found"})
+                asset_fmt = str(att.get("cloudinary_format") or "").strip().lower()
+                if not asset_fmt:
+                    mime_lower = str(att.get("mime_type") or "").lower()
+                    asset_fmt = "png" if "png" in mime_lower else ("gif" if "gif" in mime_lower else ("webp" if "webp" in mime_lower else "jpg"))
+                try:
+                    content, resp_mime = _fetch_cloudinary_private_attachment(
+                        public_id,
+                        asset_format=asset_fmt,
+                        expected_mime=att.get("mime_type", "image/jpeg"),
+                    )
+                except ChatAttachmentStorageError as exc:
+                    return self.send_json(exc.status_code, {"success": False, "error": exc.message, "error_code": exc.error_code})
+
+                self.send_response(200)
+                self.send_header("Content-Type", resp_mime)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
+
+            # Legacy local filesystem fallback with canonical realpath + O_NOFOLLOW containment
             try:
-                with open(real_path, "rb") as f:
-                    content = f.read()
+                found_local, content = _read_contained_local_chat_attachment(raw_file_path)
+                if not found_local:
+                    return self.send_json(404, {"success": False, "error": "Attachment file not found on disk"})
                 self.send_response(200)
                 self.send_header("Content-Type", att.get("mime_type", "image/jpeg"))
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
                 return
-            except Exception as e:
+            except Exception:
                 return self.send_json(500, {"success": False, "error": "Internal server error reading attachment"})
 
         if path == "/api/search/radar":
@@ -19022,10 +19982,21 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(403, {"error": "Cannot send attachments to this user", "success": False})
 
-            file_data_b64 = body.get("data") or body.get("file_base64")
+            raw_data = body.get("data")
+            if "data" in body and raw_data not in (None, "") and not isinstance(raw_data, str):
+                conn.close()
+                return self.send_json(400, {"error": "Attachment data must be a base64 string", "success": False})
+            raw_file_base64 = body.get("file_base64")
+            if raw_data in (None, "") and "file_base64" in body and raw_file_base64 not in (None, "") and not isinstance(raw_file_base64, str):
+                conn.close()
+                return self.send_json(400, {"error": "Attachment data must be a base64 string", "success": False})
+            file_data_b64 = raw_data or raw_file_base64
             if not file_data_b64:
                 conn.close()
                 return self.send_json(400, {"error": "Attachment data is required", "success": False})
+            if not isinstance(file_data_b64, str):
+                conn.close()
+                return self.send_json(400, {"error": "Attachment data must be a base64 string", "success": False})
 
             mime_type = body.get("mime_type") or "image/jpeg"
             if "base64," in file_data_b64:
@@ -19046,48 +20017,80 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(400, {"error": "Attachment exceeds 10MB limit", "success": False})
 
-            # Magic bytes validation
-            is_image = False
-            ext = "jpg"
-            if raw_bytes.startswith(b"\xff\xd8\xff"):
-                is_image = True
-                ext = "jpg"
-                mime_type = "image/jpeg"
-            elif raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-                is_image = True
-                ext = "png"
-                mime_type = "image/png"
-            elif raw_bytes.startswith(b"GIF87a") or raw_bytes.startswith(b"GIF89a"):
-                is_image = True
-                ext = "gif"
-                mime_type = "image/gif"
-            elif raw_bytes.startswith(b"RIFF") and b"WEBP" in raw_bytes[:12]:
-                is_image = True
-                ext = "webp"
-                mime_type = "image/webp"
-
-            if not is_image:
+            # Magic bytes + container structure validation
+            ext, validated_mime = _validate_chat_attachment_image(raw_bytes)
+            if not ext or not validated_mime:
                 conn.close()
                 return self.send_json(400, {"error": "Only valid image files (JPEG, PNG, GIF, WEBP) are supported", "success": False})
+            mime_type = validated_mime
+
+            # Close validation read connection before calling external storage.
+            conn.close()
+            conn = None
 
             att_id = "att_" + secrets.token_hex(8)
             sorted_ids = sorted([uploader_id, partner_id])
             conv_id = f"conv_{sorted_ids[0]}:{sorted_ids[1]}"
+            created_utc = _utc_iso_now()
 
-            attach_dir = os.path.join(STATIC_DIR, "data", "chat_attachments")
-            os.makedirs(attach_dir, exist_ok=True)
-            filename = f"{att_id}.{ext}"
-            filepath = os.path.join(attach_dir, filename)
+            storage_mode = _get_chat_attachments_storage_mode()
+            cloudinary_public_id = ""
+            cloudinary_format = ext
+            cloudinary_version = ""
 
-            with open(filepath, "wb") as f:
-                f.write(raw_bytes)
+            if storage_mode == "cloudinary":
+                try:
+                    uploaded = _upload_chat_attachment_to_cloudinary(raw_bytes, mime_type, att_id, fallback_ext=ext)
+                except ChatAttachmentStorageError as exc:
+                    return self.send_json(exc.status_code, {"success": False, "error": exc.message, "error_code": exc.error_code})
+                cloudinary_public_id = uploaded["public_id"]
+                cloudinary_format = uploaded["format"]
+                cloudinary_version = uploaded["version"]
+                filepath = f"cloudinary://authenticated/{cloudinary_public_id}"
+            else:
+                attach_dir = os.path.join(STATIC_DIR, "data", "chat_attachments")
+                os.makedirs(attach_dir, exist_ok=True)
+                filename = f"{att_id}.{ext}"
+                filepath = os.path.join(attach_dir, filename)
+                with open(filepath, "wb") as f:
+                    f.write(raw_bytes)
 
-            conn.execute("""
-                INSERT INTO chat_attachments (id, conversation_id, uploader_id, file_path, mime_type, file_size, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (att_id, conv_id, uploader_id, filepath, mime_type, file_size, datetime.now().isoformat()))
-            conn.commit()
-            conn.close()
+            conn = get_db()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO chat_attachments
+                        (id, conversation_id, uploader_id, file_path, mime_type, file_size,
+                         created_at, storage_provider, cloudinary_public_id, cloudinary_format,
+                         cloudinary_version, storage_deleted_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        att_id, conv_id, uploader_id, filepath, mime_type, file_size,
+                        created_utc, storage_mode, cloudinary_public_id, cloudinary_format,
+                        cloudinary_version,
+                    ),
+                )
+                conn.commit()
+                conn.close()
+                conn = None
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if storage_mode == "cloudinary" and cloudinary_public_id:
+                    try:
+                        _destroy_cloudinary_authenticated_asset(cloudinary_public_id)
+                    except Exception:
+                        pass
+                elif storage_mode == "local" and filepath:
+                    _unlink_local_chat_attachment(filepath)
+                return self.send_json(500, {"error": "Failed to persist chat attachment metadata", "success": False})
 
             return self.send_json(201, {
                 "success": True,
@@ -19224,6 +20227,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if retention_days > 0:
                 expires_at_str = (datetime.utcnow() + timedelta(days=retention_days)).strftime("%Y-%m-%d %H:%M:%S")
 
+            candidate_att_ids = []
+            if del_type == "for_everyone":
+                pre_att_ids = []
+                for msg_id in message_ids:
+                    cursor.execute("SELECT id, sender_id, media_url FROM messages WHERE id = ?", (msg_id,))
+                    pre_msg = cursor.fetchone()
+                    if pre_msg and pre_msg["sender_id"] == user["id"]:
+                        aid = _chat_attachment_id_from_media_url(pre_msg["media_url"])
+                        if aid:
+                            pre_att_ids.append(aid)
+                if pre_att_ids:
+                    _acquire_chat_attachment_locks(conn, cursor, pre_att_ids)
+
             for msg_id in message_ids:
                 cursor.execute("SELECT * FROM messages WHERE id = ?", (msg_id,))
                 msg = cursor.fetchone()
@@ -19238,7 +20254,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if del_type == "for_everyone":
                     if not is_sender:
                         continue
-                    cursor.execute("UPDATE messages SET is_deleted_for_everyone = 1 WHERE id = ?", (msg_id,))
+                    att_id = _chat_attachment_id_from_media_url(msg["media_url"])
+                    if att_id:
+                        candidate_att_ids.append(att_id)
+                    cursor.execute("UPDATE messages SET is_deleted_for_everyone = 1, media_url = NULL WHERE id = ?", (msg_id,))
                 else:
                     state_val = 'in_trash' if retention_days > 0 else 'deleted'
                     if is_sender:
@@ -19246,8 +20265,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     if is_receiver:
                         cursor.execute("UPDATE messages SET receiver_state = ?, trash_expires_at_receiver = ? WHERE id = ?", (state_val, expires_at_str, msg_id))
             
+            enqueued_att_ids = _enqueue_unreferenced_chat_attachments(conn, cursor, candidate_att_ids, acquire_locks=False) if candidate_att_ids else []
             conn.commit()
             conn.close()
+            if enqueued_att_ids:
+                try:
+                    _process_chat_attachment_cleanup_queue(target_att_ids=enqueued_att_ids)
+                except Exception:
+                    pass
             return self.send_json(200, {"success": True})
 
         if path == "/api/chat/messages/restore":
@@ -19285,12 +20310,31 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(401, {"error": "Authentication required", "success": False})
 
             message_ids = body.get("message_ids", [])
+            if not isinstance(message_ids, list):
+                return self.send_json(400, {"error": "message_ids must be a list", "success": False})
             if not message_ids:
                 return self.send_json(400, {"error": "Missing message_ids", "success": False})
+            if len(message_ids) > 100:
+                return self.send_json(400, {"error": "Maximum 100 message IDs per request", "success": False})
 
             conn = get_db()
             cursor = conn.cursor()
 
+            pre_att_ids = []
+            for msg_id in message_ids:
+                cursor.execute(
+                    "SELECT id, sender_id, receiver_id, media_url FROM messages WHERE id = ?",
+                    (msg_id,),
+                )
+                pre_msg = cursor.fetchone()
+                if pre_msg and (pre_msg["sender_id"] == user["id"] or pre_msg["receiver_id"] == user["id"]):
+                    aid = _chat_attachment_id_from_media_url(pre_msg["media_url"])
+                    if aid:
+                        pre_att_ids.append(aid)
+            if pre_att_ids:
+                _acquire_chat_attachment_locks(conn, cursor, pre_att_ids)
+
+            purged_att_ids = []
             for msg_id in message_ids:
                 cursor.execute("SELECT * FROM messages WHERE id = ?", (msg_id,))
                 msg = cursor.fetchone()
@@ -19302,8 +20346,25 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if msg["receiver_id"] == user["id"] and msg["receiver_state"] == 'in_trash':
                     cursor.execute("UPDATE messages SET receiver_state = 'deleted', trash_expires_at_receiver = NULL WHERE id = ?", (msg_id,))
 
+                cursor.execute("SELECT id, media_url, sender_state, receiver_state FROM messages WHERE id = ?", (msg_id,))
+                updated_msg = cursor.fetchone()
+                if updated_msg and updated_msg["sender_state"] == 'deleted' and updated_msg["receiver_state"] == 'deleted':
+                    att_id = _chat_attachment_id_from_media_url(updated_msg["media_url"])
+                    if att_id:
+                        purged_att_ids.append(att_id)
+                    cursor.execute(
+                        "DELETE FROM messages WHERE id = ? AND sender_state = 'deleted' AND receiver_state = 'deleted'",
+                        (msg_id,),
+                    )
+
+            enqueued_att_ids = _enqueue_unreferenced_chat_attachments(conn, cursor, purged_att_ids, acquire_locks=False) if purged_att_ids else []
             conn.commit()
             conn.close()
+            if enqueued_att_ids:
+                try:
+                    _process_chat_attachment_cleanup_queue(target_att_ids=enqueued_att_ids)
+                except Exception:
+                    pass
             return self.send_json(200, {"success": True})
 
         if path == "/api/chat/read":
@@ -19625,6 +20686,49 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             pass
                         conn.close()
                         return self.send_json(403, {"error": "Cannot share private moment from another user", "success": False})
+
+                att_id_to_bind = _chat_attachment_id_from_media_url(media_url) if media_url else ""
+                if att_id_to_bind:
+                    att_cur = conn.cursor()
+                    _acquire_chat_attachment_locks(conn, att_cur, [att_id_to_bind])
+                    att_cur.execute(
+                        "SELECT id, conversation_id, uploader_id, storage_deleted_at FROM chat_attachments WHERE id = ? LIMIT 1",
+                        (att_id_to_bind,),
+                    )
+                    att_row = att_cur.fetchone()
+                    att_cur.execute(
+                        "SELECT 1 FROM chat_attachment_cleanup_queue WHERE att_id = ? LIMIT 1",
+                        (att_id_to_bind,),
+                    )
+                    att_queued = att_cur.fetchone()
+                    if not att_row or att_row["storage_deleted_at"] or att_queued:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        conn.close()
+                        return self.send_json(404, {"error": "Attachment not found or expired", "success": False})
+
+                    expected_pair = sorted([sender_id, receiver_id])
+                    expected_convs = (
+                        f"conv_{expected_pair[0]}:{expected_pair[1]}",
+                        f"conv_{expected_pair[0]}__{expected_pair[1]}",
+                    )
+                    if att_row["uploader_id"] != sender_id or att_row["conversation_id"] not in expected_convs:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        conn.close()
+                        return self.send_json(403, {"error": "Attachment is not authorized for this conversation", "success": False})
 
                 msg_id = "m_" + secrets.token_hex(6)
                 created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -19986,51 +21090,167 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     })
 
             try:
-                # 1. Invalidate all active sessions
-                cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                is_pg = _is_postgres_connection(conn)
+                tx_committed = False
+                enqueued_acct_atts = []
+                for _attempt in range(5):
+                    if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
 
-                # 2. Delete posts and associated reactions / clusters
-                cursor.execute("SELECT id FROM posts WHERE user_id = ?", (user_id,))
-                post_ids = [r[0] for r in cursor.fetchall()]
-                for pid in post_ids:
-                    cursor.execute("DELETE FROM reactions WHERE post_id = ?", (pid,))
-                    cursor.execute("DELETE FROM moment_cluster_members WHERE moment_id = ?", (pid,))
-                cursor.execute("DELETE FROM posts WHERE user_id = ?", (user_id,))
-                cursor.execute("DELETE FROM reactions WHERE user_id = ?", (user_id,))
+                    # Phase 1: Pure read-only discovery -> sorted attachment advisory locks -> recheck
+                    # BEFORE any row mutations so global `att_lock -> users/messages` order holds.
+                    cursor.execute(
+                        "SELECT DISTINCT media_url FROM messages WHERE (sender_id = ? OR receiver_id = ?) AND media_url LIKE ?",
+                        (user_id, user_id, "/api/chat/attachments/%"),
+                    )
+                    msg_att_ids = [
+                        aid for aid in (_chat_attachment_id_from_media_url(r["media_url"]) for r in cursor.fetchall()) if aid
+                    ]
+                    cursor.execute(
+                        """
+                        SELECT id, conversation_id, uploader_id, file_path, mime_type,
+                               storage_provider, cloudinary_public_id, cloudinary_format, storage_deleted_at
+                        FROM chat_attachments
+                        WHERE uploader_id = ?
+                        """,
+                        (user_id,),
+                    )
+                    acct_att_snapshots = {row["id"]: dict(row) for row in cursor.fetchall()}
+                    missing_msg_att_ids = [aid for aid in msg_att_ids if aid not in acct_att_snapshots]
+                    if missing_msg_att_ids:
+                        acct_att_snapshots.update(_load_chat_attachment_snapshots(cursor, missing_msg_att_ids))
+                    locked_acct_att_ids = sorted(set(list(acct_att_snapshots.keys()) + msg_att_ids))
+                    locked_set = set(locked_acct_att_ids)
+                    if locked_acct_att_ids:
+                        _acquire_chat_attachment_locks(conn, cursor, locked_acct_att_ids)
+                        cursor.execute(
+                            "SELECT DISTINCT media_url FROM messages WHERE (sender_id = ? OR receiver_id = ?) AND media_url LIKE ?",
+                            (user_id, user_id, "/api/chat/attachments/%"),
+                        )
+                        recheck_msg_att_ids = [
+                            aid for aid in (_chat_attachment_id_from_media_url(r["media_url"]) for r in cursor.fetchall()) if aid
+                        ]
+                        cursor.execute(
+                            """
+                            SELECT id, conversation_id, uploader_id, file_path, mime_type,
+                                   storage_provider, cloudinary_public_id, cloudinary_format, storage_deleted_at
+                            FROM chat_attachments
+                            WHERE uploader_id = ?
+                            """,
+                            (user_id,),
+                        )
+                        acct_att_snapshots = {row["id"]: dict(row) for row in cursor.fetchall()}
+                        recheck_missing = [aid for aid in recheck_msg_att_ids if aid not in acct_att_snapshots]
+                        if recheck_missing:
+                            acct_att_snapshots.update(_load_chat_attachment_snapshots(cursor, recheck_missing))
+                        recheck_all_ids = sorted(set(list(acct_att_snapshots.keys()) + recheck_msg_att_ids))
+                        if any(aid not in locked_set for aid in recheck_all_ids):
+                            conn.rollback()
+                            cursor = conn.cursor()
+                            continue
 
-                # 3. Delete cluster memberships
-                cursor.execute("DELETE FROM moment_cluster_members WHERE user_id = ?", (user_id,))
+                    # 1. Invalidate all active sessions
+                    cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
-                # 4. Delete direct messages and notifications
-                cursor.execute("DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
-                cursor.execute("DELETE FROM notifications WHERE user_id = ?", (user_id,))
+                    # 2. Delete posts and associated reactions / clusters
+                    cursor.execute("SELECT id FROM posts WHERE user_id = ?", (user_id,))
+                    post_ids = [r[0] for r in cursor.fetchall()]
+                    for pid in post_ids:
+                        cursor.execute("DELETE FROM reactions WHERE post_id = ?", (pid,))
+                        cursor.execute("DELETE FROM moment_cluster_members WHERE moment_id = ?", (pid,))
+                    cursor.execute("DELETE FROM posts WHERE user_id = ?", (user_id,))
+                    cursor.execute("DELETE FROM reactions WHERE user_id = ?", (user_id,))
 
-                # 5. Friendships, blocks, mutes
-                cursor.execute("DELETE FROM friendships WHERE user_id = ? OR friend_id = ?", (user_id, user_id))
-                cursor.execute("DELETE FROM blocks WHERE user_id = ? OR blocked_user_id = ?", (user_id, user_id))
-                cursor.execute("DELETE FROM community_mutes WHERE user_id = ?", (user_id,))
-                cursor.execute("DELETE FROM community_suspensions WHERE user_id = ?", (user_id,))
+                    # 3. Delete cluster memberships
+                    cursor.execute("DELETE FROM moment_cluster_members WHERE user_id = ?", (user_id,))
 
-                # 6. Community memberships (decrement member counts)
-                cursor.execute("SELECT community_id FROM community_members WHERE user_id = ?", (user_id,))
-                comm_ids = [r[0] for r in cursor.fetchall()]
-                cursor.execute("DELETE FROM community_members WHERE user_id = ?", (user_id,))
-                for cid in comm_ids:
-                    cursor.execute("UPDATE communities SET members_count = MAX(0, members_count - 1) WHERE id = ?", (cid,))
+                    # 4. Delete direct messages & notifications (detect late unlocked message attachments on PG)
+                    if is_pg:
+                        cursor.execute(
+                            "DELETE FROM messages WHERE sender_id = ? OR receiver_id = ? RETURNING media_url",
+                            (user_id, user_id),
+                        )
+                        deleted_msg_atts = [
+                            aid for aid in (_chat_attachment_id_from_media_url(r["media_url"]) for r in cursor.fetchall()) if aid
+                        ]
+                        if any(aid not in locked_set for aid in deleted_msg_atts):
+                            conn.rollback()
+                            cursor = conn.cursor()
+                            continue
+                    else:
+                        cursor.execute("DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
+                    cursor.execute("DELETE FROM notifications WHERE user_id = ?", (user_id,))
 
-                # 7. Searches, keys, identities, otps
-                cursor.execute("DELETE FROM recent_searches WHERE user_id = ?", (user_id,))
-                cursor.execute("DELETE FROM user_public_keys WHERE user_id = ?", (user_id,))
-                cursor.execute("DELETE FROM auth_identities WHERE user_id = ?", (user_id,))
-                if user_email:
-                    cursor.execute("DELETE FROM email_otps WHERE email = ?", (user_email,))
-                    cursor.execute("DELETE FROM password_resets WHERE email = ?", (user_email,))
+                    # 5. Friendships, blocks, mutes
+                    cursor.execute("DELETE FROM friendships WHERE user_id = ? OR friend_id = ?", (user_id, user_id))
+                    cursor.execute("DELETE FROM blocks WHERE user_id = ? OR blocked_user_id = ?", (user_id, user_id))
+                    cursor.execute("DELETE FROM community_mutes WHERE user_id = ?", (user_id,))
+                    cursor.execute("DELETE FROM community_suspensions WHERE user_id = ?", (user_id,))
 
-                # 8. Delete user record
-                cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
+                    # 6. Community memberships (decrement member counts)
+                    cursor.execute("SELECT community_id FROM community_members WHERE user_id = ?", (user_id,))
+                    comm_ids = [r[0] for r in cursor.fetchall()]
+                    cursor.execute("DELETE FROM community_members WHERE user_id = ?", (user_id,))
+                    for cid in comm_ids:
+                        cursor.execute("UPDATE communities SET members_count = MAX(0, members_count - 1) WHERE id = ?", (cid,))
 
-                conn.commit()
-                conn.close()
+                    # 7. Searches, keys, identities, otps
+                    cursor.execute("DELETE FROM recent_searches WHERE user_id = ?", (user_id,))
+                    cursor.execute("DELETE FROM user_public_keys WHERE user_id = ?", (user_id,))
+                    cursor.execute("DELETE FROM auth_identities WHERE user_id = ?", (user_id,))
+                    if user_email:
+                        cursor.execute("DELETE FROM email_otps WHERE email = ?", (user_email,))
+                        cursor.execute("DELETE FROM password_resets WHERE email = ?", (user_email,))
+
+                    # 8. Acquire exclusive user row lock on PG before DELETE FROM users to fence out
+                    # any concurrent upload (`chat_attachments` FK) or send (`messages` FK) and verify
+                    # zero unlocked attachments arrived since Phase 1 discovery.
+                    if is_pg:
+                        cursor.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
+                        cursor.fetchall()
+                        cursor.execute(
+                            "SELECT DISTINCT media_url FROM messages WHERE (sender_id = ? OR receiver_id = ?) AND media_url LIKE ?",
+                            (user_id, user_id, "/api/chat/attachments/%"),
+                        )
+                        late_msg_atts = [
+                            aid for aid in (_chat_attachment_id_from_media_url(r["media_url"]) for r in cursor.fetchall()) if aid
+                        ]
+                        cursor.execute("SELECT id FROM chat_attachments WHERE uploader_id = ?", (user_id,))
+                        late_up_atts = [row["id"] for row in cursor.fetchall()]
+                        if any(aid not in locked_set for aid in late_msg_atts + late_up_atts):
+                            conn.rollback()
+                            cursor = conn.cursor()
+                            continue
+
+                    # Delete user record (cascades chat_attachments uploaded by user_id)
+                    cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
+
+                    enqueued_acct_atts = (
+                        _enqueue_unreferenced_chat_attachments(
+                            conn, cursor, locked_acct_att_ids, snapshots=acct_att_snapshots, acquire_locks=False
+                        )
+                        if locked_acct_att_ids else []
+                    )
+
+                    conn.commit()
+                    conn.close()
+                    tx_committed = True
+                    break
+
+                if not tx_committed:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(409, {
+                        "success": False,
+                        "error": "Account attachments changed concurrently during deletion; please retry.",
+                        "code": "CONCURRENT_ACCOUNT_ACTIVITY",
+                    })
+
+                if enqueued_acct_atts:
+                    try:
+                        _process_chat_attachment_cleanup_queue(target_att_ids=enqueued_acct_atts)
+                    except Exception:
+                        pass
 
                 log_operational_event("account_deleted", category="account", properties={"deleted": True}, level="INFO")
                 return self.send_json(200, {"success": True, "message": "Account permanently deleted."})

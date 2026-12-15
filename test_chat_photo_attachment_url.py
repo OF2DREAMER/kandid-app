@@ -198,8 +198,17 @@ class ChatPhotoAttachmentUrlIntegrationTest(unittest.TestCase):
             return err.code, parsed
 
     def test_send_with_valid_chat_attachment_url_succeeds(self):
-        # Alice sends valid attachment URL to Bob
-        valid_att = "/api/chat/attachments/att_0123456789abcdef"
+        # Seed an owned attachment record for Alice -> Bob, then send referencing it
+        tiny_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        b64_png = "data:image/png;base64," + base64.b64encode(tiny_png).decode("utf-8")
+        up_status, up_data = self._api_request("/api/chat/attachments", method="POST", body={
+            "partner_id": "u_bob",
+            "data": b64_png,
+            "mime_type": "image/png"
+        }, token="tok_alice")
+        self.assertEqual(up_status, 201)
+        valid_att = up_data["attachment"]["url"]
+
         status, data = self._api_request("/api/chat/send", method="POST", body={
             "receiverId": "u_bob",
             "message_type": "photo",
@@ -210,6 +219,37 @@ class ChatPhotoAttachmentUrlIntegrationTest(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertTrue(data.get("success"))
         self.assertEqual(data.get("message", {}).get("media_url"), valid_att)
+
+    def test_send_with_nonexistent_or_cross_conversation_attachment_rejected(self):
+        missing_att = "/api/chat/attachments/att_0123456789abcdef"
+        status, data = self._api_request("/api/chat/send", method="POST", body={
+            "receiverId": "u_bob",
+            "message_type": "photo",
+            "media_url": missing_att,
+            "content": "Missing"
+        }, token="tok_alice")
+        self.assertEqual(status, 404)
+        self.assertFalse(data.get("success"))
+
+        # Upload for Alice -> Bob, then attempt to send it to Eve
+        tiny_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        b64_png = "data:image/png;base64," + base64.b64encode(tiny_png).decode("utf-8")
+        up_status, up_data = self._api_request("/api/chat/attachments", method="POST", body={
+            "partner_id": "u_bob",
+            "data": b64_png,
+            "mime_type": "image/png"
+        }, token="tok_alice")
+        self.assertEqual(up_status, 201)
+        bob_att = up_data["attachment"]["url"]
+
+        cross_status, cross_data = self._api_request("/api/chat/send", method="POST", body={
+            "receiverId": "u_eve",
+            "message_type": "photo",
+            "media_url": bob_att,
+            "content": "Wrong thread"
+        }, token="tok_alice")
+        self.assertEqual(cross_status, 403)
+        self.assertFalse(cross_data.get("success"))
 
     def test_send_with_valid_https_url_succeeds(self):
         https_url = "https://images.unsplash.com/photo-1517841905240-472988babdf9"
