@@ -9770,6 +9770,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
         "/api/admin",
         "/api/internal",
         "/api/onboarding",
+        "/api/invite/preview",
+        "/api/community/moderation",
     )
     _GZIP_EXCLUDED_EXACT_PATHS = frozenset({
         "/api/login",
@@ -9777,11 +9779,21 @@ class KandidHandler(SimpleHTTPRequestHandler):
         "/api/register",
         "/api/me",
         "/api/ping",
+        "/api/settings/export-data",
         "/api/user/change-password",
         "/api/user/delete-account",
         "/api/user/update",
         "/api/user/privacy",
         "/api/user/blocked",
+        "/api/user/photo",
+        "/api/user/avatar",
+        "/api/user/cover",
+        "/api/user/profile",
+        "/api/community/invites",
+        "/api/invite/create",
+        "/api/community/join-requests",
+        "/api/chat/trash",
+        "/api/search/recent",
     })
     _GZIP_SENSITIVE_JSON_KEYS = frozenset({
         "token",
@@ -9806,7 +9818,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
         "otp_hash",
         "admin_totp_secret",
         "cloudinary_api_secret",
+        "email",
+        "last_ip",
+        "ip_address",
+        "invite_code",
+        "invite_url",
+        "full_invite_url",
     })
+    _GZIP_SENSITIVE_MAX_DEPTH = 5
 
     @staticmethod
     def _client_accepts_gzip(headers):
@@ -9844,7 +9863,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
     def _is_gzip_excluded_json_route(cls, raw_target):
         """True when the request path maps to an excluded auth/admin/account route."""
         import posixpath
-        raw_path = urlsplit(raw_target or "").path or ""
+        target = raw_target or ""
+        # Match request routing in do_GET/do_POST/do_DELETE (urlparse strips ;params);
+        # collapse leading extra slashes on origin-form targets so //api/... cannot
+        # be misparsed as an authority netloc.
+        if target.startswith("//"):
+            target = "/" + target.lstrip("/")
+        raw_path = urlparse(target).path or ""
         decoded = urllib.parse.unquote(raw_path).lower()
         collapsed = re.sub(r"/+", "/", decoded).rstrip("/") or "/"
         norm = posixpath.normpath(collapsed)
@@ -9858,15 +9883,32 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
     @classmethod
     def _payload_has_sensitive_keys(cls, obj, _depth=0):
-        """True if dict or shallow nested dicts carry credential/secret keys."""
-        if _depth > 3 or not isinstance(obj, dict):
+        """True if dicts or lists within max depth carry credential/secret/PII keys."""
+        try:
+            max_depth = cls._GZIP_SENSITIVE_MAX_DEPTH
+            if _depth > max_depth or not isinstance(obj, (dict, list, tuple)):
+                return False
+            next_depth = _depth + 1
+            sensitive = cls._GZIP_SENSITIVE_JSON_KEYS
+            if isinstance(obj, dict):
+                for key, val in obj.items():
+                    key_lower = key.lower() if isinstance(key, str) else str(key).lower()
+                    if key_lower in sensitive:
+                        return True
+                    if next_depth <= max_depth and isinstance(val, (dict, list, tuple)):
+                        if cls._payload_has_sensitive_keys(val, next_depth):
+                            return True
+            else:
+                if next_depth <= max_depth:
+                    for item in obj:
+                        if isinstance(item, (dict, list, tuple)):
+                            if cls._payload_has_sensitive_keys(item, next_depth):
+                                return True
             return False
-        for key, val in obj.items():
-            if str(key).lower() in cls._GZIP_SENSITIVE_JSON_KEYS:
-                return True
-            if isinstance(val, dict) and cls._payload_has_sensitive_keys(val, _depth + 1):
-                return True
-        return False
+        except Exception:
+            # Fail safely without crashing serialization; avoid compressing
+            # structures that could not be inspected cleanly.
+            return True
 
     def _should_compress_json_response(self, status, data):
         """Allow gzip only on non-error, non-sensitive JSON responses when client accepts gzip."""

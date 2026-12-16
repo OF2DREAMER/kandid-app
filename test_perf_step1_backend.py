@@ -994,5 +994,429 @@ class Step1ChunkingPostgresRegressionTest(unittest.TestCase):
             hc.close()
 
 
+class Step1GzipSecurityRemediationTest(unittest.TestCase):
+    """Regression coverage for gzip URL normalization, sensitive routes, and payload traversal."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._orig_state = (
+            server.DB_FILE,
+            server.DATABASE_URL,
+            server.ENVIRONMENT,
+            server.APP_URL,
+        )
+        cls._tmpdir = tempfile.mkdtemp(prefix="kandid_gzip_rem_")
+        server.DATABASE_URL = ""
+        server.DB_FILE = os.path.join(cls._tmpdir, "gzip_rem.db")
+        server.ENVIRONMENT = "production"
+        server.APP_URL = "https://kindid.in"
+        server.init_db()
+
+        pw_hash, salt = server.hash_password("Pass123456!")
+        cls.viewer_id = "u_rem_owner"
+        cls.viewer_tok = "tok_rem_owner"
+        cls.priv_comm_id = "comm_rem_priv"
+        cls.invite_code = "REMCODE0"
+
+        conn = sqlite3.connect(server.DB_FILE)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(
+                "INSERT INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, campus, bio, avatar_url, cover_url, location_city, last_active) "
+                "VALUES (?, 'owner.secret@example.test', 'rem_owner', 'Rem Owner', ?, ?, 'user', 'active', 1, 1, 'CampusMoment University', ?, ?, ?, 'Bengaluru', ?)",
+                (
+                    cls.viewer_id,
+                    pw_hash,
+                    salt,
+                    "Owner confidential bio " * 65,
+                    "https://res.cloudinary.com/demo/image/upload/v1/kandid/avatars/owner.jpg",
+                    "https://res.cloudinary.com/demo/image/upload/v1/kandid/covers/owner.jpg",
+                    datetime.now().isoformat(),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO sessions (id, user_id, token, expires_at) VALUES ('sess_rem_1', ?, ?, '2999-01-01T00:00:00Z')",
+                (cls.viewer_id, cls.viewer_tok),
+            )
+            conn.execute(
+                "INSERT INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, campus, bio, profile_visibility) "
+                "VALUES ('u_rem_priv', 'priv.secret@example.test', 'rem_priv', 'Private Peer', ?, ?, 'user', 'active', 1, 1, 'North City', ?, 'private')",
+                (pw_hash, salt, "Private peer bio text " * 60),
+            )
+
+            # Long-named private community so /api/invite/create and /api/invite/preview exceed 1,024 B
+            long_comm_name = "Private Space " + ("C" * 1050)
+            long_comm_desc = "Private Space Description " * 55
+            conn.execute(
+                "INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, visibility, members_count) "
+                "VALUES (?, ?, 'Interest', ?, 'Delhi', ?, 'rem_owner', 'private', 26)",
+                (cls.priv_comm_id, long_comm_name, long_comm_desc, cls.viewer_id),
+            )
+            conn.execute(
+                "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'owner', 'active')",
+                (cls.priv_comm_id, cls.viewer_id),
+            )
+            conn.execute(
+                "INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, invite_type, max_uses, accepted_count, status) "
+                "VALUES ('inv_rem_0', ?, ?, ?, 'community', 100, 0, 'active')",
+                (cls.invite_code, cls.viewer_id, cls.priv_comm_id),
+            )
+            for idx in range(1, 8):
+                conn.execute(
+                    "INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, invite_type, max_uses, accepted_count, status) "
+                    "VALUES (?, ?, ?, ?, 'community', 10, 0, 'active')",
+                    (f"inv_rem_{idx}", f"REMCODE{idx}", cls.viewer_id, cls.priv_comm_id),
+                )
+
+            for idx in range(25):
+                pid = f"u_rem_peer_{idx:02d}"
+                conn.execute(
+                    "INSERT INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, campus, bio, last_active) "
+                    "VALUES (?, ?, ?, ?, 'h', 's', 'user', 'active', 1, 1, 'CampusMoment University', ?, ?)",
+                    (
+                        pid,
+                        f"{pid}@example.test",
+                        f"rem_peer_{idx:02d}",
+                        f"CampusMoment Peer {idx:02d} " + ("N" * 35),
+                        "Peer bio " * 10,
+                        datetime.now().isoformat(),
+                    ),
+                )
+                if idx < 18:
+                    conn.execute(
+                        "INSERT INTO friendships (id, user_id, friend_id, status) VALUES (?, ?, ?, 'accepted')",
+                        (f"fr_rem_{idx}", cls.viewer_id, pid),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO blocks (id, user_id, blocked_user_id) VALUES (?, ?, ?)",
+                        (f"blk_rem_{idx}", cls.viewer_id, pid),
+                    )
+                if idx < 12:
+                    conn.execute(
+                        "INSERT INTO messages (id, sender_id, receiver_id, content, created_at, message_type, sender_state) "
+                        "VALUES (?, ?, ?, ?, ?, 'text', CASE WHEN ? % 2 = 0 THEN 'active' ELSE 'in_trash' END)",
+                        (
+                            f"msg_rem_in_{idx}",
+                            pid,
+                            cls.viewer_id,
+                            f"Active DM conversation payload #{idx} " + ("M" * 70),
+                            f"2032-02-01T10:{idx:02d}:00Z",
+                            idx,
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO messages (id, sender_id, receiver_id, content, created_at, message_type, sender_state) "
+                        "VALUES (?, ?, ?, ?, ?, 'text', 'in_trash')",
+                        (
+                            f"msg_rem_trash_{idx}",
+                            cls.viewer_id,
+                            pid,
+                            f"Deleted draft DM payload #{idx} " + ("T" * 95),
+                            f"2032-02-02T10:{idx:02d}:00Z",
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO posts (id, user_id, author_name, author_handle, campus, main_img, pip_img, caption, is_private, moderation_status, circle, created_at) "
+                        "VALUES (?, ?, ?, ?, 'CampusMoment University', 'https://res.cloudinary.com/demo/image/upload/v1/m.jpg', 'https://res.cloudinary.com/demo/image/upload/v1/p.jpg', ?, 0, 'active', 'campus', ?)",
+                        (
+                            f"post_rem_pub_{idx}",
+                            pid,
+                            f"CampusMoment Peer {idx:02d}",
+                            f"rem_peer_{idx:02d}",
+                            f"CampusMoment public story #{idx} " + ("S" * 160),
+                            f"2032-02-03T10:{idx:02d}:00Z",
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO community_join_requests (id, community_id, user_id, status) VALUES (?, ?, ?, 'pending')",
+                        (f"jr_rem_{idx}", cls.priv_comm_id, pid),
+                    )
+                    conn.execute(
+                        "INSERT INTO community_reports (id, community_id, reporter_id, target_type, target_id, reason, details, status) "
+                        "VALUES (?, ?, ?, 'post', 'post_1', 'spam', ?, 'pending')",
+                        (f"rep_rem_{idx}", cls.priv_comm_id, pid, f"Detailed report payload #{idx} " + ("R" * 90)),
+                    )
+                    conn.execute(
+                        "INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details) "
+                        "VALUES (?, ?, ?, 'user', ?, 'warn', 'Policy notice', ?)",
+                        (f"aud_rem_{idx}", cls.priv_comm_id, cls.viewer_id, pid, f"Audit detail #{idx} " + ("A" * 90)),
+                    )
+                    conn.execute(
+                        "INSERT INTO recent_searches (id, user_id, query, search_type, created_at) VALUES (?, ?, ?, 'people', ?)",
+                        (f"rs_rem_{idx}", cls.viewer_id, f"private search query #{idx} " + ("Q" * 90), f"2032-02-04T10:{idx:02d}:00Z"),
+                    )
+
+            for idx in range(25):
+                # Additional blocked users so /api/user/blocked easily exceeds 1,024 B
+                uid = f"u_rem_blk_{idx:02d}"
+                conn.execute(
+                    "INSERT INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, campus) "
+                    "VALUES (?, ?, ?, ?, 'h', 's', 'user', 'active', 1, 1, 'North City')",
+                    (uid, f"{uid}@example.test", f"blocked_h_{idx:02d}", f"Blocked User {idx:02d} " + ("B" * 40),),
+                )
+                conn.execute(
+                    "INSERT INTO blocks (id, user_id, blocked_user_id) VALUES (?, ?, ?)",
+                    (f"blk_rem_extra_{idx}", cls.viewer_id, uid),
+                )
+
+            conn.execute(
+                "INSERT INTO posts (id, user_id, author_name, author_handle, campus, main_img, pip_img, caption, context_location, is_private, moderation_status, created_at) "
+                "VALUES ('post_rem_priv', ?, 'Rem Owner', 'rem_owner', 'CampusMoment University', 'https://res.cloudinary.com/demo/image/upload/v1/priv.jpg', '', ?, 'Secret Dorm Room', 1, 'active', '2032-02-05T10:00:00Z')",
+                (cls.viewer_id, "Confidential private journal moment " * 40),
+            )
+            for idx in range(8):
+                conn.execute(
+                    "INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, visibility, members_count) "
+                    "VALUES (?, ?, 'Campus', ?, 'Delhi', 'u_rem_peer_00', 'rem_peer_00', 'public', 40)",
+                    (f"comm_rem_pub_{idx}", f"CampusMoment Public Hub #{idx}", "Public discovery hub description " * 12),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.KandidHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.httpd.shutdown()
+            cls.httpd.server_close()
+        finally:
+            server.DB_FILE, server.DATABASE_URL, server.ENVIRONMENT, server.APP_URL = cls._orig_state
+            shutil.rmtree(cls._tmpdir, ignore_errors=True)
+
+    def _http(self, method, path, body_obj=None, auth=True, extra_headers=None):
+        headers = {
+            "Origin": "https://kindid.in",
+            "Accept-Encoding": "gzip, deflate, br",
+        }
+        if auth:
+            headers["Authorization"] = f"Bearer {self.viewer_tok}"
+        if extra_headers:
+            headers.update(extra_headers)
+        raw_req = None
+        if body_obj is not None:
+            raw_req = json.dumps(body_obj).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+            headers["Content-Length"] = str(len(raw_req))
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(method, path, body=raw_req, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict((k.lower(), v) for k, v in resp.getheaders()), raw
+        finally:
+            conn.close()
+
+    def _assert_uncompressed_sensitive(self, method, path, body_obj=None, expected_status=200, auth=True):
+        st, hdrs, raw = self._http(method, path, body_obj=body_obj, auth=auth)
+        self.assertEqual(st, expected_status, (method, path, raw[:200]))
+        self.assertGreaterEqual(len(raw), 1024, f"{method} {path} unexpectedly < 1024B ({len(raw)}B)")
+        self.assertIsNone(hdrs.get("content-encoding"), f"{method} {path} MUST NOT be gzipped!")
+        self.assertNotIn("accept-encoding", (hdrs.get("vary") or "").lower(), (method, path))
+        self.assertEqual(int(hdrs.get("content-length", -1)), len(raw), (method, path))
+        cc = hdrs.get("cache-control", "").lower()
+        self.assertIn("no-store", cc, (method, path))
+        self.assertNotIn("public", cc, (method, path))
+        parsed = json.loads(raw.decode("utf-8"))
+        return parsed
+
+    def test_01_url_normalization_and_real_router_bypass_prevention(self):
+        # Unit-level checks on path normalization variants matching do_GET/POST/DELETE routing
+        excluded_variants = (
+            "/api/me",
+            "/api/me;bypass=1",
+            "/api/me;bypass=1?foo=bar",
+            "/api/me/;bypass=1",
+            "/api/me/",
+            "//api/me",
+            "/api//me",
+            "/api/feed/../me",
+            "/api/feed/../me;bypass=1",
+            "/api/%6d%65",
+            "/api/%6d%65;bypass=1",
+            "/API/ME",
+            "/api/me?foo=1",
+            "/api/user/blocked;bypass=1",
+            "/api/user/profile;bypass=1?handle=rem_owner",
+            "/api/invite/preview/REMCODE0;bypass=1?q=1",
+            "/api/invite/preview/REMCODE0/",
+        )
+        for target in excluded_variants:
+            self.assertTrue(server.KandidHandler._is_gzip_excluded_json_route(target), target)
+
+        eligible_variants = (
+            "/api/feed?q=/api/me",
+            "/api/feed;foo=1?circle=all",
+            "/api/chat/conversations",
+            "/api/chat/connections",
+            "/api/community/discover",
+            "/api/search?q=CampusMoment",
+        )
+        for target in eligible_variants:
+            self.assertFalse(server.KandidHandler._is_gzip_excluded_json_route(target), target)
+
+        # Real KandidHandler HTTP requests verifying semicolon & double-slash variants stay uncompressed
+        for path in ("/api/me", "/api/me;bypass=1", "/api/me;bypass=1?foo=1", "//api/me"):
+            with self.subTest(path=path):
+                data = self._assert_uncompressed_sensitive("GET", path)
+                self.assertEqual(data["user"]["email"], "owner.secret@example.test")
+
+        for path in ("/api/user/blocked", "/api/user/blocked;bypass=1", "/api/user/blocked;x=1?a=2"):
+            with self.subTest(path=path):
+                data = self._assert_uncompressed_sensitive("GET", path)
+                self.assertGreaterEqual(len(data["blocked"]), 25)
+
+        for method, path, body_obj in (
+            ("GET", "/api/user/profile;bypass=1?handle=rem_owner", None),
+            ("POST", "/api/settings/export-data;bypass=1", {}),
+        ):
+            with self.subTest(method=method, path=path):
+                data = self._assert_uncompressed_sensitive(method, path, body_obj=body_obj)
+                self.assertTrue(data.get("success"))
+
+        # Dynamic /api/invite/preview/* forms actually routed by do_GET
+        for path in (
+            f"/api/invite/preview?code={self.invite_code}",
+            f"/api/invite/preview/{self.invite_code}",
+            f"/api/invite/preview/{self.invite_code}?extra=1",
+            f"/api/invite/preview/{self.invite_code};bypass=1",
+        ):
+            with self.subTest(path=path):
+                data = self._assert_uncompressed_sensitive("GET", path, auth=False)
+                self.assertEqual(data["invite"]["invite_code"], self.invite_code)
+
+        # Actual router returns 404 (never compressed) on unrouted trailing-slash, case, encoded, dot variants
+        for path in (
+            "/api/me/",
+            "/api/ME",
+            "/api/%6d%65",
+            "/api/feed/../me",
+            "/api/user/blocked/",
+            f"/api/invite/preview/{self.invite_code.lower()}",
+            f"/API/invite/preview/{self.invite_code}",
+        ):
+            with self.subTest(non_routable=path):
+                st, hdrs, raw = self._http("GET", path)
+                self.assertEqual(st, 404, (path, raw[:120]))
+                self.assertIsNone(hdrs.get("content-encoding"), path)
+
+    def test_02_expanded_sensitive_routes_never_compress(self):
+        cases = [
+            ("POST", "/api/settings/export-data", {}, 200, True),
+            ("GET", f"/api/community/invites?community_id={self.priv_comm_id}", None, 200, True),
+            ("POST", "/api/invite/create", {"community_id": self.priv_comm_id}, 201, True),
+            ("GET", f"/api/invite/preview?code={self.invite_code}", None, 200, False),
+            ("GET", f"/api/invite/preview/{self.invite_code}", None, 200, False),
+            ("POST", "/api/user/photo", {"avatar_url": "https://res.cloudinary.com/demo/image/upload/v1/kandid/avatars/new1.jpg"}, 200, True),
+            ("POST", "/api/user/avatar", {"avatar_url": "https://res.cloudinary.com/demo/image/upload/v1/kandid/avatars/new2.jpg"}, 200, True),
+            ("POST", "/api/user/cover", {"cover_url": "https://res.cloudinary.com/demo/image/upload/v1/kandid/covers/new1.jpg"}, 200, True),
+            ("GET", "/api/user/profile?handle=rem_owner", None, 200, True),
+            ("GET", "/api/user/profile?handle=rem_priv", None, 200, False),
+            ("GET", f"/api/community/join-requests?community_id={self.priv_comm_id}", None, 200, True),
+            ("GET", f"/api/community/moderation/reports?community_id={self.priv_comm_id}", None, 200, True),
+            ("GET", f"/api/community/moderation/audit?community_id={self.priv_comm_id}", None, 200, True),
+            ("GET", "/api/chat/trash", None, 200, True),
+            ("GET", "/api/search/recent", None, 200, True),
+        ]
+        for method, path, body_obj, expected_status, auth in cases:
+            with self.subTest(method=method, path=path):
+                parsed = self._assert_uncompressed_sensitive(
+                    method, path, body_obj=body_obj, expected_status=expected_status, auth=auth
+                )
+                self.assertTrue(parsed.get("success"))
+
+    def test_03_payload_detector_lists_nested_arrays_depth_and_safety(self):
+        fn = server.KandidHandler._payload_has_sensitive_keys
+        max_depth = server.KandidHandler._GZIP_SENSITIVE_MAX_DEPTH
+        self.assertGreaterEqual(max_depth, 4)
+
+        # Positive detections including newly added PII/invite keys and nested lists
+        self.assertTrue(fn({"token": "secret"}))
+        self.assertTrue(fn({"items": [{"token": "secret"}]}))
+        self.assertTrue(fn({"items": [[{"invite_code": "secret"}]]}))
+        self.assertTrue(fn([{"token": "secret"}]))
+        self.assertTrue(fn([{"nested": {"Email": "a@example.test"}}]))
+        for key in ("email", "last_ip", "ip_address", "invite_code", "invite_url", "full_invite_url"):
+            self.assertTrue(fn({"items": [{key: "sensitive_val"}]}), key)
+
+        # Exact depth boundary and beyond boundary
+        at_limit = {"token": "secret"}
+        for _ in range(max_depth):
+            at_limit = {"wrap": at_limit}
+        beyond_limit = {"wrap": at_limit}
+        self.assertTrue(fn(at_limit))
+        self.assertFalse(fn(beyond_limit))
+
+        mixed_at_limit = {"token": "secret"}
+        for idx in range(max_depth):
+            mixed_at_limit = [mixed_at_limit] if idx % 2 == 0 else {"wrap": mixed_at_limit}
+        mixed_beyond = [mixed_at_limit]
+        self.assertTrue(fn(mixed_at_limit))
+        self.assertFalse(fn(mixed_beyond))
+
+        # Safe handling of cycles, unexpected non-JSON structures, and errors
+        cyclic_dict = {}
+        cyclic_dict["self"] = cyclic_dict
+        self.assertFalse(fn(cyclic_dict))
+        cyclic_list = []
+        cyclic_list.append(cyclic_list)
+        self.assertFalse(fn(cyclic_list))
+        for benign in (None, 123, 4.5, "ok", True, [], {}, [1, "x", None], ("a", 2), set()):
+            self.assertFalse(fn(benign), repr(benign))
+
+        class _BrokenKey:
+            def __str__(self):
+                raise RuntimeError("boom")
+
+        self.assertTrue(fn({_BrokenKey(): "x"}))
+
+        # Large non-sensitive feed and chat payloads must return False
+        large_feed = {
+            "success": True,
+            "feed": [
+                {"id": f"p_{i}", "author_handle": f"h_{i}", "caption": "x" * 180, "realmojis": {"❤️": 2}}
+                for i in range(50)
+            ],
+        }
+        large_convos = {
+            "success": True,
+            "conversations": [
+                {"participant": {"id": f"u_{i}", "handle": f"h_{i}"}, "last_message": {"id": f"m_{i}", "preview": "hi"}}
+                for i in range(550)
+            ],
+        }
+        self.assertFalse(fn(large_feed))
+        self.assertFalse(fn(large_convos))
+
+    def test_04_eligible_routes_remain_compressed_and_never_double_compressed(self):
+        eligible = (
+            "/api/feed?circle=all",
+            "/api/chat/conversations",
+            "/api/chat/connections",
+            "/api/community/discover",
+            "/api/search?q=CampusMoment",
+        )
+        for path in eligible:
+            with self.subTest(path=path):
+                st, hdrs, wire = self._http("GET", path)
+                self.assertEqual(st, 200, (path, wire[:160]))
+                self.assertEqual(hdrs.get("content-encoding"), "gzip", path)
+                self.assertEqual(hdrs.get("vary"), "Origin, Accept-Encoding", path)
+                self.assertEqual(int(hdrs.get("content-length", -1)), len(wire), path)
+                cc = hdrs.get("cache-control", "").lower()
+                self.assertIn("no-store", cc, path)
+                self.assertNotIn("public", cc, path)
+                plain = gzip.decompress(wire)
+                # Verify single-layer gzip (decompressed bytes are UTF-8 JSON, never gzip magic \x1f\x8b)
+                self.assertFalse(plain.startswith(b"\x1f\x8b"), f"Double-compressed payload on {path}")
+                parsed = json.loads(plain.decode("utf-8"))
+                self.assertTrue(parsed.get("success"), path)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
