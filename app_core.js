@@ -2544,6 +2544,17 @@ async function openCampusPage(campusName, initialTab) {
     );
   }
 
+  function _setCampusHubCleanStage(isClean) {
+    var hubContentEl = document.getElementById('campusHubContent');
+    if (!hubContentEl || !hubContentEl.classList) return;
+    if (typeof hubContentEl.classList.toggle === 'function') {
+      hubContentEl.classList.toggle('hub-clean-stage', Boolean(isClean));
+    } else if (typeof hubContentEl.classList.add === 'function' && typeof hubContentEl.classList.remove === 'function') {
+      if (isClean) hubContentEl.classList.add('hub-clean-stage');
+      else hubContentEl.classList.remove('hub-clean-stage');
+    }
+  }
+
   function renderCampusEmptyMomentsState(targetEl, isEligible, commId, commName) {
     if (!targetEl) return;
     if (isEligible) {
@@ -2560,6 +2571,7 @@ async function openCampusPage(campusName, initialTab) {
           '<div class="hub-kicker font-mono-tag">RECENT MOMENTS</div>' +
           '<h3>Your community starts here.</h3>' +
           '<p>Join this community to share moments and experiences.</p>' +
+          '<button type="button" onclick="toggleJoinCommunity()" class="campus-empty-cta">[ + JOIN COMMUNITY ]</button>' +
         '</div>';
     }
   }
@@ -2586,8 +2598,7 @@ async function openCampusPage(campusName, initialTab) {
       var el = document.getElementById(id);
       if (el) el.style.display = 'none';
     });
-    var hubContentReset = document.getElementById('campusHubContent');
-    if (hubContentReset && hubContentReset.classList) hubContentReset.classList.remove('hub-clean-stage');
+    _setCampusHubCleanStage(false);
 
     var shareBtn = document.getElementById('campusShareMomentBtn');
     if (shareBtn) {
@@ -2798,12 +2809,9 @@ async function openCampusPage(campusName, initialTab) {
       var toolbarEl = document.getElementById('campusMomentsToolbar');
       var toolbarActionEl = document.getElementById('campusMomentsToolbarAction');
       var nonMemberNotice = document.getElementById('campusNonMemberNotice');
-      var hubContentEl = document.getElementById('campusHubContent');
       var hasPopulatedMoments = Array.isArray(data.moments) && data.moments.length > 0;
 
-      if (hubContentEl && hubContentEl.classList) {
-        hubContentEl.classList.toggle('hub-clean-stage', Boolean(isOwner || cUserRole === 'moderator' || c.is_joined));
-      }
+      _setCampusHubCleanStage(true);
       if (shareBtn) {
         shareBtn.style.display = isEligibleMember ? 'flex' : 'none';
         if (isEligibleMember) {
@@ -3028,6 +3036,7 @@ async function openCampusPage(campusName, initialTab) {
     );
     if (isRestricted) {
       if (tabBarEl) tabBarEl.style.display = 'none';
+      _setCampusHubCleanStage(false);
       var panelMoments = document.getElementById('campusPanelMoments');
       var panelPulse = document.getElementById('campusPanelPulse');
       var panelMemories = document.getElementById('campusPanelMemories');
@@ -3054,7 +3063,7 @@ async function openCampusPage(campusName, initialTab) {
       if (shareBtn) shareBtn.style.display = 'none';
       var toolbarActionEl = document.getElementById('campusMomentsToolbarAction');
       var hubContentLeave = document.getElementById('campusHubContent');
-      if (hubContentLeave && hubContentLeave.classList) hubContentLeave.classList.remove('hub-clean-stage');
+      if (hubContentLeave && hubContentLeave.classList && typeof hubContentLeave.classList.add === 'function') hubContentLeave.classList.add('hub-clean-stage');
       var toolbarLeaveEl = document.getElementById('campusMomentsToolbar');
       if (toolbarLeaveEl) toolbarLeaveEl.style.display = isMomentsEmpty ? 'none' : 'flex';
       if (toolbarActionEl) toolbarActionEl.style.display = 'none';
@@ -4415,7 +4424,7 @@ async function toggleJoinCommunity(inviteCode) {
         };
       }
       var hubContentJoin = document.getElementById('campusHubContent');
-      if (hubContentJoin && hubContentJoin.classList) hubContentJoin.classList.add('hub-clean-stage');
+      if (hubContentJoin && hubContentJoin.classList && typeof hubContentJoin.classList.add === 'function') hubContentJoin.classList.add('hub-clean-stage');
       var toolbarEl = document.getElementById('campusMomentsToolbar');
       if (toolbarEl) toolbarEl.style.display = isMomentsEmpty ? 'none' : 'flex';
       if (toolbarActionEl) toolbarActionEl.style.display = isMomentsEmpty ? 'none' : 'block';
@@ -4459,7 +4468,7 @@ async function toggleJoinCommunity(inviteCode) {
         shareBtn.onclick = null;
       }
       var hubContentLeave = document.getElementById('campusHubContent');
-      if (hubContentLeave && hubContentLeave.classList) hubContentLeave.classList.remove('hub-clean-stage');
+      if (hubContentLeave && hubContentLeave.classList && typeof hubContentLeave.classList.add === 'function') hubContentLeave.classList.add('hub-clean-stage');
       var toolbarLeaveEl = document.getElementById('campusMomentsToolbar');
       if (toolbarLeaveEl) toolbarLeaveEl.style.display = isMomentsEmpty ? 'none' : 'flex';
       if (toolbarActionEl) toolbarActionEl.style.display = 'none';

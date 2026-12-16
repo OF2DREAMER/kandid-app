@@ -343,7 +343,7 @@ body {
 }
 
 #screen-campus-page .hub-content.hub-clean-stage {
-  min-height: calc(100dvh - 172px);
+  min-height: max(620px, calc(100dvh - 170px));
 }
 
 #screen-campus-page .hub-footer-meta {
