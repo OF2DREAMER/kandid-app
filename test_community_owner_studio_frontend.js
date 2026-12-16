@@ -447,6 +447,13 @@ vm.runInContext(js, sandbox);
     css.includes('#headerCommunityRoom .cr-hit-btn') &&
     css.includes('#headerCommunityRoom .cr-info-btn'));
 
+  const hubHeaderIdx = html.indexOf('id="headerCampusPage"');
+  const hubHeaderHtml = html.slice(hubHeaderIdx, html.indexOf('</header>', hubHeaderIdx));
+  check('Owner Hub header renders Community Name above CREATOR · STEWARD tag and hides back/more buttons in owner mode',
+    hubHeaderHtml.indexOf('id="headerCampusTitle"') < hubHeaderHtml.indexOf('id="headerCampusEyebrow"') &&
+    css.includes('#headerCampusPage.is-owner-mode .campus-hub-back-btn') &&
+    css.includes('#headerCampusPage.is-owner-mode .campus-hub-more-btn'));
+
   console.log('\nChecks:', passed + failed, '| Passed:', passed, '| Failed:', failed);
   process.exit(failed > 0 ? 1 : 0);
 })();
