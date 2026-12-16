@@ -9,6 +9,7 @@ import sys
 import math
 import re
 import json
+import gzip
 import base64
 import sqlite3
 import hashlib
@@ -7891,7 +7892,10 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
     }
 
 
-def get_current_user(headers, body=None, query=None, require_session=False):
+_LAST_ACTIVE_THROTTLE_SECONDS = 30
+
+
+def get_current_user(headers, body=None, query=None, require_session=False, force_last_active=False):
     auth = headers.get("Authorization", "")
     token = None
     if auth.startswith("Bearer "):
@@ -7917,7 +7921,8 @@ def get_current_user(headers, body=None, query=None, require_session=False):
     conn = get_db()
     cursor = conn.cursor()
     row = None
-    now_iso = datetime.now().isoformat()
+    now_dt = datetime.now()
+    now_iso = now_dt.isoformat()
 
     if token and token not in ["null", "undefined", ""]:
         if token.startswith("adm_"):
@@ -7946,11 +7951,12 @@ def get_current_user(headers, body=None, query=None, require_session=False):
             conn.close()
             return None
         user_id = user_dict['id']
-        try:
-            cursor.execute("UPDATE users SET last_active = ? WHERE id = ?", (now_iso, user_id))
-            conn.commit()
-        except Exception:
-            pass
+        if force_last_active or _should_refresh_last_active(user_dict.get("last_active"), now_naive=now_dt):
+            try:
+                cursor.execute("UPDATE users SET last_active = ? WHERE id = ?", (now_iso, user_id))
+                conn.commit()
+            except Exception:
+                pass
         conn.close()
         admin_session_id = user_dict.get("admin_session_id")
         sudo_expires_at = user_dict.get("sudo_expires_at")
@@ -8465,35 +8471,184 @@ def _parse_chat_utc_instant(value):
     return dt.astimezone(timezone.utc)
 
 
-def _is_recent_last_active(last_active_val, now_naive=None, now_utc=None, window_seconds=120):
-    """Return True if users.last_active is within window_seconds.
-
-    Handles naive timestamps (`datetime.now().isoformat()`) as well as UTC/offset
-    timestamps without raising an aware-vs-naive subtraction TypeError.
-    """
+def _last_active_age_seconds(last_active_val, now_naive=None, now_utc=None):
+    """Return elapsed seconds since last_active_val, or None if missing/invalid."""
     if not last_active_val:
-        return False
+        return None
     try:
         if isinstance(last_active_val, datetime):
             la_dt = last_active_val
         else:
             raw = str(last_active_val).strip()
             if not raw:
-                return False
+                return None
             m_off = _CHAT_OFFSET_RE.search(raw)
             if raw.endswith(("Z", "z")) or (m_off and m_off.start() >= 16):
                 la_dt = _parse_chat_utc_instant(raw)
             else:
                 la_dt = datetime.fromisoformat(raw)
         if la_dt is None:
-            return False
+            return None
         if la_dt.tzinfo is not None:
             ref_utc = now_utc if now_utc is not None else datetime.now(timezone.utc)
-            return (ref_utc - la_dt.astimezone(timezone.utc)).total_seconds() < window_seconds
+            return (ref_utc - la_dt.astimezone(timezone.utc)).total_seconds()
         ref_naive = now_naive if now_naive is not None else datetime.now()
-        return (ref_naive - la_dt).total_seconds() < window_seconds
+        return (ref_naive - la_dt).total_seconds()
     except Exception:
-        return False
+        return None
+
+
+def _is_recent_last_active(last_active_val, now_naive=None, now_utc=None, window_seconds=120):
+    """Return True if users.last_active is within window_seconds.
+
+    Handles naive timestamps (`datetime.now().isoformat()`) as well as UTC/offset
+    timestamps without raising an aware-vs-naive subtraction TypeError.
+    """
+    age = _last_active_age_seconds(last_active_val, now_naive=now_naive, now_utc=now_utc)
+    return age is not None and age < window_seconds
+
+
+def _should_refresh_last_active(last_active_val, now_naive=None, now_utc=None,
+                                throttle_seconds=_LAST_ACTIVE_THROTTLE_SECONDS):
+    """True when last_active is absent, stale, or invalid and should be written."""
+    age = _last_active_age_seconds(last_active_val, now_naive=now_naive, now_utc=now_utc)
+    if age is None:
+        return True
+    # Refresh if timestamp is ahead of local clock (>1s) or older than throttle window.
+    return age < -1.0 or age >= throttle_seconds
+
+
+def _pick_newest_message(candidates):
+    """Choose the newest message dict by parsed UTC instant with deterministic tie-breakers."""
+    if not candidates:
+        return None
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    return max(
+        candidates,
+        key=lambda m: (
+            _parse_chat_utc_instant(m.get("created_at")) or epoch_min,
+            str(m.get("created_at") or ""),
+            str(m.get("id") or ""),
+        ),
+    )
+
+
+def _fetch_unblocked_active_users(cursor, viewer_id, candidate_ids):
+    """Batch-load non-banned, unblocked user profile rows keyed by user id."""
+    ordered_ids = [cid for cid in dict.fromkeys(candidate_ids) if cid and cid != viewer_id]
+    if not ordered_ids:
+        return {}
+
+    cursor.execute(
+        """
+        SELECT blocked_user_id FROM blocks WHERE user_id = ?
+        UNION
+        SELECT user_id FROM blocks WHERE blocked_user_id = ?
+        """,
+        (viewer_id, viewer_id),
+    )
+    blocked_ids = {r[0] for r in cursor.fetchall() if r[0]}
+    allowed_ids = [cid for cid in ordered_ids if cid not in blocked_ids]
+    if not allowed_ids:
+        return {}
+
+    users_by_id = {}
+    for start in range(0, len(allowed_ids), 500):
+        chunk = allowed_ids[start:start + 500]
+        ph = ",".join("?" for _ in chunk)
+        cursor.execute(
+            f"""
+            SELECT id, name, handle, avatar_url, avatar_letter, campus, last_active
+            FROM users
+            WHERE id IN ({ph}) AND (role IS NULL OR role != 'banned')
+            """,
+            tuple(chunk),
+        )
+        for row in cursor.fetchall():
+            u = dict(row)
+            users_by_id[u["id"]] = u
+    return users_by_id
+
+
+def _run_latest_msg_batch_query(cursor, user_id, partner_chunk, candidates_by_partner,
+                                seen_ids_by_partner, space_only=False):
+    """Execute one batched per-partner top-20 candidate message query."""
+    ph = ",".join("?" for _ in partner_chunk)
+    where_clause = (
+        f"((sender_id = ? AND receiver_id IN ({ph}))"
+        f" OR (receiver_id = ? AND sender_id IN ({ph})))"
+    )
+    params = [user_id, user_id, user_id, *partner_chunk, user_id, *partner_chunk]
+    if space_only:
+        where_clause += " AND created_at LIKE ?"
+        params.append("____-__-__ %")
+
+    sql = f"""
+        SELECT id, sender_id, receiver_id, content, created_at, read_at,
+               message_type, moment_id, partner_id
+        FROM (
+            SELECT id, sender_id, receiver_id, content, created_at, read_at,
+                   message_type, moment_id,
+                   CASE WHEN sender_id = ? THEN receiver_id ELSE sender_id END AS partner_id,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY CASE WHEN sender_id = ? THEN receiver_id ELSE sender_id END
+                       ORDER BY created_at DESC, id DESC
+                   ) AS rn
+            FROM messages
+            WHERE {where_clause}
+        ) sub
+        WHERE rn <= 20
+    """
+    cursor.execute(sql, tuple(params))
+    for r in cursor.fetchall():
+        d = dict(r)
+        pid = d.pop("partner_id", None) or (
+            d.get("receiver_id") if d.get("sender_id") == user_id else d.get("sender_id")
+        )
+        if not pid:
+            continue
+        bucket = candidates_by_partner.setdefault(pid, [])
+        seen = seen_ids_by_partner.setdefault(pid, set())
+        mid = d.get("id")
+        if mid is not None:
+            if mid in seen:
+                continue
+            seen.add(mid)
+        bucket.append(d)
+
+
+def _select_latest_conversation_messages_batch(cursor, user_id, partner_ids):
+    """Select newest message row per 1:1 partner in batched window queries."""
+    ordered_ids = [pid for pid in dict.fromkeys(partner_ids) if pid and pid != user_id]
+    if not ordered_ids:
+        return {}
+
+    candidates_by_partner = {}
+    seen_ids_by_partner = {}
+    saturated_ids = []
+
+    for start in range(0, len(ordered_ids), 200):
+        chunk = ordered_ids[start:start + 200]
+        _run_latest_msg_batch_query(
+            cursor, user_id, chunk, candidates_by_partner, seen_ids_by_partner, space_only=False
+        )
+        for pid in chunk:
+            if len(candidates_by_partner.get(pid, [])) >= 20:
+                saturated_ids.append(pid)
+
+    # Space-separated legacy/PG timestamps sort behind 'T'-separated ISO strings on the same date.
+    for start in range(0, len(saturated_ids), 200):
+        chunk = saturated_ids[start:start + 200]
+        _run_latest_msg_batch_query(
+            cursor, user_id, chunk, candidates_by_partner, seen_ids_by_partner, space_only=True
+        )
+
+    latest = {}
+    for pid, candidates in candidates_by_partner.items():
+        chosen = _pick_newest_message(candidates)
+        if chosen is not None:
+            latest[pid] = chosen
+    return latest
 
 
 def _select_latest_conversation_message(cursor, user_id, partner_id):
@@ -8524,17 +8679,7 @@ def _select_latest_conversation_message(cursor, user_id, partner_id):
             if d.get("id") not in seen_ids:
                 candidates.append(d)
                 seen_ids.add(d.get("id"))
-    if not candidates:
-        return None
-    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
-    return max(
-        candidates,
-        key=lambda m: (
-            _parse_chat_utc_instant(m.get("created_at")) or epoch_min,
-            str(m.get("created_at") or ""),
-            str(m.get("id") or ""),
-        ),
-    )
+    return _pick_newest_message(candidates)
 
 
 def _chat_sync_timestamp_ok(value):
@@ -9512,9 +9657,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
         if is_api or is_admin or is_invite or "chat_attachments" in req_lower:
             self.send_header("X-Robots-Tag", "noindex, nofollow")
 
-        # CORS Origin Control
+        # CORS Origin Control & Compression Negotiation
+        emit_vary_accept_encoding = getattr(self, "_emit_vary_accept_encoding", False)
+        self._emit_vary_accept_encoding = False
+        vary_parts = []
         if emit_vary_origin:
-            self.send_header("Vary", "Origin")
+            vary_parts.append("Origin")
+        if emit_vary_accept_encoding:
+            vary_parts.append("Accept-Encoding")
+        if vary_parts:
+            self.send_header("Vary", ", ".join(vary_parts))
 
         if emit_cors:
             origin = self.headers.get("Origin", "").strip()
@@ -9605,10 +9757,79 @@ class KandidHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         return _io.BytesIO(body)
 
-    def _send_index_body(self, body):
-        """Send the generated shell with a content-derived ETag (200 or 304)."""
-        etag = '"%s"' % hashlib.sha256(body).hexdigest()[:32]
-        if conditional_requests.not_modified(self.headers.get("If-None-Match"), etag):
+    _STATIC_GZIP_CACHE = {}
+    _STATIC_GZIP_LOCK = threading.Lock()
+    _STATIC_GZIP_MAX_ENTRIES = 32
+    _STATIC_GZIP_EXTS = (".js", ".css", ".html", ".htm", ".json", ".svg", ".xml", ".txt")
+    _STATIC_GZIP_MAX_RAW_BYTES = 5 * 1024 * 1024
+
+    @staticmethod
+    def _client_accepts_gzip(headers):
+        """True when Accept-Encoding allows gzip with a positive q-value."""
+        raw = headers.get("Accept-Encoding") if headers else ""
+        if not raw or not isinstance(raw, str):
+            return False
+        for item in raw.split(","):
+            parts = [p.strip().lower() for p in item.split(";") if p.strip()]
+            if not parts:
+                continue
+            if parts[0] not in ("gzip", "x-gzip"):
+                continue
+            q_val = 1.0
+            for param in parts[1:]:
+                if param.startswith("q="):
+                    try:
+                        q_val = float(param[2:].strip())
+                    except ValueError:
+                        q_val = 0.0
+                    break
+            if q_val > 0.0:
+                return True
+        return False
+
+    @staticmethod
+    def _gzip_compress_if_smaller(raw_bytes, min_bytes=1024, compresslevel=5):
+        """Compress raw_bytes with gzip when payload reaches min_bytes and shrinks."""
+        if not raw_bytes or len(raw_bytes) < min_bytes:
+            return None
+        compressed = gzip.compress(raw_bytes, compresslevel=compresslevel)
+        return compressed if len(compressed) < len(raw_bytes) else None
+
+    @classmethod
+    def _get_cached_static_gzip(cls, fs_path):
+        """Return (gzip_bytes, stat_result) for a compressible text file, or None."""
+        try:
+            real_path = os.path.realpath(fs_path)
+            st = os.stat(real_path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size < 1024 or st.st_size > cls._STATIC_GZIP_MAX_RAW_BYTES:
+            return None
+        cache_key = (real_path, getattr(st, "st_mtime_ns", int(st.st_mtime)), st.st_size)
+        with cls._STATIC_GZIP_LOCK:
+            cached = cls._STATIC_GZIP_CACHE.get(cache_key)
+        if cached is not None:
+            return (cached, st) if cached else None
+        try:
+            with open(real_path, "rb") as handle:
+                raw_bytes = handle.read()
+        except OSError:
+            return None
+        gz_bytes = cls._gzip_compress_if_smaller(raw_bytes, min_bytes=1024, compresslevel=6)
+        with cls._STATIC_GZIP_LOCK:
+            if len(cls._STATIC_GZIP_CACHE) >= cls._STATIC_GZIP_MAX_ENTRIES:
+                cls._STATIC_GZIP_CACHE.clear()
+            cls._STATIC_GZIP_CACHE[cache_key] = gz_bytes or b""
+        return (gz_bytes, st) if gz_bytes else None
+
+    def _send_conditional_bytes_response(self, body, content_type, etag,
+                                         compressed=False, last_modified_ts=None):
+        """Send 304 Not Modified or 200 OK with ETag and optional gzip headers."""
+        if compressed:
+            self._emit_vary_accept_encoding = True
+        if etag and conditional_requests.not_modified(self.headers.get("If-None-Match"), etag):
             self.send_response(304)
             self.send_header("ETag", etag)
             self.end_headers()
@@ -9616,11 +9837,27 @@ class KandidHandler(SimpleHTTPRequestHandler):
         import io as _io
         self._skip_static_etag = True
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("ETag", etag)
+        if last_modified_ts is not None:
+            self.send_header("Last-Modified", self.date_time_string(last_modified_ts))
+        if etag:
+            self.send_header("ETag", etag)
         self.end_headers()
         return _io.BytesIO(body)
+
+    def _send_index_body(self, body):
+        """Send the generated shell with a content-derived ETag (200 or 304)."""
+        etag = '"%s"' % hashlib.sha256(body).hexdigest()[:32]
+        compressed = self._gzip_compress_if_smaller(body) if self._client_accepts_gzip(self.headers) else None
+        if compressed is not None:
+            body = compressed
+            etag = etag[:-1] + '-gzip"'
+        return self._send_conditional_bytes_response(
+            body, "text/html; charset=utf-8", etag, compressed=(compressed is not None)
+        )
 
     def send_head(self):
         """Static file serving with conditional GET (If-None-Match -> 304). API routes never reach here."""
@@ -9644,6 +9881,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
         try:
             fs_path = self.translate_path(self.path)
             if os.path.isfile(fs_path):
+                if fs_path.lower().endswith(self._STATIC_GZIP_EXTS) and self._client_accepts_gzip(self.headers):
+                    gz_entry = self._get_cached_static_gzip(fs_path)
+                    if gz_entry is not None:
+                        gz_bytes, st = gz_entry
+                        raw_etag = self._static_asset_etag(fs_path)
+                        gz_etag = (raw_etag[:-1] + '-gzip"') if raw_etag and raw_etag.endswith('"') else raw_etag
+                        return self._send_conditional_bytes_response(
+                            gz_bytes,
+                            self.guess_type(fs_path),
+                            gz_etag,
+                            compressed=True,
+                            last_modified_ts=st.st_mtime,
+                        )
                 etag = self._static_asset_etag(fs_path)
                 if etag:
                     if conditional_requests.not_modified(self.headers.get("If-None-Match"), etag):
@@ -9743,8 +9993,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
     def send_json(self, status: int, data: dict, headers: dict = None):
         body = json.dumps(data).encode("utf-8")
+        compressed = self._gzip_compress_if_smaller(body) if self._client_accepts_gzip(self.headers) else None
+        if compressed is not None:
+            body = compressed
+            self._emit_vary_accept_encoding = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if compressed is not None:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         for header_name, header_value in (headers or {}).items():
             # Cache-Control is emitted once by end_headers(), which already owns
@@ -10679,7 +10935,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             })
 
         if path in ["/api/auth/ping", "/api/ping"]:
-            user = get_current_user(self.headers)
+            user = get_current_user(self.headers, force_last_active=True)
             return self.send_json(200, {"success": True, "online": bool(user)})
 
         if path == "/api/chat/unread-count":
@@ -13798,89 +14054,107 @@ class KandidHandler(SimpleHTTPRequestHandler):
             now_dt = datetime.now()
             now_utc = datetime.now(timezone.utc)
 
-            for pid in unique_partner_ids:
-                # Check blocks
-                cursor.execute("""
-                    SELECT 1 FROM blocks WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
-                """, (user_id, pid, pid, user_id))
-                if cursor.fetchone():
-                    continue
+            if unique_partner_ids:
+                partners_by_id = _fetch_unblocked_active_users(cursor, user_id, unique_partner_ids)
+                active_partner_ids = [pid for pid in unique_partner_ids if pid in partners_by_id]
+            else:
+                partners_by_id = {}
+                active_partner_ids = []
 
-                # Fetch partner profile
-                cursor.execute("""
-                    SELECT id, name, handle, avatar_url, avatar_letter, campus, last_active
-                    FROM users WHERE id = ? AND (role IS NULL OR role != 'banned')
-                """, (pid,))
-                p_row = cursor.fetchone()
-                if not p_row:
-                    continue
-                partner = dict(p_row)
+            if active_partner_ids:
+                latest_by_partner = _select_latest_conversation_messages_batch(
+                    cursor, user_id, active_partner_ids
+                )
+                unread_by_sender = {}
+                for start in range(0, len(active_partner_ids), 500):
+                    chunk = active_partner_ids[start:start + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    cursor.execute(
+                        f"""
+                        SELECT sender_id, COUNT(*)
+                        FROM messages
+                        WHERE receiver_id = ? AND sender_id IN ({ph}) AND read_at IS NULL
+                        GROUP BY sender_id
+                        """,
+                        tuple([user_id, *chunk]),
+                    )
+                    for row in cursor.fetchall():
+                        unread_by_sender[row[0]] = row[1]
 
-                # Determine online status
-                is_online = _is_recent_last_active(partner.get("last_active"), now_naive=now_dt, now_utc=now_utc)
+                moment_ids = list(
+                    dict.fromkeys(
+                        m["moment_id"]
+                        for m in latest_by_partner.values()
+                        if m and m.get("moment_id")
+                    )
+                )
+                moment_campus_by_id = {}
+                for start in range(0, len(moment_ids), 500):
+                    chunk = moment_ids[start:start + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    cursor.execute(f"SELECT id, campus FROM posts WHERE id IN ({ph})", tuple(chunk))
+                    for row in cursor.fetchall():
+                        if row[1]:
+                            moment_campus_by_id[row[0]] = row[1]
 
-                # Fetch latest message cleanly across mixed timestamp formats
-                last_m = _select_latest_conversation_message(cursor, user_id, pid)
-                if not last_m:
-                    continue
+                for pid in active_partner_ids:
+                    partner = partners_by_id.get(pid)
+                    last_m = latest_by_partner.get(pid)
+                    if not partner or not last_m:
+                        continue
 
-                # Format preview
-                m_type = last_m.get("message_type") or ("moment" if last_m.get("moment_id") else "text")
-                preview_text = last_m.get("content") or ""
-                if m_type == "moment" or last_m.get("moment_id"):
-                    preview_text = "Shared a Moment · Community"
-                    if last_m.get("moment_id"):
-                        cursor.execute("SELECT campus FROM posts WHERE id = ?", (last_m["moment_id"],))
-                        m_post = cursor.fetchone()
-                        if m_post and m_post[0]:
-                            preview_text = f"Shared a Moment · {m_post[0]}"
-                elif m_type == "photo":
-                    preview_text = "Sent a photo"
-                elif m_type == "reaction":
-                    preview_text = last_m.get("content") or "Reacted to your Moment"
+                    is_online = _is_recent_last_active(partner.get("last_active"), now_naive=now_dt, now_utc=now_utc)
 
-                # Unread count (incoming to user_id where read_at is NULL)
-                cursor.execute("""
-                    SELECT COUNT(*) FROM messages 
-                    WHERE sender_id = ? AND receiver_id = ? AND read_at IS NULL
-                """, (pid, user_id))
-                unread_cnt = cursor.fetchone()[0]
+                    m_type = last_m.get("message_type") or ("moment" if last_m.get("moment_id") else "text")
+                    preview_text = last_m.get("content") or ""
+                    if m_type == "moment" or last_m.get("moment_id"):
+                        preview_text = "Shared a Moment · Community"
+                        if last_m.get("moment_id"):
+                            campus_val = moment_campus_by_id.get(last_m["moment_id"])
+                            if campus_val:
+                                preview_text = f"Shared a Moment · {campus_val}"
+                    elif m_type == "photo":
+                        preview_text = "Sent a photo"
+                    elif m_type == "reaction":
+                        preview_text = last_m.get("content") or "Reacted to your Moment"
 
-                convos.append({
-                    "id": partner["id"],
-                    "conversation_id": f"conv_{user_id}_{partner['id']}",
-                    "participant": {
+                    unread_cnt = unread_by_sender.get(pid, 0)
+
+                    convos.append({
                         "id": partner["id"],
+                        "conversation_id": f"conv_{user_id}_{partner['id']}",
+                        "participant": {
+                            "id": partner["id"],
+                            "name": partner["name"] or "Student",
+                            "username": partner["handle"] or "user",
+                            "handle": partner["handle"] or "user",
+                            "avatar_url": partner["avatar_url"] or "",
+                            "avatar_letter": partner["avatar_letter"] or "K",
+                            "campus": partner["campus"] or "North City University",
+                            "is_online": is_online
+                        },
+                        "last_message": {
+                            "id": last_m["id"],
+                            "type": m_type,
+                            "preview": preview_text,
+                            "created_at": last_m["created_at"],
+                            "sender_id": last_m["sender_id"],
+                            "read_at": last_m["read_at"],
+                            "moment_id": last_m.get("moment_id")
+                        },
+                        "unread": bool(unread_cnt > 0),
+                        "unread_count": unread_cnt,
+                        # Backwards compatibility flat properties
                         "name": partner["name"] or "Student",
-                        "username": partner["handle"] or "user",
                         "handle": partner["handle"] or "user",
                         "avatar_url": partner["avatar_url"] or "",
-                        "avatar_letter": partner["avatar_letter"] or "K",
                         "campus": partner["campus"] or "North City University",
+                        "lastMessage": preview_text,
+                        "lastTimestamp": last_m["created_at"],
+                        "lastSenderId": last_m["sender_id"],
+                        "unreadCount": unread_cnt,
                         "is_online": is_online
-                    },
-                    "last_message": {
-                        "id": last_m["id"],
-                        "type": m_type,
-                        "preview": preview_text,
-                        "created_at": last_m["created_at"],
-                        "sender_id": last_m["sender_id"],
-                        "read_at": last_m["read_at"],
-                        "moment_id": last_m.get("moment_id")
-                    },
-                    "unread": bool(unread_cnt > 0),
-                    "unread_count": unread_cnt,
-                    # Backwards compatibility flat properties
-                    "name": partner["name"] or "Student",
-                    "handle": partner["handle"] or "user",
-                    "avatar_url": partner["avatar_url"] or "",
-                    "campus": partner["campus"] or "North City University",
-                    "lastMessage": preview_text,
-                    "lastTimestamp": last_m["created_at"],
-                    "lastSenderId": last_m["sender_id"],
-                    "unreadCount": unread_cnt,
-                    "is_online": is_online
-                })
+                    })
 
             # Sort by latest message UTC instant descending
             _epoch_min = datetime.min.replace(tzinfo=timezone.utc)
@@ -13913,24 +14187,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
             connections = []
             now_dt = datetime.now()
             now_utc = datetime.now(timezone.utc)
+            users_by_id = _fetch_unblocked_active_users(cursor, user_id, unique_ids) if unique_ids else {}
             for cid in unique_ids:
-                # Check blocks
-                cursor.execute("""
-                    SELECT 1 FROM blocks WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
-                """, (user_id, cid, cid, user_id))
-                if cursor.fetchone():
+                u = users_by_id.get(cid)
+                if not u:
                     continue
-
-                cursor.execute("""
-                    SELECT id, name, handle, avatar_url, avatar_letter, campus, last_active
-                    FROM users WHERE id = ? AND (role IS NULL OR role != 'banned')
-                """, (cid,))
-                row = cursor.fetchone()
-                if not row:
-                    continue
-                u = dict(row)
                 is_online = _is_recent_last_active(u.get("last_active"), now_naive=now_dt, now_utc=now_utc)
-                u["is_online"] = is_online
                 connections.append({
                     "id": u["id"],
                     "name": u["name"] or "Student",
