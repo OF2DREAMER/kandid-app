@@ -5128,6 +5128,12 @@ function _resetFeedSessionState() {
   if (typeof _resetMomentDetailState === 'function') {
     _resetMomentDetailState();
   }
+  if (typeof _clearPeerProfileCache === 'function') {
+    _clearPeerProfileCache();
+  }
+  if (typeof window !== 'undefined' && window) {
+    window._notifReqSeq = (typeof window._notifReqSeq === 'number' ? window._notifReqSeq : 0) + 1;
+  }
   if (typeof _syncChatInboxCacheOwner === 'function') {
     _syncChatInboxCacheOwner({ clearActiveThread: true, force: true });
   }
@@ -6782,19 +6788,46 @@ function attachCardInteractions(card, momentData) {
 
 async function triggerReaction(postId, emoji, btnEl) {
   playTactileFeedback('xp');
-  var data = await apiRequest('/api/react', {
-    method: 'POST',
-    body: JSON.stringify({ postId: postId, emoji: emoji })
-  });
-  // Same reaction request as before; the pill re-renders from the server's
-  // authoritative reactor list so the viewer's own state stays accurate. The
-  // success toast is emitted only after the server confirms the write, so a
-  // rejected reaction is never announced as applied.
-  if (data && data.success) {
-    showToast('Reacted ' + emoji + ' ✦');
-    updateCollectiveReactionPills(postId, data);
-  } else {
-    showToast((data && data.error) ? data.error : 'Reaction could not be saved');
+  if (!triggerReaction._seqByPost) triggerReaction._seqByPost = {};
+  var postKey = String(postId || '');
+  var reqSeq = (triggerReaction._seqByPost[postKey] || 0) + 1;
+  triggerReaction._seqByPost[postKey] = reqSeq;
+  var requestAcct = (typeof _acceptAccountId === 'function') ? _acceptAccountId() : '';
+
+  if (btnEl && btnEl.classList) {
+    btnEl._pendingReactions = (btnEl._pendingReactions || 0) + 1;
+    btnEl.classList.add('is-reacting');
+    if (typeof btnEl.setAttribute === 'function') {
+      btnEl.setAttribute('aria-busy', 'true');
+    }
+  }
+  try {
+    var data = await apiRequest('/api/react', {
+      method: 'POST',
+      body: JSON.stringify({ postId: postId, emoji: emoji })
+    });
+    if (reqSeq !== triggerReaction._seqByPost[postKey]) return;
+    if (requestAcct && typeof _acceptAccountId === 'function' && _acceptAccountId() !== requestAcct) return;
+    // Same reaction request as before; the pill re-renders from the server's
+    // authoritative reactor list so the viewer's own state stays accurate. The
+    // success toast is emitted only after the server confirms the write, so a
+    // rejected reaction is never announced as applied.
+    if (data && data.success) {
+      showToast('Reacted ' + emoji + ' ✦');
+      updateCollectiveReactionPills(postId, data);
+    } else {
+      showToast((data && data.error) ? data.error : 'Reaction could not be saved');
+    }
+  } finally {
+    if (btnEl && btnEl.classList) {
+      btnEl._pendingReactions = Math.max(0, (btnEl._pendingReactions || 1) - 1);
+      if (btnEl._pendingReactions === 0) {
+        btnEl.classList.remove('is-reacting');
+        if (typeof btnEl.removeAttribute === 'function') {
+          btnEl.removeAttribute('aria-busy');
+        }
+      }
+    }
   }
 }
 
@@ -10498,6 +10531,499 @@ function retryLoadPeerProfile() {
 window.retryLoadPeerProfile = retryLoadPeerProfile;
 
 var _peerProfileRequestSeq = 0;
+var _PEER_PROFILE_SWR_TTL_MS = 30000;
+var _PEER_PROFILE_SWR_MAX_ENTRIES = 50;
+var _peerProfileAuthEpoch = 0;
+var _peerProfileSwrCache = {};
+
+function _currentPeerSessionEpoch() {
+  return (typeof _getFeedSessionEpoch === 'function') ? _getFeedSessionEpoch() : 0;
+}
+
+function _peerProfileCacheKey(accountId, userId) {
+  var acct = (accountId == null) ? '' : String(accountId).trim();
+  var uid = (userId == null) ? '' : String(userId).trim();
+  if (!acct || !uid) return '';
+  return acct + '::' + uid;
+}
+
+function _getCachedPeerProfileEntry(accountId, userId) {
+  var key = _peerProfileCacheKey(accountId, userId);
+  if (!key) return null;
+  var entry = _peerProfileSwrCache[key];
+  if (!entry) return null;
+  if (entry.authEpoch !== _peerProfileAuthEpoch || entry.sessionEpoch !== _currentPeerSessionEpoch()) {
+    delete _peerProfileSwrCache[key];
+    return null;
+  }
+  if (Date.now() - (entry.ts || 0) > _PEER_PROFILE_SWR_TTL_MS) {
+    delete _peerProfileSwrCache[key];
+    return null;
+  }
+  return entry;
+}
+
+function _setCachedPeerProfileEntry(accountId, userId, profileRes, sharedRes) {
+  var key = _peerProfileCacheKey(accountId, userId);
+  if (!key || !profileRes || !profileRes.success || !profileRes.user) return;
+  var u = profileRes.user;
+  var connStatus = profileRes.connection_status || u.connection_status || 'none';
+  var isPrivateProfile = (profileRes.is_private === true) || (u.profile_visibility === 'private');
+  // Never store private or privacy-gated accounts in public SWR cache.
+  if (isPrivateProfile && connStatus !== 'self') {
+    delete _peerProfileSwrCache[key];
+    return;
+  }
+  var existingKeys = Object.keys(_peerProfileSwrCache);
+  if (existingKeys.length >= _PEER_PROFILE_SWR_MAX_ENTRIES && !_peerProfileSwrCache[key]) {
+    var oldestKey = existingKeys[0];
+    var oldestTs = (_peerProfileSwrCache[oldestKey] && _peerProfileSwrCache[oldestKey].ts) || 0;
+    for (var i = 1; i < existingKeys.length; i++) {
+      var k = existingKeys[i];
+      var kt = (_peerProfileSwrCache[k] && _peerProfileSwrCache[k].ts) || 0;
+      if (kt < oldestTs) {
+        oldestKey = k;
+        oldestTs = kt;
+      }
+    }
+    delete _peerProfileSwrCache[oldestKey];
+  }
+  _peerProfileSwrCache[key] = {
+    ts: Date.now(),
+    authEpoch: _peerProfileAuthEpoch,
+    sessionEpoch: _currentPeerSessionEpoch(),
+    connStatus: connStatus,
+    profileRes: profileRes,
+    sharedRes: sharedRes || null
+  };
+}
+
+function _clearPeerProfileCache(userId) {
+  if (!userId) {
+    _peerProfileAuthEpoch += 1;
+    _peerProfileSwrCache = {};
+    return;
+  }
+  var uid = String(userId).trim();
+  if (!uid) return;
+  var suffix = '::' + uid;
+  Object.keys(_peerProfileSwrCache).forEach(function(k) {
+    if (k.slice(-suffix.length) === suffix) {
+      delete _peerProfileSwrCache[k];
+    }
+  });
+}
+window._clearPeerProfileCache = _clearPeerProfileCache;
+
+function _clearPeerPublicDomContent() {
+  var pubBio = document.getElementById('peerPublicBio');
+  var pubAbout = document.getElementById('peerPublicAbout');
+  var pubMomentsGrid = document.getElementById('peerPublicMomentsGrid');
+  var pubSharedCommCard = document.getElementById('peerPublicSharedCommCard');
+  var pubSharedCommText = document.getElementById('peerPublicSharedCommText');
+  var pubMutualConnText = document.getElementById('peerPublicMutualConnText');
+  var pubAvatar = document.getElementById('peerPublicAvatar');
+  var pubCover = document.getElementById('peerPublicCoverImg');
+  var pubMsgBtn = document.getElementById('peerPublicMessageBtn');
+  if (pubBio) {
+    pubBio.textContent = '';
+    pubBio.style.display = 'none';
+  }
+  if (pubAbout) pubAbout.style.display = 'none';
+  if (pubMomentsGrid) pubMomentsGrid.innerHTML = '';
+  if (pubSharedCommText) pubSharedCommText.textContent = '';
+  if (pubMutualConnText) pubMutualConnText.textContent = '';
+  if (pubSharedCommCard) {
+    pubSharedCommCard.onclick = null;
+    pubSharedCommCard.removeAttribute('role');
+    pubSharedCommCard.removeAttribute('tabindex');
+  }
+  if (pubAvatar) {
+    pubAvatar.style.display = 'none';
+    pubAvatar.removeAttribute('src');
+  }
+  if (pubCover) {
+    pubCover.style.display = 'none';
+    pubCover.removeAttribute('src');
+  }
+  if (pubMsgBtn) pubMsgBtn.onclick = null;
+}
+
+function _optPeerImgUrl(url, maxWidth) {
+  if (!url) return '';
+  if (typeof kandidCloudinaryFeedUrl === 'function') {
+    return kandidCloudinaryFeedUrl(url, maxWidth);
+  }
+  return url;
+}
+
+function _peerMomentsSignature(moments) {
+  if (!Array.isArray(moments) || !moments.length) return '';
+  return moments.map(function(m) {
+    return String((m && (m.id || m.postId)) || '') + ':' + String((m && (m.main_img || m.mediaUrl || m.media_url || m.mainImg)) || '');
+  }).join('|');
+}
+
+function _bindPeerProfileImage(imgEl, srcUrl) {
+  if (!imgEl) return;
+  if (srcUrl) {
+    imgEl.onerror = function() { this.style.display = 'none'; this.removeAttribute('src'); };
+    imgEl.onload = function() { this.style.display = 'block'; };
+    if (imgEl.src !== srcUrl) imgEl.src = srcUrl;
+  } else {
+    imgEl.style.display = 'none';
+    imgEl.removeAttribute('src');
+  }
+}
+
+function _resetPeerSharedWorldLoading() {
+  var pubSharedWorld = document.getElementById('peerPublicSharedWorld');
+  var pubSharedCommCard = document.getElementById('peerPublicSharedCommCard');
+  var pubSharedCommText = document.getElementById('peerPublicSharedCommText');
+  var pubMutualConnText = document.getElementById('peerPublicMutualConnText');
+  if (pubSharedWorld) pubSharedWorld.style.display = 'block';
+  // Clear the previous profile's names before the new answer arrives.
+  if (pubSharedCommText) pubSharedCommText.textContent = 'Loading shared communities';
+  if (pubMutualConnText) pubMutualConnText.textContent = 'Loading mutual connections';
+  if (pubSharedCommCard) {
+    pubSharedCommCard.onclick = null;
+    pubSharedCommCard.removeAttribute('role');
+    pubSharedCommCard.removeAttribute('tabindex');
+  }
+}
+
+function _renderPeerSharedContextPayload(sharedRes, isFailure) {
+  var pubSharedCommCard = document.getElementById('peerPublicSharedCommCard');
+  var pubSharedCommText = document.getElementById('peerPublicSharedCommText');
+  var pubMutualConnText = document.getElementById('peerPublicMutualConnText');
+
+  if (!isFailure && sharedRes && sharedRes.success) {
+    var sharedComms = sharedRes.shared_communities || [];
+    var mutualConns = sharedRes.mutual_connections || [];
+
+    if (pubSharedCommText) {
+      if (sharedComms.length > 0) {
+        var commNames = sharedComms.map(function(c) { return cleanProfileText(c && c.name); }).filter(Boolean);
+        var extraComm = sharedComms.length - 1;
+        if (commNames.length) {
+          pubSharedCommText.textContent = commNames[0] + (extraComm > 0 ? ' + ' + extraComm + ' more' : '');
+          if (pubSharedCommCard && typeof openCampusPage === 'function') {
+            pubSharedCommCard.setAttribute('role', 'button');
+            pubSharedCommCard.onclick = function() { openCampusPage(commNames[0]); };
+          }
+        } else {
+          pubSharedCommText.textContent = sharedComms.length + (sharedComms.length === 1 ? ' shared community' : ' shared communities');
+        }
+      } else {
+        pubSharedCommText.textContent = 'No shared communities yet';
+      }
+    }
+
+    if (pubMutualConnText) {
+      if (mutualConns.length > 0) {
+        var connNames = mutualConns.map(function(c) { return cleanProfileText(c && c.name); }).filter(Boolean);
+        if (connNames.length) {
+          var shownNames = connNames.slice(0, 2).join(', ');
+          var extraConn = mutualConns.length - 2;
+          pubMutualConnText.textContent = shownNames + (extraConn > 0 ? ' +' + extraConn : '');
+        } else {
+          pubMutualConnText.textContent = mutualConns.length + (mutualConns.length === 1 ? ' mutual connection' : ' mutual connections');
+        }
+      } else {
+        pubMutualConnText.textContent = 'No mutual connections yet';
+      }
+    }
+  } else {
+    if (pubSharedCommText) pubSharedCommText.textContent = 'Shared communities unavailable';
+    if (pubMutualConnText) pubMutualConnText.textContent = 'Mutual connections unavailable';
+  }
+}
+
+function _preloadHintIndicatesAuthOrPrivacyChange(pre, swrEntry) {
+  if (!pre || typeof pre !== 'object') return false;
+  if (pre.is_private === true || pre.profile_visibility === 'private' || pre.is_blocked === true || pre.blocked === true) {
+    return true;
+  }
+  if (!swrEntry) return false;
+  var cachedConn = swrEntry.connStatus || 'none';
+  if (typeof pre.connection_status === 'string' && pre.connection_status && pre.connection_status !== cachedConn) {
+    return true;
+  }
+  if (typeof pre.is_connected === 'boolean' && pre.is_connected !== (cachedConn === 'connected')) {
+    return true;
+  }
+  if (typeof pre.is_requested === 'boolean' && pre.is_requested !== (cachedConn === 'pending_sent')) {
+    return true;
+  }
+  return false;
+}
+
+function _renderPeerPreloadedPreview(pre) {
+  if (!pre || typeof pre !== 'object') return;
+  if (pre.is_private === true || pre.profile_visibility === 'private' || pre.is_blocked === true || pre.blocked === true) {
+    return;
+  }
+  var peerPublicView = document.getElementById('peerPublicView');
+  var peerPrivateView = document.getElementById('peerPrivateView');
+  if (peerPrivateView) peerPrivateView.style.display = 'none';
+  if (peerPublicView) peerPublicView.style.display = 'flex';
+  _clearPeerPublicDomContent();
+
+  var preName = pre.name || 'User';
+  var preHandleRaw = (pre.handle || pre.username || 'user').replace('@', '');
+  var preCleanHandle = '@' + preHandleRaw.toLowerCase();
+  var preRawAvatar = String(pre.avatar_url || pre.avatar || '').trim();
+  var preAvatar = (preRawAvatar && !preRawAvatar.includes('api.dicebear.com')) ? preRawAvatar : '';
+  var preRawCover = String(pre.cover_url || pre.cover || '').trim();
+  var preCover = (preRawCover && !preRawCover.includes('unsplash.com')) ? preRawCover : '';
+
+  var pubName = document.getElementById('peerPublicName');
+  var pubUsername = document.getElementById('peerPublicUsername');
+  var pubInit = document.getElementById('peerPublicInitial');
+  var pubCampus = document.getElementById('peerPublicCampus');
+  var pubCity = document.getElementById('peerPublicCity');
+  var pubCampusRow = document.getElementById('peerPublicCampusRow');
+  var pubCityRow = document.getElementById('peerPublicCityRow');
+  var pubLocationRow = document.getElementById('peerPublicLocationRow');
+  var pubAvatar = document.getElementById('peerPublicAvatar');
+  var pubCover = document.getElementById('peerPublicCoverImg');
+
+  if (pubName) pubName.textContent = preName;
+  if (pubUsername) pubUsername.textContent = preCleanHandle;
+  if (pubInit) pubInit.textContent = (preName || preHandleRaw || 'U').charAt(0).toUpperCase();
+
+  var preCampusText = cleanProfileText(pre.campus);
+  var preCityText = cleanProfileText(pre.location_city || pre.city || '');
+  if (pubCampus && pubCampusRow) {
+    pubCampus.textContent = preCampusText || '';
+    pubCampusRow.style.display = preCampusText ? 'flex' : 'none';
+  }
+  if (pubCity && pubCityRow) {
+    pubCity.textContent = preCityText || '';
+    pubCityRow.style.display = preCityText ? 'flex' : 'none';
+  }
+  if (pubLocationRow) {
+    pubLocationRow.style.display = (preCampusText || preCityText) ? 'flex' : 'none';
+  }
+  _bindPeerProfileImage(pubAvatar, _optPeerImgUrl(preAvatar, 360));
+  _bindPeerProfileImage(pubCover, _optPeerImgUrl(preCover, 1080));
+  _resetPeerSharedWorldLoading();
+
+  // Do not expose an actionable CONNECT/MESSAGE state until authoritative server status returns.
+  state.activePeerConnectionStatus = 'loading';
+  updatePeerConnectionUI('loading');
+}
+
+function _renderPeerProfilePayload(userId, res, skipMomentsRebuild) {
+  var peerPublicView = document.getElementById('peerPublicView');
+  var peerPrivateView = document.getElementById('peerPrivateView');
+
+  var u = res.user;
+  var connStatus = res.connection_status || u.connection_status || 'none';
+  state.activePeerConnectionStatus = connStatus;
+  state.activePeerUser = u;
+
+  var isPrivate = (res.is_private === true) || (u.profile_visibility === 'private' && connStatus !== 'connected' && connStatus !== 'self');
+
+  // Real user attributes with clean fallbacks
+  var finalName = u.name || 'User';
+  var finalHandle = (u.handle || u.username || 'user').replace('@', '');
+  var cleanHandle = '@' + finalHandle.toLowerCase();
+  var finalBio = u.bio || '';
+  var rawAvatar = (u.avatar_url || u.avatar || '').trim();
+  var finalAvatar = (rawAvatar && !rawAvatar.includes('api.dicebear.com')) ? rawAvatar : '';
+  var rawCover = (u.cover_url || u.cover || '').trim();
+  var finalCover = (rawCover && !rawCover.includes('unsplash.com')) ? rawCover : '';
+  var optAvatar = _optPeerImgUrl(finalAvatar, 360);
+  var optCover = _optPeerImgUrl(finalCover, 1080);
+
+  if (isPrivate) {
+    // ─── PRIVATE PROFILE STATE ───
+    _clearPeerPublicDomContent();
+    if (peerPrivateView) peerPrivateView.style.display = 'flex';
+    if (peerPublicView) peerPublicView.style.display = 'none';
+
+    var privName = document.getElementById('peerPrivateName');
+    var privUsername = document.getElementById('peerPrivateUsername');
+    var privBio = document.getElementById('peerPrivateBio');
+    var privAvatar = document.getElementById('peerPrivateAvatar');
+    var privCover = document.getElementById('peerPrivateCoverImg');
+
+    if (privName) privName.textContent = finalName;
+    if (privUsername) privUsername.textContent = cleanHandle;
+    if (privBio) {
+      var privBioText = cleanProfileText(finalBio);
+      privBio.textContent = privBioText;
+      privBio.style.display = privBioText ? 'block' : 'none';
+    }
+    _bindPeerProfileImage(privAvatar, optAvatar);
+    _bindPeerProfileImage(privCover, optCover);
+
+    updatePeerConnectionUI(connStatus);
+    return { isPrivate: true };
+  }
+
+  // ─── PUBLIC PROFILE STATE ───
+  if (peerPublicView) peerPublicView.style.display = 'flex';
+  if (peerPrivateView) peerPrivateView.style.display = 'none';
+
+  var pubName = document.getElementById('peerPublicName');
+  var pubUsername = document.getElementById('peerPublicUsername');
+  var pubCampus = document.getElementById('peerPublicCampus');
+  var pubCity = document.getElementById('peerPublicCity');
+  var pubCampusRow = document.getElementById('peerPublicCampusRow');
+  var pubCityRow = document.getElementById('peerPublicCityRow');
+  var pubBio = document.getElementById('peerPublicBio');
+  var pubAvatar = document.getElementById('peerPublicAvatar');
+  var pubCover = document.getElementById('peerPublicCoverImg');
+  var pubMsgBtn = document.getElementById('peerPublicMessageBtn');
+
+  if (pubName) pubName.textContent = finalName;
+  if (pubUsername) pubUsername.textContent = cleanHandle;
+  var pubInit = document.getElementById('peerPublicInitial');
+  if (pubInit) {
+    pubInit.textContent = (finalName || finalHandle || 'U').charAt(0).toUpperCase();
+  }
+
+  var pubCampusText = cleanProfileText(u.campus);
+  var pubCityText = cleanProfileText(u.location_city || u.city || '');
+  if (pubCampus && pubCampusRow) {
+    if (pubCampusText) {
+      pubCampus.textContent = pubCampusText;
+      pubCampusRow.style.display = 'flex';
+    } else {
+      pubCampus.textContent = '';
+      pubCampusRow.style.display = 'none';
+    }
+  }
+  if (pubCity && pubCityRow) {
+    if (pubCityText) {
+      pubCity.textContent = pubCityText;
+      pubCityRow.style.display = 'flex';
+    } else {
+      pubCity.textContent = '';
+      pubCityRow.style.display = 'none';
+    }
+  }
+  var pubLocationRow = document.getElementById('peerPublicLocationRow');
+  if (pubLocationRow) {
+    pubLocationRow.style.display = (pubCampusText || pubCityText) ? 'flex' : 'none';
+  }
+
+  if (pubBio) {
+    var pubBioText = cleanProfileText(finalBio);
+    pubBio.textContent = pubBioText;
+    pubBio.style.display = pubBioText ? 'block' : 'none';
+    var pubAbout = document.getElementById('peerPublicAbout');
+    if (pubAbout) pubAbout.style.display = pubBioText ? 'block' : 'none';
+  }
+  _bindPeerProfileImage(pubAvatar, optAvatar);
+  _bindPeerProfileImage(pubCover, optCover);
+
+  if (pubMsgBtn) {
+    pubMsgBtn.onclick = function() {
+      openChatThread(u.id, finalName, cleanHandle, finalAvatar, Boolean(u.is_online), u.campus || '');
+    };
+  }
+
+  updatePeerConnectionUI(connStatus);
+
+  // Moments row (horizontal scroll)
+  // Every card keeps its 4:5 frame and only this row scrolls sideways.
+  // The profile view remains the only vertical scroll owner.
+  var momentsGrid = document.getElementById('peerPublicMomentsGrid');
+  var moments = res.moments || [];
+  var viewAllLink = document.getElementById('peerPublicMomentsViewAll');
+  if (viewAllLink) {
+    viewAllLink.onclick = function(ev) {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      if (!moments.length) return;
+      if (momentsGrid && momentsGrid.scrollWidth > (momentsGrid.clientWidth || 0) + 4 && typeof momentsGrid.scrollBy === 'function') {
+        momentsGrid.scrollBy({ left: momentsGrid.clientWidth, behavior: 'smooth' });
+      } else if (typeof openMomentDetailModal === 'function') {
+        openMomentDetailModal(moments[0].id || moments[0].postId);
+      } else if (typeof openMomentDetail === 'function') {
+        openMomentDetail(moments[0]);
+      }
+    };
+  }
+
+  if (momentsGrid && !skipMomentsRebuild) {
+    momentsGrid.innerHTML = '';
+    if (moments.length > 0) {
+      moments.forEach(function(m) {
+        var article = document.createElement('article');
+        article.className = 'peer-moment-card';
+        article.setAttribute('role', 'button');
+        article.setAttribute('tabindex', '0');
+
+        var rawImg = String(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '').trim();
+        var imgUrl = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html):/i.test(rawImg) ? '' : rawImg;
+        var gridImgUrl = imgUrl ? _optPeerImgUrl(imgUrl, 540) : '';
+
+        function _cleanPlace(val) {
+          var s = cleanProfileText(val);
+          if (!s) return '';
+          var stripped = s.replace(/^Near Quad\s*[·.\-]\s*/i, '').trim();
+          return stripped || s;
+        }
+        var locStr = cleanProfileText(m.location_label) ||
+          _cleanPlace(m.locationCity || m.location_city) ||
+          _cleanPlace(m.campus);
+
+        var rawCreated = m.created_at || m.createdAt;
+        var timeStr = rawCreated
+          ? String(formatTimeAgoClean(rawCreated) || '').trim().toUpperCase()
+          : String(m.timeAgo || m.time_ago || '').trim().toUpperCase().replace(/^1\s+DAYS\s+AGO$/, '1 DAY AGO');
+
+        var fallbackHtml =
+          '<div class="peer-moment-fallback" data-moment-fallback="1"' + (gridImgUrl ? ' style="display:none;"' : '') + '>' +
+            '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">' +
+              '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"></path>' +
+              '<circle cx="12" cy="13" r="3"></circle>' +
+            '</svg>' +
+          '</div>';
+
+        var imgHtml = gridImgUrl
+          ? '<img src="' + escapeHtml(gridImgUrl) + '" alt="' + escapeHtml(locStr || 'Moment') + '" loading="lazy" decoding="async" onerror="this.onerror=null;this.style.display=\'none\';var fb=this.nextElementSibling;if(fb&&fb.getAttribute(\'data-moment-fallback\')===\'1\'){fb.style.display=\'flex\';}">' + fallbackHtml
+          : fallbackHtml;
+
+        article.innerHTML =
+          imgHtml +
+          '<div class="peer-moment-shade" aria-hidden="true"></div>' +
+          '<div class="peer-moment-meta">' +
+            (timeStr ? '<span class="peer-moment-time font-mono-tag">' + escapeHtml(timeStr) + '</span>' : '') +
+            (locStr ? '<span class="peer-moment-place">' + escapeHtml(locStr) + '</span>' : '') +
+          '</div>';
+
+        var openThisMoment = function() {
+          if (typeof openMomentDetailModal === 'function') {
+            openMomentDetailModal(m.id || m.postId);
+          } else if (typeof openMomentDetail === 'function') {
+            openMomentDetail(m);
+          }
+        };
+        article.onclick = openThisMoment;
+        article.onkeydown = function(ev) {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            openThisMoment();
+          }
+        };
+
+        momentsGrid.appendChild(article);
+      });
+    } else {
+      var emptyDiv = document.createElement('div');
+      emptyDiv.className = 'peer-moments-empty font-mono-tag';
+      emptyDiv.id = 'peerPublicEmptyMoments';
+      emptyDiv.textContent = 'NO PUBLIC MOMENTS YET';
+      momentsGrid.appendChild(emptyDiv);
+    }
+  }
+
+  return { isPrivate: false };
+}
 
 async function openUserProfile(userId, preloadedData) {
   if (!userId) return;
@@ -10517,7 +11043,8 @@ async function openUserProfile(userId, preloadedData) {
     lastScreenBeforeProfile = state.activeScreen;
   }
   state.activePeerUserId = userId;
-  state.activePeerConnectionStatus = 'none';
+  state.activePeerUser = null;
+  state.activePeerConnectionStatus = 'loading';
 
   switchScreenView('peer-profile');
 
@@ -10526,331 +11053,122 @@ async function openUserProfile(userId, preloadedData) {
   var peerPublicView = document.getElementById('peerPublicView');
   var peerPrivateView = document.getElementById('peerPrivateView');
 
-  // Reset view to clean loading state
-  if (peerPublicView) peerPublicView.style.display = 'none';
-  if (peerPrivateView) peerPrivateView.style.display = 'none';
-  if (errorEl) errorEl.style.display = 'none';
-  if (loadingEl) loadingEl.style.display = 'flex';
+  var cacheAccountId = (requestAccountId && String(requestAccountId).trim()) ? String(requestAccountId).trim() : '';
+  var swrEntry = cacheAccountId ? _getCachedPeerProfileEntry(cacheAccountId, userId) : null;
+  if (_preloadHintIndicatesAuthOrPrivacyChange(preloadedData, swrEntry)) {
+    if (cacheAccountId) _clearPeerProfileCache(userId);
+    swrEntry = null;
+  }
+  var hasValidSwr = Boolean(
+    swrEntry &&
+    swrEntry.profileRes &&
+    swrEntry.profileRes.success &&
+    swrEntry.profileRes.user &&
+    swrEntry.profileRes.is_private !== true &&
+    swrEntry.profileRes.user.profile_visibility !== 'private'
+  );
+  var hasValidPreload = Boolean(
+    !hasValidSwr &&
+    preloadedData &&
+    typeof preloadedData === 'object' &&
+    preloadedData.is_private !== true &&
+    preloadedData.profile_visibility !== 'private' &&
+    preloadedData.is_blocked !== true &&
+    preloadedData.blocked !== true &&
+    (preloadedData.name || preloadedData.handle || preloadedData.username)
+  );
+  var prevMomentSig = '';
+  var swrRenderedPublic = false;
 
-  // Fetch authoritative profile data from server
-  var res = null;
-  try {
-    res = await apiRequest('/api/user/profile?user_id=' + encodeURIComponent(userId));
-  } catch (err) {
-    console.warn('[Profile] API request failed:', err);
+  if (hasValidSwr) {
+    if (loadingEl) loadingEl.style.display = 'none';
+    if (errorEl) errorEl.style.display = 'none';
+    prevMomentSig = _peerMomentsSignature(swrEntry.profileRes.moments || []);
+    var cachedState = _renderPeerProfilePayload(userId, swrEntry.profileRes, false);
+    if (cachedState && !cachedState.isPrivate) {
+      swrRenderedPublic = true;
+      if (swrEntry.sharedRes && swrEntry.sharedRes.success) {
+        var swrSharedWorld = document.getElementById('peerPublicSharedWorld');
+        if (swrSharedWorld) swrSharedWorld.style.display = 'block';
+        _renderPeerSharedContextPayload(swrEntry.sharedRes, false);
+      } else {
+        _resetPeerSharedWorldLoading();
+      }
+    }
+  } else if (hasValidPreload) {
+    if (loadingEl) loadingEl.style.display = 'none';
+    if (errorEl) errorEl.style.display = 'none';
+    _renderPeerPreloadedPreview(preloadedData);
+  } else {
+    // Reset view to clean loading state when no safe cache or non-private preload exists
+    _clearPeerPublicDomContent();
+    state.activePeerConnectionStatus = 'none';
+    if (peerPublicView) peerPublicView.style.display = 'none';
+    if (peerPrivateView) peerPrivateView.style.display = 'none';
+    if (errorEl) errorEl.style.display = 'none';
+    if (loadingEl) loadingEl.style.display = 'flex';
   }
 
+  // Launch profile and shared-context requests concurrently so public profiles
+  // complete in 1 network round-trip instead of 2 sequential RTTs.
+  var profilePromise = Promise.resolve().then(function() {
+    return apiRequest('/api/user/profile?user_id=' + encodeURIComponent(userId));
+  }).catch(function(err) {
+    console.warn('[Profile] API request failed:', err);
+    return null;
+  });
+
+  var sharedPromise = Promise.resolve().then(function() {
+    return apiRequest('/api/user/shared-context?target_id=' + encodeURIComponent(userId));
+  }).then(function(sr) {
+    return { ok: true, res: sr };
+  }).catch(function(err) {
+    return { ok: false, err: err };
+  });
+
+  var res = await profilePromise;
   if (!_peerRequestIsCurrent()) return;
   if (loadingEl) loadingEl.style.display = 'none';
 
   // Handle server error, 404, or blocked user
   if (!res || !res.success || !res.user) {
     console.warn('[Profile] Server returned error or user not found');
+    _clearPeerProfileCache(userId);
+    _clearPeerPublicDomContent();
+    state.activePeerUser = null;
+    if (peerPublicView) peerPublicView.style.display = 'none';
+    if (peerPrivateView) peerPrivateView.style.display = 'none';
     if (errorEl) errorEl.style.display = 'flex';
     return;
   }
 
-  var u = res.user;
-  var connStatus = res.connection_status || u.connection_status || 'none';
-  state.activePeerConnectionStatus = connStatus;
-  state.activePeerUser = u;
+  var liveIsPrivate = (res.is_private === true) || (res.user.profile_visibility === 'private');
+  if (liveIsPrivate && (res.connection_status || res.user.connection_status || 'none') !== 'self') {
+    _clearPeerProfileCache(userId);
+  } else if (cacheAccountId) {
+    _setCachedPeerProfileEntry(cacheAccountId, userId, res, (swrEntry && swrEntry.sharedRes) ? swrEntry.sharedRes : null);
+  }
+  var nextMomentSig = _peerMomentsSignature(res.moments || []);
+  var skipMomentsRebuild = Boolean(swrRenderedPublic && prevMomentSig === nextMomentSig);
+  var renderState = _renderPeerProfilePayload(userId, res, skipMomentsRebuild);
+  if (renderState && renderState.isPrivate) {
+    return;
+  }
 
-  var isPrivate = (res.is_private === true) || (u.profile_visibility === 'private' && connStatus !== 'connected' && connStatus !== 'self');
+  if (!swrRenderedPublic || !(swrEntry && swrEntry.sharedRes && swrEntry.sharedRes.success)) {
+    _resetPeerSharedWorldLoading();
+  }
 
-  // Real user attributes with clean fallbacks
-  var finalName = u.name || 'User';
-  var finalHandle = (u.handle || u.username || 'user').replace('@', '');
-  var cleanHandle = '@' + finalHandle.toLowerCase();
-  var finalBio = u.bio || '';
-  var rawAvatar = (u.avatar_url || u.avatar || '').trim();
-  var finalAvatar = (rawAvatar && !rawAvatar.includes('api.dicebear.com')) ? rawAvatar : '';
-  var rawCover = (u.cover_url || u.cover || '').trim();
-  var finalCover = (rawCover && !rawCover.includes('unsplash.com')) ? rawCover : '';
-
-  if (isPrivate) {
-    // ─── PRIVATE PROFILE STATE ───
-    if (peerPrivateView) peerPrivateView.style.display = 'flex';
-    if (peerPublicView) peerPublicView.style.display = 'none';
-
-    var privName = document.getElementById('peerPrivateName');
-    var privUsername = document.getElementById('peerPrivateUsername');
-    var privBio = document.getElementById('peerPrivateBio');
-    var privAvatar = document.getElementById('peerPrivateAvatar');
-    var privCover = document.getElementById('peerPrivateCoverImg');
-
-    if (privName) privName.textContent = finalName;
-    if (privUsername) privUsername.textContent = cleanHandle;
-    if (privBio) {
-      var privBioText = cleanProfileText(finalBio);
-      privBio.textContent = privBioText;
-      privBio.style.display = privBioText ? 'block' : 'none';
+  var sharedOutcome = await sharedPromise;
+  if (!_peerRequestIsCurrent()) return;
+  if (sharedOutcome && sharedOutcome.ok) {
+    if (cacheAccountId && sharedOutcome.res && sharedOutcome.res.success && !liveIsPrivate) {
+      _setCachedPeerProfileEntry(cacheAccountId, userId, res, sharedOutcome.res);
     }
-    if (privAvatar) {
-      if (finalAvatar) {
-        privAvatar.onerror = function() { this.style.display = 'none'; this.removeAttribute('src'); };
-        privAvatar.onload = function() { this.style.display = 'block'; };
-        privAvatar.src = finalAvatar;
-      } else {
-        privAvatar.style.display = 'none';
-        privAvatar.removeAttribute('src');
-      }
-    }
-    if (privCover) {
-      if (finalCover) {
-        privCover.onerror = function() { this.style.display = 'none'; this.removeAttribute('src'); };
-        privCover.onload = function() { this.style.display = 'block'; };
-        privCover.src = finalCover;
-      } else {
-        privCover.style.display = 'none';
-        privCover.removeAttribute('src');
-      }
-    }
-
-    updatePeerConnectionUI(connStatus);
+    _renderPeerSharedContextPayload(sharedOutcome.res, false);
   } else {
-    // ─── PUBLIC PROFILE STATE ───
-    if (peerPublicView) peerPublicView.style.display = 'flex';
-    if (peerPrivateView) peerPrivateView.style.display = 'none';
-
-    var pubName = document.getElementById('peerPublicName');
-    var pubUsername = document.getElementById('peerPublicUsername');
-    var pubCampus = document.getElementById('peerPublicCampus');
-    var pubCity = document.getElementById('peerPublicCity');
-    var pubCampusRow = document.getElementById('peerPublicCampusRow');
-    var pubCityRow = document.getElementById('peerPublicCityRow');
-    var pubBio = document.getElementById('peerPublicBio');
-    var pubAvatar = document.getElementById('peerPublicAvatar');
-    var pubCover = document.getElementById('peerPublicCoverImg');
-    var pubMsgBtn = document.getElementById('peerPublicMessageBtn');
-
-    if (pubName) pubName.textContent = finalName;
-    if (pubUsername) pubUsername.textContent = cleanHandle;
-    var pubInit = document.getElementById('peerPublicInitial');
-    if (pubInit) {
-      pubInit.textContent = (finalName || finalHandle || 'U').charAt(0).toUpperCase();
-    }
-
-    var pubCampusText = cleanProfileText(u.campus);
-    var pubCityText = cleanProfileText(u.location_city || u.city || '');
-    if (pubCampus && pubCampusRow) {
-      if (pubCampusText) {
-        pubCampus.textContent = pubCampusText;
-        pubCampusRow.style.display = 'flex';
-      } else {
-        pubCampus.textContent = '';
-        pubCampusRow.style.display = 'none';
-      }
-    }
-    if (pubCity && pubCityRow) {
-      if (pubCityText) {
-        pubCity.textContent = pubCityText;
-        pubCityRow.style.display = 'flex';
-      } else {
-        pubCity.textContent = '';
-        pubCityRow.style.display = 'none';
-      }
-    }
-    var pubLocationRow = document.getElementById('peerPublicLocationRow');
-    if (pubLocationRow) {
-      pubLocationRow.style.display = (pubCampusText || pubCityText) ? 'flex' : 'none';
-    }
-
-    if (pubBio) {
-      var pubBioText = cleanProfileText(finalBio);
-      pubBio.textContent = pubBioText;
-      pubBio.style.display = pubBioText ? 'block' : 'none';
-      var pubAbout = document.getElementById('peerPublicAbout');
-      if (pubAbout) pubAbout.style.display = pubBioText ? 'block' : 'none';
-    }
-    if (pubAvatar) {
-      if (finalAvatar) {
-        pubAvatar.onerror = function() { this.style.display = 'none'; this.removeAttribute('src'); };
-        pubAvatar.onload = function() { this.style.display = 'block'; };
-        pubAvatar.src = finalAvatar;
-      } else {
-        pubAvatar.style.display = 'none';
-        pubAvatar.removeAttribute('src');
-      }
-    }
-    if (pubCover) {
-      if (finalCover) {
-        pubCover.onerror = function() { this.style.display = 'none'; this.removeAttribute('src'); };
-        pubCover.onload = function() { this.style.display = 'block'; };
-        pubCover.src = finalCover;
-      } else {
-        pubCover.style.display = 'none';
-        pubCover.removeAttribute('src');
-      }
-    }
-
-    if (pubMsgBtn) {
-      pubMsgBtn.onclick = function() {
-        openChatThread(u.id, finalName, cleanHandle, finalAvatar, Boolean(u.is_online), u.campus || '');
-      };
-    }
-
-    updatePeerConnectionUI(connStatus);
-
-    // Moments row (horizontal scroll)
-    // Every card keeps its 4:5 frame and only this row scrolls sideways.
-    // The profile view remains the only vertical scroll owner.
-    var momentsGrid = document.getElementById('peerPublicMomentsGrid');
-    var moments = res.moments || [];
-    var viewAllLink = document.getElementById('peerPublicMomentsViewAll');
-    if (viewAllLink) {
-      viewAllLink.onclick = function(ev) {
-        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-        if (!moments.length) return;
-        if (momentsGrid && momentsGrid.scrollWidth > (momentsGrid.clientWidth || 0) + 4 && typeof momentsGrid.scrollBy === 'function') {
-          momentsGrid.scrollBy({ left: momentsGrid.clientWidth, behavior: 'smooth' });
-        } else if (typeof openMomentDetailModal === 'function') {
-          openMomentDetailModal(moments[0].id || moments[0].postId);
-        } else if (typeof openMomentDetail === 'function') {
-          openMomentDetail(moments[0]);
-        }
-      };
-    }
-
-    if (momentsGrid) {
-      momentsGrid.innerHTML = '';
-      if (moments.length > 0) {
-        moments.forEach(function(m) {
-          var article = document.createElement('article');
-          article.className = 'peer-moment-card';
-          article.setAttribute('role', 'button');
-          article.setAttribute('tabindex', '0');
-
-          var rawImg = String(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '').trim();
-          var imgUrl = /^\s*(?:javascript|vbscript|data\s*:\s*text\/html):/i.test(rawImg) ? '' : rawImg;
-
-          function _cleanPlace(val) {
-            var s = cleanProfileText(val);
-            if (!s) return '';
-            var stripped = s.replace(/^Near Quad\s*[·.\-]\s*/i, '').trim();
-            return stripped || s;
-          }
-          var locStr = cleanProfileText(m.location_label) ||
-            _cleanPlace(m.locationCity || m.location_city) ||
-            _cleanPlace(m.campus);
-
-          var rawCreated = m.created_at || m.createdAt;
-          var timeStr = rawCreated
-            ? String(formatTimeAgoClean(rawCreated) || '').trim().toUpperCase()
-            : String(m.timeAgo || m.time_ago || '').trim().toUpperCase().replace(/^1\s+DAYS\s+AGO$/, '1 DAY AGO');
-
-          var fallbackHtml =
-            '<div class="peer-moment-fallback" data-moment-fallback="1"' + (imgUrl ? ' style="display:none;"' : '') + '>' +
-              '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">' +
-                '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"></path>' +
-                '<circle cx="12" cy="13" r="3"></circle>' +
-              '</svg>' +
-            '</div>';
-
-          var imgHtml = imgUrl
-            ? '<img src="' + escapeHtml(imgUrl) + '" alt="' + escapeHtml(locStr || 'Moment') + '" loading="lazy" decoding="async" onerror="this.onerror=null;this.style.display=\'none\';var fb=this.nextElementSibling;if(fb&&fb.getAttribute(\'data-moment-fallback\')===\'1\'){fb.style.display=\'flex\';}">' + fallbackHtml
-            : fallbackHtml;
-
-          article.innerHTML =
-            imgHtml +
-            '<div class="peer-moment-shade" aria-hidden="true"></div>' +
-            '<div class="peer-moment-meta">' +
-              (timeStr ? '<span class="peer-moment-time font-mono-tag">' + escapeHtml(timeStr) + '</span>' : '') +
-              (locStr ? '<span class="peer-moment-place">' + escapeHtml(locStr) + '</span>' : '') +
-            '</div>';
-
-          var openThisMoment = function() {
-            if (typeof openMomentDetailModal === 'function') {
-              openMomentDetailModal(m.id || m.postId);
-            } else if (typeof openMomentDetail === 'function') {
-              openMomentDetail(m);
-            }
-          };
-          article.onclick = openThisMoment;
-          article.onkeydown = function(ev) {
-            if (ev.key === 'Enter' || ev.key === ' ') {
-              ev.preventDefault();
-              openThisMoment();
-            }
-          };
-
-          momentsGrid.appendChild(article);
-        });
-      } else {
-        var emptyDiv = document.createElement('div');
-        emptyDiv.className = 'peer-moments-empty font-mono-tag';
-        emptyDiv.id = 'peerPublicEmptyMoments';
-        emptyDiv.textContent = 'NO PUBLIC MOMENTS YET';
-        momentsGrid.appendChild(emptyDiv);
-      }
-    }
-
-    // Shared World: both cards stay visible in every state and their text
-    // always reflects the real answer. No fabricated names, ever.
-    var pubSharedWorld = document.getElementById('peerPublicSharedWorld');
-    var pubSharedCommCard = document.getElementById('peerPublicSharedCommCard');
-    var pubSharedCommText = document.getElementById('peerPublicSharedCommText');
-    var pubMutualConnCard = document.getElementById('peerPublicMutualConnCard');
-    var pubMutualConnText = document.getElementById('peerPublicMutualConnText');
-
-    if (pubSharedWorld) pubSharedWorld.style.display = 'block';
-    // Clear the previous profile's names before the new answer arrives.
-    if (pubSharedCommText) pubSharedCommText.textContent = 'Loading shared communities';
-    if (pubMutualConnText) pubMutualConnText.textContent = 'Loading mutual connections';
-    if (pubSharedCommCard) {
-      pubSharedCommCard.onclick = null;
-      pubSharedCommCard.removeAttribute('role');
-      pubSharedCommCard.removeAttribute('tabindex');
-    }
-
-    try {
-      var sharedRes = await apiRequest('/api/user/shared-context?target_id=' + encodeURIComponent(userId));
-      if (!_peerRequestIsCurrent()) return;
-      if (sharedRes && sharedRes.success) {
-        var sharedComms = sharedRes.shared_communities || [];
-        var mutualConns = sharedRes.mutual_connections || [];
-
-        if (pubSharedCommText) {
-          if (sharedComms.length > 0) {
-            var commNames = sharedComms.map(function(c) { return cleanProfileText(c && c.name); }).filter(Boolean);
-            var extraComm = sharedComms.length - 1;
-            if (commNames.length) {
-              pubSharedCommText.textContent = commNames[0] + (extraComm > 0 ? ' + ' + extraComm + ' more' : '');
-              if (pubSharedCommCard && typeof openCampusPage === 'function') {
-                pubSharedCommCard.setAttribute('role', 'button');
-                pubSharedCommCard.onclick = function() { openCampusPage(commNames[0]); };
-              }
-            } else {
-              pubSharedCommText.textContent = sharedComms.length + (sharedComms.length === 1 ? ' shared community' : ' shared communities');
-            }
-          } else {
-            pubSharedCommText.textContent = 'No shared communities yet';
-          }
-        }
-
-        if (pubMutualConnText) {
-          if (mutualConns.length > 0) {
-            var connNames = mutualConns.map(function(c) { return cleanProfileText(c && c.name); }).filter(Boolean);
-            if (connNames.length) {
-              var shownNames = connNames.slice(0, 2).join(', ');
-              var extraConn = mutualConns.length - 2;
-              pubMutualConnText.textContent = shownNames + (extraConn > 0 ? ' +' + extraConn : '');
-            } else {
-              pubMutualConnText.textContent = mutualConns.length + (mutualConns.length === 1 ? ' mutual connection' : ' mutual connections');
-            }
-          } else {
-            pubMutualConnText.textContent = 'No mutual connections yet';
-          }
-        }
-      } else {
-        if (pubSharedCommText) pubSharedCommText.textContent = 'Shared communities unavailable';
-        if (pubMutualConnText) pubMutualConnText.textContent = 'Mutual connections unavailable';
-      }
-    } catch (e) {
-      if (!_peerRequestIsCurrent()) return;
-      console.warn('[Profile] shared context error:', e);
-      if (pubSharedCommText) pubSharedCommText.textContent = 'Shared communities unavailable';
-      if (pubMutualConnText) pubMutualConnText.textContent = 'Mutual connections unavailable';
-    }
+    console.warn('[Profile] shared context error:', sharedOutcome && sharedOutcome.err);
+    _renderPeerSharedContextPayload(null, true);
   }
 }
 window.openUserProfile = openUserProfile;
@@ -10867,15 +11185,30 @@ function updatePeerConnectionUI(status) {
   var privText = document.getElementById('peerPrivateConnectText');
   var privIcon = document.getElementById('peerPrivateConnectIcon');
 
-  if (connectBtn) connectBtn.style.display = 'flex';
-  if (declineBtn) declineBtn.style.display = 'none';
+  if (connectBtn) { connectBtn.style.display = 'flex'; connectBtn.disabled = false; }
+  if (declineBtn) { declineBtn.style.display = 'none'; declineBtn.disabled = false; }
   if (msgBtn) {
     msgBtn.style.display = 'flex';
     msgBtn.className = 'peer-action peer-action-message';
+    msgBtn.disabled = false;
   }
-  if (privBtn) privBtn.style.display = 'flex';
+  if (privBtn) { privBtn.style.display = 'flex'; privBtn.disabled = false; }
 
-  if (status === 'connected') {
+  if (status === 'loading') {
+    if (connectText) connectText.textContent = 'LOADING...';
+    if (connectIcon) { connectIcon.className = 'fa-solid fa-circle-notch fa-spin'; connectIcon.textContent = ''; }
+    if (connectBtn) {
+      connectBtn.disabled = true;
+      connectBtn.className = 'peer-action peer-action-connect is-pending';
+    }
+    if (msgBtn) msgBtn.disabled = true;
+    if (privText) privText.textContent = 'LOADING...';
+    if (privIcon) { privIcon.className = 'fa-solid fa-circle-notch fa-spin text-[10px]'; privIcon.textContent = ''; }
+    if (privBtn) {
+      privBtn.disabled = true;
+      privBtn.className = 'w-full py-2.5 bg-neutral-900 border border-neutral-800 text-zinc-400 rounded-full text-xs font-bold tracking-wider flex items-center justify-center space-x-2 transition';
+    }
+  } else if (status === 'connected') {
     if (connectText) connectText.textContent = 'CONNECTED';
     if (connectIcon) { connectIcon.className = 'fa-solid fa-check'; connectIcon.textContent = ''; }
     if (connectBtn) {
@@ -10934,6 +11267,7 @@ var isTogglingConnection = false;
 async function togglePeerConnection() {
   if (!state.activePeerUserId || isTogglingConnection) return;
   var currStatus = state.activePeerConnectionStatus || 'none';
+  if (currStatus === 'loading') return;
   isTogglingConnection = true;
 
   try {
@@ -10944,6 +11278,7 @@ async function togglePeerConnection() {
         body: { target_user_id: state.activePeerUserId }
       });
       if (res && res.success) {
+        if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(state.activePeerUserId);
         state.activePeerConnectionStatus = res.status || 'pending_sent';
         updatePeerConnectionUI(state.activePeerConnectionStatus);
         showToast('Connection request sent! ⏳');
@@ -10959,6 +11294,7 @@ async function togglePeerConnection() {
         body: { target_user_id: state.activePeerUserId }
       });
       if (res && res.success) {
+        if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(state.activePeerUserId);
         state.activePeerConnectionStatus = 'none';
         updatePeerConnectionUI('none');
         showToast('Connection request cancelled.');
@@ -10974,6 +11310,7 @@ async function togglePeerConnection() {
         body: { target_user_id: state.activePeerUserId }
       });
       if (res && res.success) {
+        if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(state.activePeerUserId);
         state.activePeerConnectionStatus = 'connected';
         updatePeerConnectionUI('connected');
         showToast('Connection accepted! ✦');
@@ -11010,6 +11347,7 @@ async function declinePeerConnection() {
     if (state.activePeerUserId !== targetId) return;
     if (accountId && typeof _acceptAccountId === 'function' && _acceptAccountId() !== accountId) return;
     if (res && res.success) {
+      if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(targetId);
       updatePeerConnectionUI('none');
       state.activePeerConnectionStatus = 'none';
       showToast('Connection request declined.');
@@ -11017,6 +11355,7 @@ async function declinePeerConnection() {
         loadConnectionRequests();
       }
     } else if (res && (res.code === 'NOT_PENDING' || res.code === 'NO_REQUEST')) {
+      if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(targetId);
       updatePeerConnectionUI('none');
       state.activePeerConnectionStatus = 'none';
       showToast(res.error || 'This request is no longer available.');
@@ -11076,6 +11415,7 @@ async function removePeerConnection() {
     method: 'POST',
     body: { target_user_id: state.activePeerUserId }
   });
+  if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(state.activePeerUserId);
   // Refresh profile to reflect privacy boundary
   await openUserProfile(state.activePeerUserId);
 }
@@ -15146,6 +15486,7 @@ async function submitBlockUser() {
       });
     }
     showToast('User blocked successfully');
+    if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(targetId);
     await loadChatConversations();
   }
   switchScreenView('block-confirm');
@@ -15203,6 +15544,7 @@ async function unblockUser(userId) {
     body: JSON.stringify({ target_id: userId })
   });
   if (res && res.success) {
+    if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(userId);
     showToast('User unblocked');
     loadBlockList();
   } else {
@@ -15753,6 +16095,10 @@ function logoutUser() {
     localStorage.removeItem('kandid_cached_chat_conversations');
   }
   clearChatCachesForUser();
+  if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache();
+  if (typeof window !== 'undefined' && window) {
+    window._notifReqSeq = (typeof window._notifReqSeq === 'number' ? window._notifReqSeq : 0) + 1;
+  }
   state.chatPendingSends = {};
   state.chatLastReadReceipt = null;
   state.chatReadInFlight = null;
@@ -16046,6 +16392,7 @@ async function loadConnectionRequests() {
           // A response for a previous account must not touch this screen.
           if (_acceptAccountId() !== accountId) return;
           if (acceptRes && acceptRes.success) {
+            if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(r.id);
             // A refresh may have replaced this card while the POST was in
             // flight; touch it only while it is still the live one.
             if (item.isConnected) item.remove();
@@ -16096,6 +16443,7 @@ async function loadConnectionRequests() {
           // A response for a previous account must not touch this screen.
           if (_acceptAccountId() !== accountId) return;
           if (declineRes && declineRes.success) {
+            if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(r.id);
             // A refresh may have replaced this card while the POST was in
             // flight; touch it only while it is still the live one.
             if (item.isConnected) item.remove();
@@ -16104,6 +16452,7 @@ async function loadConnectionRequests() {
               await loadConnectionRequests();
             }
           } else if (declineRes && (declineRes.code === 'NOT_PENDING' || declineRes.code === 'NO_REQUEST')) {
+            if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(r.id);
             // The server no longer has this request, so the card is stale.
             showToast(declineRes.error || 'This request is no longer available.');
             if (state.activeScreen === 'notifications') {
@@ -16222,6 +16571,7 @@ function updatePendingRequestsUI(count, reqs) {
           showToast('Accepting request...');
           var res = await apiRequest('/api/friend/accept', { method: 'POST', body: { target_user_id: r.id } });
           if (res && res.success) {
+            if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(r.id);
             showToast('Connected with @' + handle);
             row.remove();
             if (typeof loadYouScreen === 'function') loadYouScreen();
@@ -16238,10 +16588,12 @@ function updatePendingRequestsUI(count, reqs) {
           try {
             var res = await apiRequest('/api/friend/reject', { method: 'POST', body: { target_user_id: r.id } });
             if (res && res.success) {
+              if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(r.id);
               if (row.isConnected) row.remove();
               showToast('Request declined.');
               if (typeof loadYouScreen === 'function') loadYouScreen();
             } else if (res && (res.code === 'NOT_PENDING' || res.code === 'NO_REQUEST')) {
+              if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(r.id);
               showToast(res.error || 'This request is no longer available.');
               if (typeof loadYouScreen === 'function') loadYouScreen();
             } else {
@@ -16279,14 +16631,44 @@ function handleYouPeopleCardClick() {
 window.handleYouPeopleCardClick = handleYouPeopleCardClick;
 
 async function loadNotifications() {
-  await loadConnectionRequests();
+  var notifHost = (typeof window !== 'undefined' && window) ? window : null;
+  var reqSeq = notifHost ? (notifHost._notifReqSeq = (typeof notifHost._notifReqSeq === 'number' ? notifHost._notifReqSeq : 0) + 1) : 0;
+  var requestAccountId = (typeof _acceptAccountId === 'function') ? String(_acceptAccountId() || '') : '';
+  function _notifRequestIsCurrent() {
+    if (notifHost && reqSeq !== notifHost._notifReqSeq) return false;
+    if (requestAccountId && typeof _acceptAccountId === 'function' && String(_acceptAccountId() || '') !== requestAccountId) return false;
+    return true;
+  }
 
   var container = document.getElementById('notificationsListContainer');
   var notifDot = document.getElementById('notifDot');
 
-  var data = await apiRequest('/api/notifications');
-  if (data && Array.isArray(data.notifications)) {
-    var notifs = data.notifications;
+  var reqPromise = Promise.resolve().then(function() {
+    return loadConnectionRequests();
+  }).catch(function(err) {
+    console.warn('[Notifications] loadConnectionRequests error:', err);
+    return null;
+  });
+
+  var notifPromise = Promise.resolve().then(function() {
+    return apiRequest('/api/notifications');
+  }).catch(function(err) {
+    console.warn('[Notifications] notifications error:', err);
+    return null;
+  }).then(function(data) {
+    if (!_notifRequestIsCurrent()) return;
+    if (data && Array.isArray(data.notifications)) {
+      var notifs = data.notifications;
+      if (typeof _clearPeerProfileCache === 'function') {
+        for (var ci = 0; ci < notifs.length; ci++) {
+          var cn = notifs[ci];
+          var cnType = String((cn && cn.type) || '').toLowerCase();
+          if (cnType.indexOf('connection') !== -1 || cnType.indexOf('block') !== -1) {
+            var actorId = cn.sender_id || cn.target_id;
+            if (actorId) _clearPeerProfileCache(actorId);
+          }
+        }
+      }
     var unreadCount = data.unreadCount || notifs.filter(function(n) { return n.is_read === 0; }).length;
 
                   var notifBtn = document.getElementById('notifBtn');
@@ -16492,7 +16874,10 @@ async function loadNotifications() {
         '<p class="text-[11px] text-zinc-400">Check your connection and try again.</p>' +
         '<button type="button" onclick="loadNotifications()" class="px-4 py-1.5 rounded-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] font-bold text-zinc-200 uppercase font-mono-tag cursor-pointer">Retry</button>' +
       '</div>';
-  }
+    }
+  });
+
+  await Promise.all([reqPromise, notifPromise]);
 }
 window.loadNotifications = loadNotifications;
 
@@ -18161,6 +18546,7 @@ async function executeChatPrivacyBlock() {
       body: JSON.stringify({ targetUserId: targetUserId })
     });
     if (res && res.success) {
+      if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(targetUserId);
       if (window.KandidObservability && typeof window.KandidObservability.captureEvent === 'function') {
         window.KandidObservability.captureEvent('block_action', { action: 'block' });
       }
@@ -20682,6 +21068,7 @@ async function connectWithUser(userId, btnEl) {
   });
 
   if (res && res.success) {
+    if (typeof _clearPeerProfileCache === 'function') _clearPeerProfileCache(userId);
     var isNowConnected = (res.status === 'connected');
     showToast(isNowConnected ? 'Connection established' : 'Connection request sent ✉️');
     if (btnEl) {
