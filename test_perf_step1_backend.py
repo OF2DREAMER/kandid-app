@@ -1344,29 +1344,76 @@ class Step1GzipSecurityRemediationTest(unittest.TestCase):
         for key in ("email", "last_ip", "ip_address", "invite_code", "invite_url", "full_invite_url"):
             self.assertTrue(fn({"items": [{key: "sensitive_val"}]}), key)
 
-        # Exact depth boundary and beyond boundary
-        at_limit = {"token": "secret"}
-        for _ in range(max_depth):
-            at_limit = {"wrap": at_limit}
-        beyond_limit = {"wrap": at_limit}
-        self.assertTrue(fn(at_limit))
-        self.assertFalse(fn(beyond_limit))
+        # Helper wrappers for depth-boundary checks (container depth counted from 0)
+        def wrap_dict(leaf, layers):
+            cur = leaf
+            for _ in range(layers):
+                cur = {"wrap": cur}
+            return cur
 
-        mixed_at_limit = {"token": "secret"}
-        for idx in range(max_depth):
-            mixed_at_limit = [mixed_at_limit] if idx % 2 == 0 else {"wrap": mixed_at_limit}
-        mixed_beyond = [mixed_at_limit]
-        self.assertTrue(fn(mixed_at_limit))
-        self.assertFalse(fn(mixed_beyond))
+        def wrap_mixed(leaf, layers):
+            cur = leaf
+            for idx in range(layers):
+                if idx % 3 == 0:
+                    cur = [cur]
+                elif idx % 3 == 1:
+                    cur = (cur,)
+                else:
+                    cur = {"wrap": cur}
+            return cur
 
-        # Safe handling of cycles, unexpected non-JSON structures, and errors
+        # 1) Sensitive keys within max_depth (0..max_depth), at max_depth, 1 beyond, and several beyond
+        sens_at_limit = wrap_dict({"token": "secret"}, max_depth)
+        sens_one_beyond = wrap_dict({"token": "secret"}, max_depth + 1)
+        sens_far_beyond = wrap_dict({"token": "secret"}, max_depth + 4)
+        self.assertTrue(fn(sens_at_limit))
+        self.assertTrue(fn(sens_one_beyond))
+        self.assertTrue(fn(sens_far_beyond))
+
+        mixed_sens_at_limit = wrap_mixed({"token": "secret"}, max_depth)
+        mixed_sens_one_beyond = wrap_mixed({"token": "secret"}, max_depth + 1)
+        mixed_sens_far_beyond = wrap_mixed({"invite_code": "INV_DEEP"}, max_depth + 4)
+        self.assertTrue(fn(mixed_sens_at_limit))
+        self.assertTrue(fn(mixed_sens_one_beyond))
+        self.assertTrue(fn(mixed_sens_far_beyond))
+
+        # 2) Bounded traversal check: deep structures stop at max_depth + 1 (never unbounded)
+        with patch.object(server.KandidHandler, "_payload_has_sensitive_keys", wraps=fn) as spy_depth:
+            self.assertTrue(server.KandidHandler._payload_has_sensitive_keys(sens_far_beyond))
+            self.assertEqual(spy_depth.call_count, max_depth + 2)
+
+        # 3) Benign nested structures within max_depth -> False; beyond max_depth -> True (fail-closed)
+        benign_at_limit = wrap_dict({"safe": "ok", "num": 42}, max_depth)
+        benign_one_beyond = wrap_dict({"safe": "ok"}, max_depth + 1)
+        benign_far_beyond = wrap_dict({"safe": "ok"}, max_depth + 4)
+        self.assertFalse(fn(benign_at_limit))
+        self.assertTrue(fn(benign_one_beyond))
+        self.assertTrue(fn(benign_far_beyond))
+
+        mixed_benign_within = wrap_mixed({"safe": "ok", "count": 1}, max_depth)
+        mixed_benign_beyond = wrap_mixed({"safe": "ok"}, max_depth + 1)
+        mixed_benign_far_beyond = wrap_mixed(["scalar_leaf"], max_depth + 3)
+        self.assertFalse(fn(mixed_benign_within))
+        self.assertTrue(fn(mixed_benign_beyond))
+        self.assertTrue(fn(mixed_benign_far_beyond))
+
+        # 4) Top-level lists and tuples with shallow vs deeply nested sensitive and benign payloads
+        self.assertFalse(fn(["plain", ("tuple_item", {"safe": "ok"})]))
+        self.assertFalse(fn(("plain", ["list_item", {"safe": ("a", "b")}])))
+        self.assertTrue(fn(tuple(wrap_mixed({"token": "secret"}, max_depth - 1) for _ in range(1))))
+        self.assertTrue(fn([wrap_mixed({"invite_code": "X"}, max_depth + 2)]))
+        self.assertTrue(fn((wrap_dict({"safe": "ok"}, max_depth),)))
+        self.assertFalse(fn((wrap_dict({"safe": "ok"}, max_depth - 1),)))
+
+        # 5) Safe handling of cyclic dicts/lists (fail-closed without RecursionError), unexpected types, and errors
         cyclic_dict = {}
         cyclic_dict["self"] = cyclic_dict
-        self.assertFalse(fn(cyclic_dict))
+        self.assertTrue(fn(cyclic_dict))
+        self.assertTrue(fn({"items": [cyclic_dict]}))
         cyclic_list = []
         cyclic_list.append(cyclic_list)
-        self.assertFalse(fn(cyclic_list))
-        for benign in (None, 123, 4.5, "ok", True, [], {}, [1, "x", None], ("a", 2), set()):
+        self.assertTrue(fn(cyclic_list))
+        for benign in (None, 123, 4.5, "ok", True, [], {}, (), [1, "x", None], ("a", 2), set()):
             self.assertFalse(fn(benign), repr(benign))
 
         class _BrokenKey:
@@ -1729,6 +1776,77 @@ class Step1GzipThresholdOptimizationTest(unittest.TestCase):
                 self.assertEqual(spy_scan.call_count, 0)
                 self.assertEqual(spy_gz_comp.call_count, 0)
                 self.assertEqual(spy_elig.call_count, 0 if target_size < 1024 else 1)
+
+    def test_03_fail_closed_deep_payloads_through_send_json(self):
+        # 1) Large payload (>= 1,024 B) with deeply nested sensitive key -> never compressed
+        deep_sensitive = {
+            "success": True,
+            "data": [{"l2": [{"l4": [{"l6": {"token": "deep_tok", "pad": "s" * 1300}}]}]}],
+        }
+        self.assertGreaterEqual(len(json.dumps(deep_sensitive).encode("utf-8")), 1024)
+        with (
+            patch.object(
+                server.KandidHandler,
+                "_should_compress_json_response",
+                wraps=server.KandidHandler._should_compress_json_response,
+                autospec=True,
+            ) as spy_elig,
+            patch("gzip.compress", wraps=gzip.compress) as spy_gz_comp,
+        ):
+            st, hdrs, body = self._invoke_send_json_direct(200, deep_sensitive)
+            self.assertEqual(st, 200)
+            self.assertEqual(spy_elig.call_count, 1)
+            self.assertEqual(spy_gz_comp.call_count, 0)
+            self.assertNotIn("content-encoding", hdrs)
+            self.assertTrue(json.loads(body.decode("utf-8"))["success"])
+
+        # 2) Large benign payload exceeding _GZIP_SENSITIVE_MAX_DEPTH -> fail-closed (never compressed)
+        deep_benign = {
+            "success": True,
+            "l1": {"l2": {"l3": {"l4": {"l5": {"l6": {"safe": "b" * 1300}}}}}},
+        }
+        self.assertGreaterEqual(len(json.dumps(deep_benign).encode("utf-8")), 1024)
+        with patch("gzip.compress", wraps=gzip.compress) as spy_gz_comp:
+            st, hdrs, _body = self._invoke_send_json_direct(200, deep_benign)
+            self.assertEqual(st, 200)
+            self.assertEqual(spy_gz_comp.call_count, 0)
+            self.assertNotIn("content-encoding", hdrs)
+
+        # 3) Large ordinary eligible payload within depth limit -> still compressed
+        eligible_large = {
+            "success": True,
+            "feed": [{"id": f"p_{i}", "caption": "Ordinary moment " + ("m" * 120), "realmojis": {"❤️": 1}} for i in range(10)],
+        }
+        self.assertGreaterEqual(len(json.dumps(eligible_large).encode("utf-8")), 1024)
+        st_ok, hdrs_ok, wire_ok = self._invoke_send_json_direct(200, eligible_large)
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(hdrs_ok.get("content-encoding"), "gzip")
+        self.assertTrue(json.loads(gzip.decompress(wire_ok).decode("utf-8"))["success"])
+
+        # 4) Small payload (< 1,024 B) even with deep sensitive key -> skips scanner and gzip completely
+        small_deep = {"l1": {"l2": {"l3": {"l4": {"l5": {"l6": {"token": "tiny"}}}}}}}
+        self.assertLess(len(json.dumps(small_deep).encode("utf-8")), 1024)
+        with (
+            patch.object(
+                server.KandidHandler,
+                "_should_compress_json_response",
+                wraps=server.KandidHandler._should_compress_json_response,
+                autospec=True,
+            ) as spy_elig,
+            patch.object(
+                server.KandidHandler,
+                "_payload_has_sensitive_keys",
+                wraps=server.KandidHandler._payload_has_sensitive_keys,
+            ) as spy_scan,
+            patch("gzip.compress", wraps=gzip.compress) as spy_gz_comp,
+        ):
+            st_s, hdrs_s, body_s = self._invoke_send_json_direct(200, small_deep)
+            self.assertEqual(st_s, 200)
+            self.assertEqual(spy_elig.call_count, 0)
+            self.assertEqual(spy_scan.call_count, 0)
+            self.assertEqual(spy_gz_comp.call_count, 0)
+            self.assertNotIn("content-encoding", hdrs_s)
+            self.assertEqual(json.loads(body_s.decode("utf-8"))["l1"]["l2"]["l3"]["l4"]["l5"]["l6"]["token"], "tiny")
 
 
 if __name__ == "__main__":

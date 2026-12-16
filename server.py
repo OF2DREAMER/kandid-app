@@ -9884,11 +9884,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
     @classmethod
     def _payload_has_sensitive_keys(cls, obj, _depth=0):
-        """True if dicts or lists within max depth carry credential/secret/PII keys."""
+        """True if dicts/lists carry sensitive keys or exceed max inspection depth (fail-closed)."""
         try:
-            max_depth = cls._GZIP_SENSITIVE_MAX_DEPTH
-            if _depth > max_depth or not isinstance(obj, (dict, list, tuple)):
+            if not isinstance(obj, (dict, list, tuple)):
                 return False
+            if _depth > cls._GZIP_SENSITIVE_MAX_DEPTH:
+                # Fail closed: do not allow gzip if nested containers extend beyond
+                # the configured recursion limit and cannot be inspected.
+                return True
             next_depth = _depth + 1
             sensitive = cls._GZIP_SENSITIVE_JSON_KEYS
             if isinstance(obj, dict):
@@ -9896,15 +9899,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     key_lower = key.lower() if isinstance(key, str) else str(key).lower()
                     if key_lower in sensitive:
                         return True
-                    if next_depth <= max_depth and isinstance(val, (dict, list, tuple)):
-                        if cls._payload_has_sensitive_keys(val, next_depth):
-                            return True
+                    if isinstance(val, (dict, list, tuple)) and cls._payload_has_sensitive_keys(val, next_depth):
+                        return True
             else:
-                if next_depth <= max_depth:
-                    for item in obj:
-                        if isinstance(item, (dict, list, tuple)):
-                            if cls._payload_has_sensitive_keys(item, next_depth):
-                                return True
+                for item in obj:
+                    if isinstance(item, (dict, list, tuple)) and cls._payload_has_sensitive_keys(item, next_depth):
+                        return True
             return False
         except Exception:
             # Fail safely without crashing serialization; avoid compressing
