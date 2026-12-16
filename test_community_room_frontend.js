@@ -35,10 +35,11 @@ function check(name, cond, detail) {
 console.log('=== COMMUNITY ROOM FRONTEND TESTS ===\n');
 
 // 1. HTML + CSS Prototype Fidelity Contract
-const hubConnIdx = html.indexOf('id="campusPageConnectionCard"');
-const doorwayIdx = html.indexOf('id="campusRoomDoorway"');
-const tabBarIdx = html.indexOf('id="campusTabBar"');
-check('Doorway placed between Connection strip and 3-tab bar', hubConnIdx > 0 && doorwayIdx > hubConnIdx && tabBarIdx > doorwayIdx);
+const campusStartIdx = html.indexOf('id="screen-campus-page"');
+const hubConnIdx = html.indexOf('id="campusPageConnectionCard"', campusStartIdx);
+const doorwayIdx = html.indexOf('id="campusRoomDoorway"', campusStartIdx);
+const tabBarIdx = html.indexOf('id="campusTabBar"', campusStartIdx);
+check('Doorway placed at top of Community Hub directly before 3-tab bar', campusStartIdx > 0 && doorwayIdx > campusStartIdx && tabBarIdx > doorwayIdx && hubConnIdx > tabBarIdx);
 
 check('Prototype Field-Journal CSS tokens & 35mm plate rules present in style.css',
   css.includes('#campusRoomDoorway') &&
