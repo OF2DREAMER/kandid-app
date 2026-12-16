@@ -3683,25 +3683,46 @@ video,
    OWNER HUB MODE (#headerCampusPage.is-owner-mode + #screen-campus-page.is-owner-hub)
    ========================================================================== */
 #headerCampusPage.is-owner-mode {
-  padding-left: 10px;
-  padding-right: 10px;
+  padding-left: 12px;
+  padding-right: 12px;
+  gap: 10px;
+}
+
+#headerCampusPage.is-owner-mode .campus-hub-back-btn,
+#headerCampusPage.is-owner-mode .campus-hub-more-btn {
+  display: none;
 }
 
 #headerCampusPage.is-owner-mode .campus-hub-title-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
   text-align: left;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+#headerCampusPage.is-owner-mode #headerCampusTitle {
+  width: 100%;
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
 }
 
 .hub-owner-badge-monogram {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   background-color: #111113;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10.5px;
-  font-weight: 600;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
   color: #f4f4f5;
   flex-shrink: 0;
 }
@@ -3710,22 +3731,29 @@ video,
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: #a1a1aa;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  line-height: 1.2;
+  color: #71717a;
+  margin-top: 2px;
 }
 
 #headerCampusPage.is-owner-mode .campus-hub-eyebrow::before {
   content: "";
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background-color: #f59e0b;
   display: inline-block;
+  flex-shrink: 0;
 }
 
 .hub-owner-manage-btn {
-  height: 28px;
-  padding: 0 10px;
-  font-size: 9.5px;
+  height: 30px;
+  padding: 0 11px;
+  font-size: 10px;
 }
 
 #screen-campus-page.is-owner-hub #campusPageJoinBtn,
