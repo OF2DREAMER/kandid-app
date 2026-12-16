@@ -425,6 +425,28 @@ vm.runInContext(js, sandbox);
     ids.get('campusRoomReportFlag').style.display === 'none' &&
     sandbox.state.opsActiveCommunityId === '');
 
+  // G. Around You, Switcher & Console entry triggers + studio top-bar hit targets
+  const moreAroundIdx = html.indexOf('MORE AROUND YOU');
+  const moreAroundChunk = html.slice(moreAroundIdx - 120, moreAroundIdx + 360);
+  const searchAroundIdx = html.indexOf('id="searchAroundYouContainer"');
+  const searchAroundChunk = html.slice(searchAroundIdx - 320, searchAroundIdx + 80);
+  const switcherIdx = html.indexOf('id="switcherModal"');
+  const switcherChunk = html.slice(switcherIdx, html.indexOf('id="momentModal"', switcherIdx));
+  const optionsIdx = html.indexOf('id="campusOptionsMenuModal"');
+  const optionsChunk = html.slice(optionsIdx, optionsIdx + 700);
+  check('All Around You, Switcher, Options, and Console + Create triggers invoke openCreateCommunityModal()',
+    moreAroundChunk.includes('openCreateCommunityModal()') &&
+    searchAroundChunk.includes('AROUND YOU') &&
+    searchAroundChunk.includes('openCreateCommunityModal()') &&
+    switcherChunk.includes('closeCommunitySwitcher(); openCreateCommunityModal();') &&
+    optionsChunk.includes('closeCampusOptions(); openCreateCommunityModal();') &&
+    opsHtml.includes('closeCreatorOperationsModal(); openCreateCommunityModal();'));
+
+  check('CSS includes .studio-top-bar .cr-hit-btn and fits Steward header cleanly',
+    css.includes('.studio-top-bar .cr-hit-btn') &&
+    css.includes('#headerCommunityRoom .cr-hit-btn') &&
+    css.includes('#headerCommunityRoom .cr-info-btn'));
+
   console.log('\nChecks:', passed + failed, '| Passed:', passed, '| Failed:', failed);
   process.exit(failed > 0 ? 1 : 0);
 })();

@@ -955,7 +955,10 @@
 
                 <!-- Around You Section -->
                 <div class="space-y-3">
-                    <h3 class="text-[10px] font-bold tracking-[0.2em] text-gray-400 uppercase">AROUND YOU</h3>
+                    <div class="flex items-center justify-between">
+                        <h3 class="text-[10px] font-bold tracking-[0.2em] text-gray-400 uppercase">AROUND YOU</h3>
+                        <button type="button" onclick="openCreateCommunityModal()" class="text-[10px] text-amber-500 hover:text-amber-400 font-mono-tag font-bold tracking-wider uppercase cursor-pointer">+ CREATE</button>
+                    </div>
                     <div class="space-y-2.5" id="searchAroundYouContainer">
                         <!-- Populated dynamically via loadSearchDiscovery() -->
                     </div>
@@ -5430,9 +5433,12 @@
             <div class="space-y-2" id="switcherCommunityList">
                 <div class="py-4 text-center text-xs text-zinc-400 font-mono-tag">Loading your communities...</div>
             </div>
-            <div class="pt-2">
+            <div class="pt-2 space-y-2">
                 <button onclick="closeCommunitySwitcher(); openCampusPage(state.activeCommunityId || state.activeCommunity || 'North City University');" class="w-full py-3 rounded-2xl bg-amber-500 hover:bg-amber-400 text-black font-mono-tag text-[10px] font-extrabold uppercase tracking-wider cursor-pointer transition shadow-md active:scale-95">
                     Open Full Community Page →
+                </button>
+                <button type="button" onclick="closeCommunitySwitcher(); openCreateCommunityModal();" class="w-full py-2.5 rounded-2xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-amber-400 hover:text-amber-300 font-mono-tag text-[10px] font-bold uppercase tracking-wider cursor-pointer transition active:scale-95">
+                    + Create Community
                 </button>
             </div>
             <button onclick="closeCommunitySwitcher()" class="w-full py-2.5 bg-transparent text-zinc-500 text-xs cursor-pointer">Cancel</button>
