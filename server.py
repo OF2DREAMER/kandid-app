@@ -884,12 +884,86 @@ def _serialize_room_created_iso(raw_val):
     return str(raw_val or _utc_iso_now())
 
 
+def _normalize_community_rules(raw_rules):
+    """Normalize guiding rules from a list, JSON array string, or newline text."""
+    if isinstance(raw_rules, list):
+        lines = [str(item).strip() for item in raw_rules]
+    else:
+        raw_str = str(raw_rules or "").strip()
+        if not raw_str:
+            return []
+        if raw_str.startswith("["):
+            try:
+                parsed_json = json.loads(raw_str)
+                if isinstance(parsed_json, list):
+                    lines = [str(item).strip() for item in parsed_json]
+                else:
+                    lines = raw_str.splitlines()
+            except Exception:
+                lines = raw_str.splitlines()
+        else:
+            lines = raw_str.splitlines()
+    cleaned = []
+    for line in lines:
+        s = re.sub(r"^\d+[\.\)]\s*", "", line).strip()[:160]
+        if s:
+            cleaned.append(s)
+    return cleaned[:12]
+
+
+def _serialize_community_rules_storage(raw_rules):
+    """Serialize community rules cleanly for communities.rules TEXT storage."""
+    return json.dumps(_normalize_community_rules(raw_rules))
+
+
+def _normalize_community_type(raw_type):
+    """Normalize Community type preserving standard labels and Prototype studio types."""
+    val = str(raw_type or "Interest").strip()
+    key = val.lower()
+    aliases = {
+        "campus": "Campus",
+        "neighborhood": "Neighborhood",
+        "neighbourhood": "Neighborhood",
+        "creative circle": "Creative Circle",
+        "local club": "Local Club",
+        "interest": "Interest",
+        "place": "Place",
+        "event": "Event",
+        "city": "City",
+    }
+    return aliases.get(key, val[:40] if val else "Interest")
+
+
+def _parse_bool_flag(val, default=True):
+    if val is None:
+        return bool(default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("0", "false", "no", "off", "disabled"):
+        return False
+    if s in ("1", "true", "yes", "on", "enabled"):
+        return True
+    return bool(default)
+
+
 def _get_community_room_guidelines(comm_dict):
-    raw_rules = str((comm_dict or {}).get("rules") or "").strip()
-    if raw_rules:
-        parsed = [re.sub(r"^\d+[\.\)]\s*", "", line).strip() for line in raw_rules.splitlines() if line.strip()]
-        if parsed:
-            return parsed[:8]
+    raw_val = (comm_dict or {}).get("rules")
+    raw_str = str(raw_val or "").strip()
+    if not raw_str:
+        return list(DEFAULT_COMMUNITY_ROOM_GUIDELINES)
+    if raw_str.startswith("["):
+        try:
+            parsed_json = json.loads(raw_str)
+            if isinstance(parsed_json, list):
+                return _normalize_community_rules(parsed_json)[:8]
+        except Exception:
+            pass
+    parsed = _normalize_community_rules(raw_str)
+    if parsed:
+        return parsed[:8]
     return list(DEFAULT_COMMUNITY_ROOM_GUIDELINES)
 
 
@@ -5773,14 +5847,31 @@ def _init_db_schema(conn, cursor, is_pg):
         except BaseException:
             pass
 
-    # Auto-migrations for communities table (status, location_context)
+    # Auto-migrations for communities table (status, location_context, studio & room stewardship controls)
     cursor.execute("PRAGMA table_info(communities)")
     comm_cols = [row[1] for row in cursor.fetchall()]
     for col, col_def in [
         ("status", "TEXT DEFAULT 'active'"),
-        ("location_context", "TEXT DEFAULT ''")
+        ("location_context", "TEXT DEFAULT ''"),
+        ("rules", "TEXT DEFAULT ''"),
+        ("room_enabled", "INTEGER DEFAULT 1"),
+        ("room_quiet_mode", "INTEGER DEFAULT 0"),
+        ("room_pinned_notice", "TEXT DEFAULT ''")
     ]:
         _ensure_column(cursor, is_pg, comm_cols, "communities", col, col_def, catch=BaseException)
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS community_areas (
+        id TEXT PRIMARY KEY,
+        community_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_by TEXT DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(community_id, name),
+        FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE CASCADE
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_comm_areas_comm ON community_areas(community_id);")
 
     # Auto-migrations for community_members table (role, status)
     cursor.execute("PRAGMA table_info(community_members)")
@@ -13172,6 +13263,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 """, (actual_cid, actual_cid, cd.get("name", "")))
                 recent_moments = cursor.fetchone()[0]
 
+                rules_list = _get_community_room_guidelines(cd)
+                room_enabled_val = bool(cd.get("room_enabled") if cd.get("room_enabled") is not None else 1)
+                room_quiet_val = bool(cd.get("room_quiet_mode"))
+                room_pinned_val = str(cd.get("room_pinned_notice") or "").strip()
+
                 conn.close()
                 return self.send_json(200, {
                     "success": True,
@@ -13184,12 +13280,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         "icon": cd.get("icon", "📍"),
                         "visibility": cd.get("visibility", "public"),
                         "status": cd.get("status", "active"),
+                        "moderation_status": cd.get("moderation_status", "active"),
+                        "is_closed": (str(cd.get("status") or "").strip().lower() == "closed" or str(cd.get("moderation_status") or "").strip().lower() == "archived"),
                         "members_count": members_cnt,
                         "moderators_count": len(moderators),
                         "pending_reports_count": pending_reports,
                         "pending_join_requests_count": pending_join_requests,
                         "recent_moments_count": recent_moments,
                         "moderators": moderators,
+                        "rules": rules_list,
+                        "room_enabled": room_enabled_val,
+                        "room_quiet_mode": room_quiet_val,
+                        "room_pinned_notice": room_pinned_val,
                         "monetization_enabled": False,
                         "role": "owner"
                     }
@@ -13383,6 +13485,50 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 """, (comm_id,))
 
             reports = [dict(r) for r in cursor.fetchall()]
+            for rep in reports:
+                t_type = (rep.get("target_type") or "").strip().lower()
+                t_id = (rep.get("target_id") or "").strip()
+                rep["target_preview"] = ""
+                rep["target_author_name"] = ""
+                rep["target_author_handle"] = ""
+                if t_type == "room_message" and t_id:
+                    cursor.execute("""
+                        SELECT m.content, m.media_caption, m.media_url, m.is_deleted, u.name, u.handle
+                        FROM community_room_messages m
+                        LEFT JOIN users u ON m.user_id = u.id
+                        WHERE m.id = ? AND m.community_id = ?
+                        LIMIT 1
+                    """, (t_id, comm_id))
+                    mrow = cursor.fetchone()
+                    if mrow:
+                        md = dict(mrow)
+                        rep["target_author_name"] = md.get("name") or ""
+                        rep["target_author_handle"] = md.get("handle") or ""
+                        if md.get("is_deleted"):
+                            rep["target_preview"] = "[Removed note]"
+                        else:
+                            rep["target_preview"] = (md.get("content") or md.get("media_caption") or ("Photo attachment" if md.get("media_url") else "")).strip()[:200]
+                elif t_type == "moment" and t_id:
+                    cursor.execute("""
+                        SELECT caption, author_name, author_handle
+                        FROM posts
+                        WHERE id = ? AND (primary_community_id = ? OR context_community_id = ? OR LOWER(campus) = LOWER(?))
+                        LIMIT 1
+                    """, (t_id, comm_id, comm_id, comm_id))
+                    prow = cursor.fetchone()
+                    if prow:
+                        pd = dict(prow)
+                        rep["target_author_name"] = pd.get("author_name") or ""
+                        rep["target_author_handle"] = pd.get("author_handle") or ""
+                        rep["target_preview"] = (pd.get("caption") or "Shared moment").strip()[:200]
+                elif t_type == "user" and t_id:
+                    cursor.execute("SELECT name, handle FROM users WHERE id = ? LIMIT 1", (t_id,))
+                    urow = cursor.fetchone()
+                    if urow:
+                        ud = dict(urow)
+                        rep["target_author_name"] = ud.get("name") or ""
+                        rep["target_author_handle"] = ud.get("handle") or ""
+                        rep["target_preview"] = f"Member @{ud.get('handle') or 'user'}"
             conn.close()
 
             return self.send_json(200, {
@@ -13456,15 +13602,53 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 ORDER BY CASE cm.role WHEN 'owner' THEN 1 WHEN 'creator' THEN 1 WHEN 'moderator' THEN 2 ELSE 3 END, cm.joined_at ASC
             """, (actual_cid,))
             members = [dict(r) for r in cursor.fetchall()]
+            active_uids = {m["user_id"] for m in members if m.get("user_id")}
+
+            include_removed = query.get("include_removed", ["0"])[0].strip().lower() in ("1", "true", "yes")
+            removed_members = []
+            if include_removed and (viewer_role in ("owner", "admin", "moderator") or user.get("role") == "admin"):
+                seen_removed = set()
+                cursor.execute("""
+                    SELECT cs.user_id, u.handle, u.name, u.avatar_url, u.avatar_letter, cs.reason, cs.created_at
+                    FROM community_suspensions cs
+                    JOIN users u ON cs.user_id = u.id
+                    WHERE cs.community_id = ? AND (u.role IS NULL OR LOWER(TRIM(u.role)) != 'banned')
+                    ORDER BY cs.created_at DESC
+                """, (actual_cid,))
+                for rrow in cursor.fetchall():
+                    rd = dict(rrow)
+                    uid = rd.get("user_id")
+                    if uid and uid not in active_uids and uid not in seen_removed:
+                        seen_removed.add(uid)
+                        removed_members.append(rd)
+
+                cursor.execute("""
+                    SELECT a.target_id AS user_id, u.handle, u.name, u.avatar_url, u.avatar_letter, a.reason, a.created_at
+                    FROM moderation_audit_log a
+                    JOIN users u ON a.target_id = u.id
+                    WHERE a.community_id = ? AND a.target_type = 'user' AND a.action IN ('remove_member', 'suspend')
+                      AND (u.role IS NULL OR LOWER(TRIM(u.role)) != 'banned')
+                    ORDER BY a.created_at DESC
+                """, (actual_cid,))
+                for arow in cursor.fetchall():
+                    ad = dict(arow)
+                    uid = ad.get("user_id")
+                    if uid and uid not in active_uids and uid not in seen_removed:
+                        seen_removed.add(uid)
+                        removed_members.append(ad)
+
             conn.close()
 
-            return self.send_json(200, {
+            resp_payload = {
                 "success": True,
                 "community_id": actual_cid,
                 "members_count": len(members),
                 "members": members,
                 "viewer_role": viewer_role
-            })
+            }
+            if include_removed and (viewer_role in ("owner", "admin", "moderator") or user.get("role") == "admin"):
+                resp_payload["removed_members"] = removed_members
+            return self.send_json(200, resp_payload)
 
         if path == "/api/community/join-requests":
             user = get_current_user(self.headers)
@@ -13657,6 +13841,25 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             drops_list = []
             is_closed_or_archived = (comm_status == "closed" or comm_mod_status == "archived")
+            room_enabled_val = bool(comm_row_dict.get("room_enabled") if (comm_row and comm_row_dict.get("room_enabled") is not None) else 1)
+            room_quiet_val = bool(comm_row_dict.get("room_quiet_mode")) if comm_row else False
+            room_pinned_val = str(comm_row_dict.get("room_pinned_notice") or "").strip() if comm_row else ""
+            rules_list = _get_community_room_guidelines(comm_row_dict) if comm_row else list(DEFAULT_COMMUNITY_ROOM_GUIDELINES)
+
+            can_view_reports = bool(
+                user and comm_row and (
+                    user_role in ("owner", "admin", "moderator")
+                    or (user.get("role") or "").lower() in ("admin", "founder")
+                )
+            )
+            pending_reports_count = 0
+            if can_view_reports:
+                cursor.execute(
+                    "SELECT COUNT(*) FROM community_reports WHERE community_id = ? AND LOWER(status) = 'pending'",
+                    (comm_id,),
+                )
+                pending_reports_count = int(cursor.fetchone()[0] or 0)
+
             room_member_role = get_user_community_role(comm_id, user["id"], cursor) if (user and comm_row) else None
             room_last_entry = None
             if room_member_role:
@@ -13710,10 +13913,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "members_count": members_count,
                 "is_joined": is_joined,
                 "user_role": user_role,
+                "rules": rules_list,
+                "room_enabled": room_enabled_val,
+                "room_quiet_mode": room_quiet_val,
+                "pinned_notice": room_pinned_val,
+                "pending_reports_count": pending_reports_count,
                 "room_summary": {
                     "can_enter": bool(room_member_role),
+                    "room_enabled": room_enabled_val,
+                    "quiet_mode": room_quiet_val,
                     "is_closed": is_closed_or_archived,
                     "members_count": members_count,
+                    "pending_reports_count": pending_reports_count,
                     "last_entry": room_last_entry,
                 },
                 "drops": []
@@ -13741,6 +13952,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 """, (comm_name, target_campus))
 
             pulse_posts = [dict(r) for r in cursor.fetchall()]
+            featured_moment_ids = set()
+            if pulse_posts:
+                cursor.execute(
+                    """
+                    SELECT DISTINCT cmm.moment_id
+                    FROM collective_memory_moments cmm
+                    JOIN collective_memories cm ON cmm.memory_id = cm.id
+                    WHERE cm.community_id = ? OR LOWER(cm.community_name) = ? OR LOWER(cm.campus) = ?
+                    """,
+                    (comm_id, comm_name.lower(), target_campus.lower()),
+                )
+                featured_moment_ids = {r[0] for r in cursor.fetchall() if r[0]}
+
             for p in pulse_posts:
                 _strip_private_location(p)
                 cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
@@ -13750,6 +13974,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 p["area"] = loc.replace("Near ", "").strip() or "Quad"
                 if p.get("drop_id"):
                     p["drop_context"] = {"drop_id": p["drop_id"], "label": "From this Drop"}
+                p["is_featured_in_memory"] = (p["id"] in featured_moment_ids)
                 p["perspectives_count"], p["is_attended"] = _get_moment_cluster_viewer_flags(
                     cursor, p.get("cluster_id"), user["id"] if user and user.get("id") else None
                 )
@@ -13772,7 +13997,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 except:
                     pulse_state = "ACTIVE"
 
-            # 3. Campus Areas
+            # 3. Campus Areas (merged post-derived + owner-tagged areas)
             cursor.execute("""
                 SELECT location_city as name, COUNT(*) as count FROM posts
                 WHERE is_private = 0
@@ -13783,10 +14008,32 @@ class KandidHandler(SimpleHTTPRequestHandler):
             """, (comm_id, comm_id))
             area_rows = cursor.fetchall()
             areas = []
+            seen_area_keys = {}
             for r in area_rows:
                 aname = r["name"].replace("Near ", "").strip()
                 if aname:
-                    areas.append({"name": aname, "momentsCount": r["count"]})
+                    k = aname.lower()
+                    if k not in seen_area_keys:
+                        seen_area_keys[k] = len(areas)
+                        areas.append({"name": aname, "momentsCount": r["count"], "tagged": False})
+                    else:
+                        areas[seen_area_keys[k]]["momentsCount"] += int(r["count"] or 0)
+
+            cursor.execute(
+                "SELECT id, name FROM community_areas WHERE community_id = ? ORDER BY created_at ASC",
+                (comm_id,),
+            )
+            for tar in cursor.fetchall():
+                tname = str(tar["name"] or "").strip()
+                if not tname:
+                    continue
+                tk = tname.lower()
+                if tk in seen_area_keys:
+                    areas[seen_area_keys[tk]]["tagged"] = True
+                    areas[seen_area_keys[tk]]["id"] = tar["id"]
+                else:
+                    seen_area_keys[tk] = len(areas)
+                    areas.append({"id": tar["id"], "name": tname, "momentsCount": 0, "tagged": True})
             
             # 5. Campus Events (Live / Memory) — Events feature not active in V1
             events = []
@@ -13948,6 +14195,32 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 for row in fetched
             ]
 
+            can_moderate_room = viewer_role in ("owner", "admin", "moderator") or (user.get("role") or "").lower() in ("admin", "founder")
+            if can_moderate_room and entries:
+                cursor.execute(
+                    """
+                    SELECT id, target_id, reason, details, created_at
+                    FROM community_reports
+                    WHERE community_id = ? AND target_type = 'room_message' AND LOWER(status) = 'pending'
+                    ORDER BY created_at DESC
+                    """,
+                    (actual_cid,),
+                )
+                pending_rep_map = {}
+                for rep_r in cursor.fetchall():
+                    tid = rep_r["target_id"]
+                    if not tid:
+                        continue
+                    bucket = pending_rep_map.setdefault(tid, {"report_id": rep_r["id"], "reason": rep_r["reason"] or "Flagged by member", "count": 0})
+                    bucket["count"] += 1
+                for ent in entries:
+                    if not ent.get("deleted") and ent.get("id") in pending_rep_map:
+                        meta_rep = pending_rep_map[ent["id"]]
+                        ent["flagged"] = True
+                        ent["report_id"] = meta_rep["report_id"]
+                        ent["flag_reason"] = meta_rep["reason"]
+                        ent["reports_count"] = meta_rep["count"]
+
             notification_mode = _load_room_notification_mode(cursor, actual_cid, comm.get("name"), user_id)
             members = _get_room_active_members(cursor, actual_cid, comm.get("creator_id"), user_id, viewer_blocked_set) if include_meta else None
             members_count = len(members) if members is not None else int(comm.get("members_count") or 1)
@@ -13963,8 +14236,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "initials": _community_monogram_initials(comm.get("name")),
                 "members_count": members_count,
                 "is_closed": is_closed,
+                "room_enabled": bool(comm.get("room_enabled") if comm.get("room_enabled") is not None else 1),
+                "quiet_mode": bool(comm.get("room_quiet_mode")),
+                "pinned_notice": str(comm.get("room_pinned_notice") or "").strip(),
                 "viewer_role": viewer_role,
-                "can_moderate": viewer_role in ("owner", "admin", "moderator"),
+                "can_moderate": can_moderate_room,
+                "can_pin": can_moderate_room,
                 "notification_mode": notification_mode,
                 "guidelines": _get_community_room_guidelines(comm),
             }
@@ -17795,10 +18072,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 })
             
             name = (body.get("name") or "").strip()
-            comm_type = (body.get("type") or "Interest").strip().capitalize()
-            desc = (body.get("description") or "").strip()
-            city = (body.get("city") or (user.get("location_city") if user else "Supaul, Bihar") or "Supaul, Bihar").strip()
-            visibility = (body.get("visibility") or "public").strip().lower()
+            comm_type = _normalize_community_type(body.get("type") or "Interest")
+            desc = (body.get("description") or "").strip()[:500]
+            city = (body.get("city") or body.get("area") or body.get("location_context") or (user.get("location_city") if user else "") or "").strip()[:80]
+            raw_vis = (body.get("visibility") or body.get("access_mode") or "public").strip().lower()
+            visibility = "private" if raw_vis in ("private", "invite", "invite_only", "invite link only") else "public"
+            room_enabled = 1 if _parse_bool_flag(body.get("room_enabled"), default=True) else 0
+            rules_stored = _serialize_community_rules_storage(body.get("rules")) if "rules" in body else ""
 
             if len(name) < 3:
                 conn.close()
@@ -17809,15 +18089,24 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(400, {"error": "Please provide a valid authentic community name."})
 
-            icon_map = {"Place": "📍", "Campus": "🎓", "Interest": "📸" if "photo" in name.lower() else "💻" if "tech" in name.lower() or "code" in name.lower() else "✨", "Event": "⚡"}
+            icon_map = {
+                "Place": "📍",
+                "Campus": "🎓",
+                "Neighborhood": "🏘️",
+                "Creative Circle": "📸" if "photo" in name.lower() else "🎨",
+                "Local Club": "⚡",
+                "Interest": "📸" if "photo" in name.lower() else "💻" if "tech" in name.lower() or "code" in name.lower() else "✨",
+                "Event": "⚡",
+                "City": "📍",
+            }
             icon = icon_map.get(comm_type, "📍")
 
             comm_id = "comm_" + secrets.token_hex(4)
             try:
                 conn.execute("""
-                    INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, icon, visibility, members_count, status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active')
-                """, (comm_id, name, comm_type, desc, city, user["id"], user.get("handle", "user"), icon, visibility))
+                    INSERT INTO communities (id, name, type, description, city, location_context, creator_id, creator_handle, icon, visibility, members_count, status, rules, room_enabled, room_quiet_mode, room_pinned_notice)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?, 0, '')
+                """, (comm_id, name, comm_type, desc, city, city, user["id"], user.get("handle", "user"), icon, visibility, rules_stored, room_enabled))
                 
                 conn.execute("INSERT OR IGNORE INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'owner', 'active')", (comm_id, user["id"]))
                 conn.commit()
@@ -17829,9 +18118,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "type": comm_type,
                     "description": desc,
                     "city": city,
+                    "visibility": visibility,
                     "creator_handle": user.get("handle", "user"),
                     "icon": icon,
-                    "members_count": 1
+                    "members_count": 1,
+                    "rules": _get_community_room_guidelines({"rules": rules_stored}),
+                    "room_enabled": bool(room_enabled),
+                    "room_quiet_mode": False,
+                    "room_pinned_notice": "",
+                    "user_role": "owner",
+                    "is_joined": True
                 }
                 conn.close()
                 return self.send_json(201, {"success": True, "community": new_comm})
@@ -18387,11 +18683,41 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     updates.append("icon = ?")
                     params.append(new_icon)
 
-            # City update
-            if "city" in body:
-                new_city = str(body["city"]).strip()[:60]
+            # City / approximate area update
+            if "city" in body or "area" in body:
+                raw_city = body["city"] if "city" in body else body["area"]
+                new_city = str(raw_city or "").strip()[:80]
                 updates.append("city = ?")
                 params.append(new_city)
+                updates.append("location_context = ?")
+                params.append(new_city)
+
+            # Type update (optional)
+            if "type" in body and str(body["type"] or "").strip():
+                updates.append("type = ?")
+                params.append(_normalize_community_type(body["type"]))
+
+            # Community guiding rules update
+            if "rules" in body:
+                updates.append("rules = ?")
+                params.append(_serialize_community_rules_storage(body["rules"]))
+
+            # Community Room enabled toggle
+            if "room_enabled" in body:
+                updates.append("room_enabled = ?")
+                params.append(1 if _parse_bool_flag(body["room_enabled"], default=True) else 0)
+
+            # Room Quiet Mode (pause room) toggle
+            if "room_quiet_mode" in body or "quiet_mode" in body:
+                raw_qm = body["room_quiet_mode"] if "room_quiet_mode" in body else body["quiet_mode"]
+                updates.append("room_quiet_mode = ?")
+                params.append(1 if _parse_bool_flag(raw_qm, default=False) else 0)
+
+            # Pinned room notice update
+            if "room_pinned_notice" in body or "pinned_notice" in body:
+                raw_pn = body["room_pinned_notice"] if "room_pinned_notice" in body else body["pinned_notice"]
+                updates.append("room_pinned_notice = ?")
+                params.append(str(raw_pn or "").strip()[:280])
 
             # Visibility update: public or private
             # Security rule: Changing visibility to public must NEVER flip or expose existing private moments (is_private=1 remain is_private=1)
@@ -18421,6 +18747,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             cursor.execute("SELECT * FROM communities WHERE id = ?", (actual_cid,))
             updated_comm = dict(cursor.fetchone())
+            updated_comm["rules_list"] = _get_community_room_guidelines(updated_comm)
+            updated_comm["room_enabled"] = bool(updated_comm.get("room_enabled") if updated_comm.get("room_enabled") is not None else 1)
+            updated_comm["room_quiet_mode"] = bool(updated_comm.get("room_quiet_mode"))
+            updated_comm["pinned_notice"] = str(updated_comm.get("room_pinned_notice") or "").strip()
             conn.close()
 
             return self.send_json(200, {
@@ -18496,6 +18826,129 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "message": "Member removed from community successfully",
                 "community_id": actual_cid,
                 "target_user_id": target_user_id
+            })
+
+        if path == "/api/community/members/restore":
+            user = get_current_user(self.headers)
+            if not user:
+                return self.send_json(401, {"error": "Authentication required", "success": False})
+
+            comm_id = (body.get("community_id") or "").strip()
+            target_user_id = (body.get("target_user_id") or body.get("user_id") or "").strip()
+            if not comm_id or not target_user_id:
+                return self.send_json(400, {"error": "community_id and target_user_id are required", "code": "MISSING_FIELDS", "success": False})
+
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
+            comm_row = cursor.fetchone()
+            if not comm_row:
+                conn.close()
+                return self.send_json(404, {"error": "Community not found", "success": False})
+            comm = dict(comm_row)
+            actual_cid = comm["id"]
+
+            caller_role = get_user_community_role(actual_cid, user["id"], cursor)
+            if caller_role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
+                conn.close()
+                return self.send_json(403, {"error": "Forbidden: Only community owners and moderators can restore members.", "code": "FORBIDDEN", "success": False})
+
+            cursor.execute("SELECT id, role FROM users WHERE id = ?", (target_user_id,))
+            target_user = cursor.fetchone()
+            if not target_user or (target_user["role"] or "").lower() == "banned":
+                conn.close()
+                return self.send_json(404, {"error": "Target user not eligible for restoration", "success": False})
+
+            cursor.execute("DELETE FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
+            cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
+            cm_row = cursor.fetchone()
+            if cm_row:
+                restored_role = cm_row["role"] if (cm_row["role"] in ("member", "moderator", "admin", "owner", "creator")) else "member"
+                cursor.execute(
+                    "UPDATE community_members SET status = 'active', role = ? WHERE community_id = ? AND user_id = ?",
+                    (restored_role, actual_cid, target_user_id),
+                )
+            else:
+                cursor.execute(
+                    "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'member', 'active')",
+                    (actual_cid, target_user_id),
+                )
+            cursor.execute(
+                "UPDATE communities SET members_count = (SELECT COUNT(*) FROM community_members WHERE community_id = ? AND status = 'active') WHERE id = ?",
+                (actual_cid, actual_cid),
+            )
+            audit_id = "aud_" + secrets.token_hex(6)
+            cursor.execute(
+                """
+                INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details)
+                VALUES (?, ?, ?, 'user', ?, 'restore_member', '', ?)
+                """,
+                (audit_id, actual_cid, user["id"], target_user_id, f"Member restored by @{user.get('handle', 'user')}"),
+            )
+            conn.commit()
+            conn.close()
+            return self.send_json(200, {
+                "success": True,
+                "message": "Member restored to active roster.",
+                "community_id": actual_cid,
+                "target_user_id": target_user_id,
+            })
+
+        if path == "/api/community/areas":
+            user = get_current_user(self.headers)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required"})
+
+            comm_id = (body.get("community_id") or body.get("id") or "").strip()
+            area_name = re.sub(r"\s+", " ", str(body.get("name") or body.get("area") or "")).strip()[:60]
+            area_action = (body.get("action") or "add").strip().lower()
+            if not comm_id:
+                return self.send_json(400, {"success": False, "error": "community_id is required"})
+            if not area_name or len(area_name) < 2:
+                return self.send_json(400, {"success": False, "error": "Area name must be at least 2 characters"})
+
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
+            comm_row = cursor.fetchone()
+            if not comm_row:
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Community not found"})
+            actual_cid = comm_row["id"]
+
+            caller_role = get_user_community_role(actual_cid, user["id"], cursor)
+            if caller_role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "Forbidden: Only community owners and moderators can manage tagged areas."})
+
+            if area_action == "remove":
+                cursor.execute(
+                    "DELETE FROM community_areas WHERE community_id = ? AND LOWER(name) = LOWER(?)",
+                    (actual_cid, area_name),
+                )
+            else:
+                cursor.execute(
+                    "SELECT id FROM community_areas WHERE community_id = ? AND LOWER(name) = LOWER(?) LIMIT 1",
+                    (actual_cid, area_name),
+                )
+                if not cursor.fetchone():
+                    cursor.execute(
+                        "INSERT OR IGNORE INTO community_areas (id, community_id, name, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+                        ("carea_" + secrets.token_hex(6), actual_cid, area_name, user["id"], _utc_iso_now()),
+                    )
+
+            cursor.execute(
+                "SELECT id, name FROM community_areas WHERE community_id = ? ORDER BY created_at ASC",
+                (actual_cid,),
+            )
+            tagged_areas = [{"id": r["id"], "name": r["name"], "tagged": True} for r in cursor.fetchall()]
+            conn.commit()
+            conn.close()
+            return self.send_json(200, {
+                "success": True,
+                "community_id": actual_cid,
+                "area": area_name,
+                "areas": tagged_areas,
             })
 
         if path == "/api/community/join-request":
@@ -18967,14 +19420,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(401, {"error": "Authentication required", "success": False})
 
             comm_id = (body.get("community_id") or "").strip()
-            confirmation = str(body.get("confirmation", "")).strip().upper()
+            raw_confirmation = str(body.get("confirmation", "")).strip()
+            confirmation = raw_confirmation.upper()
             reason = (body.get("reason") or "").strip()
 
             if not comm_id:
                 return self.send_json(400, {"error": "community_id is required", "code": "MISSING_COMMUNITY_ID", "success": False})
 
-            if confirmation != "CLOSE":
-                return self.send_json(400, {"error": "Confirmation code 'CLOSE' is required to close this community.", "code": "CONFIRMATION_REQUIRED", "success": False})
+            if not raw_confirmation:
+                return self.send_json(400, {"error": "Confirmation code 'CLOSE' or the community name is required to close this community.", "code": "CONFIRMATION_REQUIRED", "success": False})
 
             conn = get_db()
             cursor = conn.cursor()
@@ -18992,6 +19446,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if caller_role not in ("owner", "creator") and comm.get("creator_id") != user["id"] and user.get("role") != "admin":
                 conn.close()
                 return self.send_json(403, {"error": "Forbidden: Only the community owner can close the community.", "code": "OWNER_REQUIRED", "success": False})
+
+            comm_name_lower = str(comm.get("name") or "").strip().lower()
+            if confirmation != "CLOSE" and (not comm_name_lower or raw_confirmation.lower() != comm_name_lower):
+                conn.close()
+                return self.send_json(400, {"error": "Confirmation code 'CLOSE' or exact community name is required to close this community.", "code": "CONFIRMATION_REQUIRED", "success": False})
 
             # Controlled closure & archival
             cursor.execute("UPDATE communities SET status = 'closed', moderation_status = 'archived' WHERE id = ?", (actual_cid,))
@@ -19056,6 +19515,51 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(403, {"error": "Forbidden: You do not have moderation authority for this community."})
 
             now_iso = datetime.now().isoformat()
+            room_enqueued_att_ids = []
+
+            def _remove_room_message_target(msg_target_id):
+                cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
+                c_res = cursor.fetchone()
+                resolved_cid = c_res["id"] if c_res else comm_id
+                cursor.execute(
+                    "SELECT id, attachment_id, media_url FROM community_room_messages WHERE id = ? AND community_id = ? LIMIT 1",
+                    (msg_target_id, resolved_cid),
+                )
+                rm_row = cursor.fetchone()
+                if not rm_row:
+                    return False, resolved_cid
+                rm_dict = dict(rm_row)
+                cand_aids = []
+                url_aid = _room_attachment_id_from_media_url(rm_dict.get("media_url"))
+                if url_aid:
+                    cand_aids.append(url_aid)
+                if rm_dict.get("attachment_id"):
+                    cand_aids.append(rm_dict["attachment_id"])
+                cand_aids = sorted(dict.fromkeys(aid for aid in cand_aids if aid))
+                if not _is_postgres_connection(conn) and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                if cand_aids:
+                    _acquire_room_attachment_locks(conn, cursor, cand_aids)
+                cursor.execute(
+                    """
+                    UPDATE community_room_messages
+                    SET is_deleted = 1, content = '', media_url = '', media_caption = '',
+                        attachment_id = NULL, deleted_by = ?, deleted_at = ?
+                    WHERE id = ? AND community_id = ?
+                    """,
+                    (user["id"], _utc_iso_now(), msg_target_id, resolved_cid),
+                )
+                cursor.execute(
+                    """
+                    UPDATE community_reports
+                    SET status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ?
+                    WHERE community_id = ? AND target_type = 'room_message' AND target_id = ? AND LOWER(status) = 'pending'
+                    """,
+                    (user["id"], now_iso, resolved_cid, msg_target_id),
+                )
+                if cand_aids:
+                    room_enqueued_att_ids.extend(_enqueue_unreferenced_room_attachments(conn, cursor, cand_aids, acquire_locks=False))
+                return True, resolved_cid
 
             if action == "dismiss":
                 if report_id:
@@ -19094,6 +19598,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
                         })
                     cursor.execute("UPDATE posts SET moderation_status = 'hidden' WHERE id = ?", (target_id,))
+                elif target_type == "room_message" and target_id:
+                    ok_rm, _ = _remove_room_message_target(target_id)
+                    if not ok_rm:
+                        conn.close()
+                        return self.send_json(403, {
+                            "success": False,
+                            "error": "Forbidden: The targeted room note does not belong to this community.",
+                            "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
+                        })
                 if report_id:
                     cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'hidden', reviewed_by = ?, reviewed_at = ? WHERE id = ?", (user["id"], now_iso, report_id))
             elif action == "remove":
@@ -19116,6 +19629,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
                         })
                     cursor.execute("UPDATE posts SET moderation_status = 'removed', is_private = 1 WHERE id = ?", (target_id,))
+                elif target_type == "room_message" and target_id:
+                    ok_rm, _ = _remove_room_message_target(target_id)
+                    if not ok_rm:
+                        conn.close()
+                        return self.send_json(403, {
+                            "success": False,
+                            "error": "Forbidden: The targeted room note does not belong to this community.",
+                            "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
+                        })
                 if report_id:
                     cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ? WHERE id = ?", (user["id"], now_iso, report_id))
             elif action == "suspend":
@@ -19204,6 +19726,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
             
             conn.commit()
             conn.close()
+
+            if room_enqueued_att_ids:
+                try:
+                    _process_room_attachment_cleanup_queue(target_att_ids=room_enqueued_att_ids)
+                except Exception:
+                    pass
 
             return self.send_json(200, {
                 "success": True,
@@ -19299,6 +19827,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if is_closed:
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "This community is closed or archived. The room is read-only.", "code": "COMMUNITY_CLOSED"})
+            if comm.get("room_enabled") is not None and int(comm.get("room_enabled")) == 0:
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "This Community Room is currently disabled by the owner.", "code": "ROOM_DISABLED"})
+            if comm.get("room_quiet_mode") and int(comm.get("room_quiet_mode")) == 1:
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "Quiet Mode is active. The room is paused for reading only.", "code": "ROOM_QUIET_MODE"})
 
             actual_cid = comm["id"]
             parse_err, parsed_img = _parse_validated_attachment_image_payload(body)
@@ -19422,6 +19956,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if is_closed:
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "This community is closed or archived. The room is read-only.", "code": "COMMUNITY_CLOSED"})
+            if comm.get("room_enabled") is not None and int(comm.get("room_enabled")) == 0:
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "This Community Room is currently disabled by the owner.", "code": "ROOM_DISABLED"})
+            if comm.get("room_quiet_mode") and int(comm.get("room_quiet_mode")) == 1:
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "Quiet Mode is active. The room is paused for reading only.", "code": "ROOM_QUIET_MODE"})
 
             actual_cid = comm["id"]
 
@@ -19601,6 +20141,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     WHERE id = ? AND community_id = ?
                     """,
                     (user_id, _utc_iso_now(), msg_id, comm["id"]),
+                )
+                cursor.execute(
+                    """
+                    UPDATE community_reports
+                    SET status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ?
+                    WHERE community_id = ? AND target_type = 'room_message' AND target_id = ? AND LOWER(status) = 'pending'
+                    """,
+                    (user_id, _utc_iso_now(), comm["id"], msg_id),
                 )
                 if candidate_att_ids:
                     enqueued_att_ids = _enqueue_unreferenced_room_attachments(conn, cursor, candidate_att_ids, acquire_locks=False)

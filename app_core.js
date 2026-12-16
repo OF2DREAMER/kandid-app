@@ -2461,17 +2461,6 @@ function switchCommunity(commId, commName) {
 }
 window.switchCommunity = switchCommunity;
 
-function submitNewCommunity() {
-  var input = document.getElementById('newCommName');
-  var name = input ? input.value.trim() : '';
-  if (!name) return;
-  closeCreateCommunity();
-  if (input) input.value = '';
-  switchCommunity(name);
-  showToast('Community "' + name + '" created! 🚀');
-}
-window.submitNewCommunity = submitNewCommunity;
-
 function openMomentMenu(postId) {
   activeTargetMomentId = postId;
   var modal = document.getElementById('momentModal');
@@ -2586,7 +2575,44 @@ async function openCampusPage(campusName, initialTab) {
     window._campusRenderEmptyMoments = renderCampusEmptyMomentsState;
   }
 
+  function _setElClassFlag(el, cls, on) {
+    if (!el || !el.classList) return;
+    if (on) {
+      if (typeof el.classList.add === 'function') el.classList.add(cls);
+    } else {
+      if (typeof el.classList.remove === 'function') el.classList.remove(cls);
+    }
+  }
+
+  function _getStudioMonogram(name) {
+    var parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    var cleaned = String(name || '').replace(/[^A-Za-z0-9]/g, '');
+    return (cleaned.slice(0, 2) || 'KD').toUpperCase();
+  }
+
+  function _setHubOwnerMode(isOwner, comm) {
+    var headerEl = document.getElementById('headerCampusPage');
+    var screenEl = document.getElementById('screen-campus-page');
+    var monoEl = document.getElementById('headerCampusMonogram');
+    var eyeEl = document.getElementById('headerCampusEyebrow');
+    var manageBtn = document.getElementById('headerCampusManageBtn');
+    _setElClassFlag(headerEl, 'is-owner-mode', isOwner);
+    _setElClassFlag(screenEl, 'is-owner-hub', isOwner);
+    if (monoEl) {
+      monoEl.style.display = isOwner ? 'inline-flex' : 'none';
+      if (isOwner) monoEl.textContent = _getStudioMonogram(comm && comm.name);
+    }
+    if (eyeEl) {
+      eyeEl.textContent = isOwner ? 'CREATOR · STEWARD' : 'Community Hub';
+    }
+    if (manageBtn) {
+      manageBtn.style.display = isOwner ? 'inline-flex' : 'none';
+    }
+  }
+
   function _resetCampusHubDynamicState(loadingMoments) {
+    _setHubOwnerMode(false, null);
     var hideIds = [
       'campusPageCreatorControls',
       'campusPageOwnerOpsBtn',
@@ -2599,7 +2625,10 @@ async function openCampusPage(campusName, initialTab) {
       'campusMomentsToolbarAction',
       'campusNonMemberNotice',
       'campusPagePeopleSection',
-      'campusRoomDoorway'
+      'campusRoomDoorway',
+      'campusOwnerTagAreaBtn',
+      'campusOwnerTagAreaRow',
+      'campusRoomReportFlag'
     ];
     hideIds.forEach(function(id) {
       var el = document.getElementById(id);
@@ -2761,6 +2790,10 @@ async function openCampusPage(campusName, initialTab) {
       );
       var isModerator = Boolean(isOwner || cUserRole === 'moderator' || cUserRole === 'admin');
 
+      if (typeof _setHubOwnerMode === 'function') {
+        _setHubOwnerMode(isOwner, c);
+      }
+
       if (joinBtn) {
         joinBtn.style.display = '';
         if (isOwner) {
@@ -2804,6 +2837,12 @@ async function openCampusPage(campusName, initialTab) {
       if (publishMemBtn) {
         publishMemBtn.style.display = isOwner ? 'inline-flex' : 'none';
       }
+      var tagAreaBtn = document.getElementById('campusOwnerTagAreaBtn');
+      if (tagAreaBtn) {
+        tagAreaBtn.style.display = isModerator ? 'inline-flex' : 'none';
+      }
+      var tagAreaRow = document.getElementById('campusOwnerTagAreaRow');
+      if (tagAreaRow) tagAreaRow.style.display = 'none';
 
       var hostBtn = document.getElementById('campusPageHostBtn');
       if (hostBtn) {
@@ -2966,15 +3005,17 @@ async function openCampusPage(campusName, initialTab) {
     }
 
     if (areasListEl) {
+      _setElClassFlag(areasListEl, 'area-chips', Array.isArray(data.areas) && data.areas.length > 0);
       if (Array.isArray(data.areas) && data.areas.length > 0) {
         areasListEl.innerHTML = '';
         data.areas.forEach(function(a) {
-          var aRow = document.createElement('div');
-          aRow.className = 'hub-area-row p-2.5 flex items-center justify-between gap-2 cursor-pointer hover:border-amber-500/30 transition active:scale-95';
+          var aRow = document.createElement('button');
+          aRow.type = 'button';
+          aRow.className = 'area-chip';
           aRow.onclick = function() { openPlacePage(a.name); };
           aRow.innerHTML =
-            '<span class="text-xs font-semibold text-white min-w-0 truncate">' + escapeHtml(a.name) + '</span>' +
-            '<span class="font-mono-tag text-[9px] text-zinc-400 shrink-0">' + a.momentsCount + ' Moments</span>';
+            '<span>' + escapeHtml(a.name) + '</span>' +
+            (a.momentsCount > 0 ? '<span style="color:#71717a;">· ' + a.momentsCount + '</span>' : '');
           areasListEl.appendChild(aRow);
         });
       } else {
@@ -2986,6 +3027,46 @@ async function openCampusPage(campusName, initialTab) {
       if (Array.isArray(data.moments) && data.moments.length > 0) {
         if (momentsEl.dataset) momentsEl.dataset.empty = '0';
         renderCommunityCards(data.moments, momentsEl);
+        var activeHubC = data.campus || state.activeCommunityData;
+        var hubModPerm = Boolean(activeHubC && (
+          activeHubC.user_role === 'owner' ||
+          activeHubC.user_role === 'creator' ||
+          activeHubC.user_role === 'moderator' ||
+          activeHubC.user_role === 'admin' ||
+          (activeHubC.creator_id && state.currentUser && String(activeHubC.creator_id) === String(state.currentUser.id))
+        ));
+        if (hubModPerm && typeof momentsEl.querySelectorAll === 'function') {
+          var mLookup = {};
+          data.moments.forEach(function(mItem) {
+            if (mItem && mItem.id) mLookup[String(mItem.id)] = mItem;
+          });
+          Array.prototype.forEach.call(momentsEl.children || [], function(cardNode) {
+            var pid = cardNode && cardNode.dataset ? String(cardNode.dataset.postId || '') : '';
+            var mObj = mLookup[pid];
+            if (!pid || !mObj || typeof cardNode.appendChild !== 'function' || typeof document.createElement !== 'function') return;
+            var ownerBar = document.createElement('div');
+            ownerBar.className = 'hub-owner-moment-bar';
+            var featBtn = document.createElement('button');
+            featBtn.type = 'button';
+            featBtn.className = 'hairline-btn' + (mObj.is_featured_in_memory ? ' amber' : '');
+            featBtn.textContent = mObj.is_featured_in_memory ? 'IN MEMORY ✓' : 'FEATURE IN MEMORY';
+            featBtn.onclick = function(ev) {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              openPublishCollectiveMemoryModal(activeHubC.id, pid);
+            };
+            var archBtn = document.createElement('button');
+            archBtn.type = 'button';
+            archBtn.className = 'hairline-btn';
+            archBtn.textContent = 'ARCHIVE';
+            archBtn.onclick = async function(ev) {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              await archiveHubMomentByOwner(activeHubC.id, pid);
+            };
+            ownerBar.appendChild(featBtn);
+            ownerBar.appendChild(archBtn);
+            cardNode.appendChild(ownerBar);
+          });
+        }
       } else {
         if (momentsEl.dataset) momentsEl.dataset.empty = '1';
         var curCommId = (data.campus && data.campus.id) ? data.campus.id : '';
@@ -3004,15 +3085,18 @@ async function openCampusPage(campusName, initialTab) {
       });
 
       if (validMemories.length > 0) {
+        _setElClassFlag(memoriesGridEl, 'grid', false);
+        _setElClassFlag(memoriesGridEl, 'grid-cols-2', false);
+        _setElClassFlag(memoriesGridEl, 'gap-3', false);
+        _setElClassFlag(memoriesGridEl, 'memory-rail', true);
         memoriesGridEl.innerHTML = validMemories.map(function(m) {
+          var dateLabel = escapeHtml((m.date_str || m.year || (m.created_at ? String(m.created_at).slice(0, 10) : 'RECENT')).toUpperCase());
           var attendeeCount = m.checked_in_count || m.moments_count || 0;
-          var attendeeTxt = attendeeCount > 0 ? (attendeeCount + ' moment' + (attendeeCount === 1 ? '' : 's') + ' captured') : 'Archived memory';
-          return '<div onclick="openCollectiveMemoryPage(\'' + jsAttr(m.id || '') + '\')" class="campus-surface-card p-2.5 hover:border-amber-500/40 space-y-2 cursor-pointer transition active:scale-95 group">' +
-            '<div class="w-full aspect-[4/3] rounded-xl overflow-hidden bg-black">' +
-              '<img src="' + (m.cover_img || m.cover_image || '') + '" class="w-full h-full object-cover group-hover:scale-105 transition-transform">' +
-            '</div>' +
-            '<p class="text-xs font-semibold text-white truncate group-hover:text-amber-400 transition-colors">' + escapeHtml(m.title) + '</p>' +
-            '<p class="text-[10px] text-zinc-400">' + attendeeTxt + '</p>' +
+          var noteText = (m.story || '').trim() || (attendeeCount > 0 ? (attendeeCount + ' shared moment' + (attendeeCount === 1 ? '' : 's') + ' preserved.') : 'Curated community chapter.');
+          return '<div onclick="openCollectiveMemoryPage(\'' + jsAttr(m.id || '') + '\')" class="memory-item">' +
+            '<div class="font-mono-tag text-[9.5px] text-amber-400" style="margin-bottom:4px;">' + dateLabel + '</div>' +
+            '<div style="font-size:14px; font-weight:600; color:#f4f4f5; margin-bottom:3px;">' + escapeHtml(m.title) + '</div>' +
+            '<div style="font-size:12.5px; color:#a1a1aa;">' + escapeHtml(noteText) + '</div>' +
           '</div>';
         }).join('');
       } else {
@@ -3114,120 +3198,236 @@ function openCommunityMomentCapture(commId, commName) {
 window.openCommunityMomentCapture = openCommunityMomentCapture;
 
 
-async function openCreatorOperationsModal(commId) {
+// ===================================================================
+// OWNER & STEWARD STUDIO SHARED HELPERS + HUB OWNER ACTIONS
+// ===================================================================
+function _studioMonogramGlobal(name) {
+  var parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  var cleaned = String(name || '').replace(/[^A-Za-z0-9]/g, '');
+  return (cleaned.slice(0, 2) || 'KD').toUpperCase();
+}
+
+function _renderStudioRulesEditor(listId, rulesArr, onMutate) {
+  var listEl = document.getElementById(listId);
+  if (!listEl || typeof document.createElement !== 'function') return;
+  listEl.innerHTML = '';
+  if (!Array.isArray(rulesArr) || rulesArr.length === 0) {
+    listEl.innerHTML = '<div class="rule-editor-row"><span class="studio-empty-mono">No guiding rules added. Tap + Add Rule.</span></div>';
+    return;
+  }
+  rulesArr.forEach(function(ruleText, idx) {
+    var row = document.createElement('div');
+    row.className = 'rule-editor-row';
+    var idxSpan = document.createElement('span');
+    idxSpan.className = 'rule-idx';
+    idxSpan.textContent = String(idx + 1).padStart(2, '0');
+    var inp = document.createElement('input');
+    inp.type = 'text';
+    inp.maxLength = 160;
+    inp.value = String(ruleText || '');
+    inp.placeholder = 'Guiding rule...';
+    inp.addEventListener('input', function() {
+      rulesArr[idx] = inp.value;
+      if (typeof onMutate === 'function') onMutate();
+    });
+    var delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'rule-del';
+    delBtn.setAttribute('aria-label', 'Remove rule');
+    delBtn.textContent = '×';
+    delBtn.addEventListener('click', function() {
+      rulesArr.splice(idx, 1);
+      _renderStudioRulesEditor(listId, rulesArr, onMutate);
+      if (typeof onMutate === 'function') onMutate();
+    });
+    row.appendChild(idxSpan);
+    row.appendChild(inp);
+    row.appendChild(delBtn);
+    listEl.appendChild(row);
+  });
+}
+
+function toggleHubTagAreaInput() {
+  var row = document.getElementById('campusOwnerTagAreaRow');
+  if (!row) return;
+  var nextShow = (row.style.display === 'none' || !row.style.display);
+  row.style.display = nextShow ? 'flex' : 'none';
+  if (nextShow) {
+    var inp = document.getElementById('campusOwnerTagAreaInput');
+    if (inp) inp.focus();
+  }
+}
+window.toggleHubTagAreaInput = toggleHubTagAreaInput;
+
+async function saveHubTaggedArea() {
+  var commId = state.activeCommunityId || '';
+  var inp = document.getElementById('campusOwnerTagAreaInput');
+  var val = inp ? inp.value.trim() : '';
+  if (!commId) {
+    showToast('Open a community first');
+    return;
+  }
+  if (val.length < 2) {
+    showToast('Enter an area name (min 2 chars)');
+    return;
+  }
+  var btn = document.getElementById('campusOwnerTagAreaSaveBtn');
+  if (btn) btn.disabled = true;
+  var res = await apiRequest('/api/community/areas', {
+    method: 'POST',
+    body: JSON.stringify({ community_id: commId, name: val })
+  });
+  if (btn) btn.disabled = false;
+  if (res && res.success) {
+    if (inp) inp.value = '';
+    var row = document.getElementById('campusOwnerTagAreaRow');
+    if (row) row.style.display = 'none';
+    showToast('TAGGED ' + val.toUpperCase());
+    if (typeof openCampusPage === 'function') {
+      await openCampusPage(commId, 'pulse');
+    }
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to tag area');
+  }
+}
+window.saveHubTaggedArea = saveHubTaggedArea;
+
+async function archiveHubMomentByOwner(commId, momentId) {
+  if (!commId || !momentId) return;
+  if (typeof confirm === 'function' && !confirm('Archive this moment from the public community feed?')) return;
+  var res = await apiRequest('/api/community/moderation/action', {
+    method: 'POST',
+    body: JSON.stringify({
+      community_id: commId,
+      target_type: 'moment',
+      target_id: momentId,
+      action: 'hide'
+    })
+  });
+  if (res && res.success) {
+    showToast('MOMENT ARCHIVED');
+    if (typeof openCampusPage === 'function') {
+      await openCampusPage(commId, 'moments');
+    }
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to archive moment');
+  }
+}
+window.archiveHubMomentByOwner = archiveHubMomentByOwner;
+
+state.opsRules = [];
+state.opsPrimaryInviteUrl = '';
+
+function _syncOpsStewardSwitches(comm) {
+  var roomSw = document.getElementById('opsRoomEnabledSwitch');
+  var quietSw = document.getElementById('opsQuietModeSwitch');
+  var accText = document.getElementById('opsConsoleAccessText');
+  var visInput = document.getElementById('opsSettingVisibility');
+  var roomOn = (comm && comm.room_enabled !== undefined) ? Boolean(comm.room_enabled) : true;
+  var quietOn = Boolean(comm && comm.room_quiet_mode);
+  var isPriv = (String((comm && comm.visibility) || 'public').toLowerCase() === 'private');
+  state.opsRoomEnabled = roomOn;
+  state.opsQuietMode = quietOn;
+  if (roomSw && roomSw.classList) {
+    if (roomOn) roomSw.classList.add('on'); else roomSw.classList.remove('on');
+  }
+  if (quietSw && quietSw.classList) {
+    if (quietOn) quietSw.classList.add('on'); else quietSw.classList.remove('on');
+  }
+  if (accText) accText.textContent = isPriv ? 'Invite Link Only' : 'Open to Members';
+  if (visInput) visInput.value = isPriv ? 'private' : 'public';
+}
+
+async function openCreatorOperationsModal(commId, focusSection) {
   var modal = document.getElementById('creatorOperationsModal');
   if (modal) modal.style.display = 'flex';
 
   var targetId = commId || state.activeCommunityId || '';
   state.opsActiveCommunityId = targetId;
+  state.opsPrimaryInviteUrl = '';
 
   var scopedContainer = document.getElementById('opsScopedCommunityContainer');
   var scopedCard = document.getElementById('opsScopedCommunityCard');
   var titleEl = document.getElementById('opsModalTitle');
   var subheadEl = document.getElementById('opsModalSubhead');
   var commsListEl = document.getElementById('opsCommunitiesList');
+  var archiveBox = document.getElementById('opsArchiveConfirmBox');
+  if (archiveBox && archiveBox.classList) archiveBox.classList.remove('visible');
+  var closeInp = document.getElementById('opsCloseConfirm');
+  if (closeInp) closeInp.value = '';
 
   if (targetId) {
-    if (subheadEl) subheadEl.textContent = 'OWNER CONTROLS';
-    if (titleEl) titleEl.textContent = 'Community Controls';
+    if (subheadEl) subheadEl.textContent = 'STEWARDSHIP CONSOLE';
+    if (titleEl) titleEl.textContent = 'Stewardship Console';
     if (scopedContainer) scopedContainer.style.display = 'block';
-    if (typeof switchOpsTab === 'function') switchOpsTab('overview');
-    if (scopedCard) {
-      scopedCard.innerHTML = '<div class="text-xs text-zinc-400 font-mono-tag p-2">Loading owner controls...</div>';
-    }
 
     var scopedRes = await apiRequest('/api/community/manage?community_id=' + encodeURIComponent(targetId));
     if (scopedRes && scopedRes.success && scopedRes.community) {
       var comm = scopedRes.community;
-      if (titleEl) titleEl.textContent = comm.name || 'Community Controls';
+      state.opsActiveCommunityId = comm.id || targetId;
+      state.opsActiveCommunityName = comm.name || '';
+      if (titleEl) titleEl.textContent = (comm.name || 'Space') + ' · Stewardship';
 
-      // Prepopulate Settings inputs
       var nameEl = document.getElementById('opsSettingName');
+      var cityEl = document.getElementById('opsSettingCity');
       var descEl = document.getElementById('opsSettingDesc');
       var iconEl = document.getElementById('opsSettingIcon');
-      var visEl = document.getElementById('opsSettingVisibility');
+      var pinnedEl = document.getElementById('opsPinnedNoticeInput');
       if (nameEl) nameEl.value = comm.name || '';
+      if (cityEl) cityEl.value = comm.city || '';
       if (descEl) descEl.value = comm.description || '';
       if (iconEl) iconEl.value = comm.icon || '📍';
-      if (visEl) visEl.value = (comm.visibility || 'public').toLowerCase();
+      if (pinnedEl) pinnedEl.value = comm.room_pinned_notice || '';
+      if (closeInp) closeInp.placeholder = comm.name || 'Exact Community Name';
 
-      // Populate Overview card with real DB metrics
-      if (scopedCard) {
-        var modsHtml = (comm.moderators && comm.moderators.length > 0)
-          ? comm.moderators.map(function(m) {
-              return '<span class="px-2 py-0.5 rounded bg-zinc-800 text-amber-400 text-[10px] font-mono-tag">@' + escapeHtml(m.handle || 'mod') + '</span>';
-            }).join(' ')
-          : '<span class="text-zinc-500 text-[10px] font-mono-tag">No active moderators</span>';
+      _syncOpsStewardSwitches(comm);
+      state.opsRules = Array.isArray(comm.rules) ? comm.rules.slice() : [];
+      _renderStudioRulesEditor('consoleRulesList', state.opsRules);
 
-        scopedCard.innerHTML =
-          '<div class="flex items-center justify-between pb-2 border-b border-white/[.04]">' +
-            '<div class="flex items-center gap-2">' +
-              '<span class="text-lg">' + (comm.icon || '📍') + '</span>' +
-              '<div>' +
-                '<span class="text-white font-bold text-xs block">' + escapeHtml(comm.name) + '</span>' +
-                '<span class="text-[9px] font-mono-tag text-zinc-500 uppercase">' + escapeHtml(comm.type || 'COMMUNITY') + ' · ' + escapeHtml(comm.visibility || 'PUBLIC') + '</span>' +
-              '</div>' +
-            '</div>' +
-            '<span class="text-[9px] font-mono-tag text-amber-400 font-bold uppercase px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30">OWNER</span>' +
-          '</div>' +
-          '<div class="grid grid-cols-2 gap-2 pt-1 text-[11px] font-mono-tag">' +
-            '<div class="bg-zinc-950 p-2 rounded-xl border border-white/[.04]">' +
-              '<span class="text-zinc-500 block text-[9px] uppercase">Active Members</span>' +
-              '<span class="text-white font-bold text-xs">' + (comm.members_count || 0) + '</span>' +
-            '</div>' +
-            '<div class="bg-zinc-950 p-2 rounded-xl border border-white/[.04]">' +
-              '<span class="text-zinc-500 block text-[9px] uppercase">Pending Reports</span>' +
-              '<span class="' + (comm.pending_reports_count > 0 ? 'text-amber-400' : 'text-zinc-400') + ' font-bold text-xs">' + (comm.pending_reports_count || 0) + '</span>' +
-            '</div>' +
-            '<div class="bg-zinc-950 p-2 rounded-xl border border-white/[.04]">' +
-              '<span class="text-zinc-500 block text-[9px] uppercase">Join Requests</span>' +
-              '<span class="' + (comm.pending_join_requests_count > 0 ? 'text-amber-400' : 'text-zinc-400') + ' font-bold text-xs">' + (comm.pending_join_requests_count || 0) + '</span>' +
-            '</div>' +
-            '<div class="bg-zinc-950 p-2 rounded-xl border border-white/[.04]">' +
-              '<span class="text-zinc-500 block text-[9px] uppercase">Recent Moments (7d)</span>' +
-              '<span class="text-white font-bold text-xs">' + (comm.recent_moments_count || 0) + '</span>' +
-            '</div>' +
-          '</div>' +
-          '<div class="pt-1.5 space-y-1">' +
-            '<span class="text-[9px] font-mono-tag text-zinc-500 uppercase block font-bold">Appointed Moderators</span>' +
-            '<div class="flex flex-wrap gap-1">' + modsHtml + '</div>' +
-          '</div>';
+      var invTextEl = document.getElementById('opsInviteLinkText');
+      if (invTextEl) invTextEl.textContent = 'Checking active invite link...';
+
+      await Promise.all([
+        loadOpsReports(comm.id),
+        loadOpsMembers(comm.id),
+        loadOpsJoinRequests(comm.id),
+        loadOpsInvites(comm.id)
+      ]);
+      if (focusSection === 'reports') {
+        var repSec = document.getElementById('opsReportsSection');
+        if (repSec && typeof repSec.scrollIntoView === 'function') {
+          repSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
       }
-
-      // Load members, join requests, and invites lists
-      loadOpsMembers(targetId);
-      loadOpsJoinRequests(targetId);
-      loadOpsInvites(targetId);
-    } else {
-      if (scopedCard) {
-        scopedCard.innerHTML = '<div class="text-xs text-rose-400 font-mono-tag p-2">' + (scopedRes ? escapeHtml(scopedRes.error || 'Failed to load community details') : 'Failed to load community details') + '</div>';
-      }
+    } else if (scopedCard) {
+      scopedCard.style.display = 'block';
+      scopedCard.innerHTML = '<div class="studio-empty-mono" style="color:#ef4444;">' + (scopedRes ? escapeHtml(scopedRes.error || 'Failed to load community details') : 'Failed to load community details') + '</div>';
     }
   } else {
+    if (titleEl) titleEl.textContent = 'Stewardship Console';
     if (scopedContainer) scopedContainer.style.display = 'none';
   }
 
-  // Also load list of all managed communities
   var res = await apiRequest('/api/community/manage');
-  if (res && res.success && res.operations) {
-    var op = res.operations;
-    if (commsListEl) {
-      if (Array.isArray(op.communities) && op.communities.length > 0) {
-        commsListEl.innerHTML = op.communities.map(function(c) {
-          return '<div class="p-2.5 rounded-xl bg-zinc-900 border border-white/[.04] flex items-center justify-between text-xs">' +
-            '<div class="flex items-center gap-2">' +
-              '<span class="text-sm">' + (c.icon || '📍') + '</span>' +
-              '<div>' +
-                '<span class="text-white font-bold block">' + escapeHtml(c.name) + '</span>' +
-                '<span class="text-[9px] font-mono-tag text-zinc-500">' + escapeHtml(c.city || 'Campus') + '</span>' +
-              '</div>' +
+  if (res && res.success && res.operations && commsListEl) {
+    var spaces = res.operations.communities || [];
+    if (spaces.length > 0) {
+      commsListEl.innerHTML = spaces.map(function(c) {
+        var isCurrent = String(c.id || '') === String(state.opsActiveCommunityId || '');
+        return '<div class="studio-managed-row" onclick="openCreatorOperationsModal(\'' + jsAttr(c.id) + '\')">' +
+          '<div class="roster-left">' +
+            '<span class="monogram" style="width:28px;height:28px;font-size:10px;border-color:' + (isCurrent ? 'rgba(245,158,11,0.5)' : 'rgba(255,255,255,0.1)') + ';">' + escapeHtml(_studioMonogramGlobal(c.name)) + '</span>' +
+            '<div class="min-w-0">' +
+              '<div class="roster-name">' + escapeHtml(c.name) + '</div>' +
+              '<div class="roster-meta">' + escapeHtml(c.city || 'Community') + ' · ' + escapeHtml((c.user_role || 'owner').toUpperCase()) + '</div>' +
             '</div>' +
-            '<span class="text-[9px] font-mono-tag text-amber-400 font-bold uppercase px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30">' + escapeHtml(c.user_role || 'ADMIN') + '</span>' +
-          '</div>';
-        }).join('');
-      } else {
-        commsListEl.innerHTML = '<div class="p-2.5 rounded-xl bg-zinc-900 text-xs text-zinc-500 font-mono-tag">No managed communities yet.</div>';
-      }
+          '</div>' +
+          '<span class="hairline-btn" style="height:24px;font-size:9px;' + (isCurrent ? 'border-color:#f59e0b;color:#f59e0b;' : '') + '">' + (isCurrent ? 'ACTIVE' : 'OPEN') + '</span>' +
+        '</div>';
+      }).join('');
+    } else {
+      commsListEl.innerHTML = '<div class="studio-empty-mono">No managed communities yet. Tap + New to create one.</div>';
     }
   }
 }
@@ -3240,47 +3440,194 @@ function closeCreatorOperationsModal() {
 }
 window.closeCreatorOperationsModal = closeCreatorOperationsModal;
 
-function switchOpsTab(tabName) {
-  var tabs = ['overview', 'settings', 'members', 'ownership'];
-  tabs.forEach(function(t) {
-    var btn = document.getElementById('opsTabBtn' + t.charAt(0).toUpperCase() + t.slice(1));
-    var panel = document.getElementById('opsTabPanel' + t.charAt(0).toUpperCase() + t.slice(1));
-    if (btn) {
-      if (t === tabName) {
-        btn.className = 'flex-1 py-1.5 rounded-xl font-bold uppercase text-center bg-amber-500 text-black shadow transition-all cursor-pointer';
-      } else {
-        btn.className = 'flex-1 py-1.5 rounded-xl font-bold uppercase text-center text-zinc-400 hover:text-white transition-all cursor-pointer';
-      }
-    }
-    if (panel) {
-      panel.style.display = (t === tabName) ? 'block' : 'none';
-    }
-  });
-}
-window.switchOpsTab = switchOpsTab;
-
-function switchOpsMemberSubtab(subtab) {
-  var listPanel = document.getElementById('opsMembersListContainer');
-  var reqsPanel = document.getElementById('opsJoinReqsListContainer');
-  var invitesPanel = document.getElementById('opsInvitesListContainer');
-  var listBtn = document.getElementById('opsMemberSubtabList');
-  var reqsBtn = document.getElementById('opsMemberSubtabReqs');
-  var invitesBtn = document.getElementById('opsMemberSubtabInvites');
-
-  if (listPanel) listPanel.style.display = (subtab === 'list') ? 'block' : 'none';
-  if (reqsPanel) reqsPanel.style.display = (subtab === 'reqs') ? 'block' : 'none';
-  if (invitesPanel) invitesPanel.style.display = (subtab === 'invites') ? 'block' : 'none';
-
-  if (listBtn) listBtn.className = (subtab === 'list') ? 'px-2 py-0.5 rounded bg-zinc-800 text-amber-400 font-bold cursor-pointer' : 'px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 font-bold hover:text-white cursor-pointer';
-  if (reqsBtn) reqsBtn.className = (subtab === 'reqs') ? 'px-2 py-0.5 rounded bg-zinc-800 text-amber-400 font-bold cursor-pointer' : 'px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 font-bold hover:text-white cursor-pointer';
-  if (invitesBtn) invitesBtn.className = (subtab === 'invites') ? 'px-2 py-0.5 rounded bg-zinc-800 text-amber-400 font-bold cursor-pointer' : 'px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 font-bold hover:text-white cursor-pointer';
-
+async function toggleOpsRoomEnabled() {
   var commId = state.opsActiveCommunityId || state.activeCommunityId;
-  if (subtab === 'invites' && commId) {
-    loadOpsInvites(commId);
+  if (!commId) return;
+  var nextVal = !Boolean(state.opsRoomEnabled);
+  var res = await apiRequest('/api/community/settings', {
+    method: 'POST',
+    body: JSON.stringify({ community_id: commId, room_enabled: nextVal })
+  });
+  if (res && res.success && res.community) {
+    _syncOpsStewardSwitches(res.community);
+    showToast(nextVal ? 'ROOM ENABLED' : 'ROOM HIDDEN');
+    if (state.activeCommunityId === commId && typeof openCampusPage === 'function' && state.activeScreen === 'campus-page') {
+      openCampusPage(commId);
+    }
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to update room visibility');
   }
 }
-window.switchOpsMemberSubtab = switchOpsMemberSubtab;
+window.toggleOpsRoomEnabled = toggleOpsRoomEnabled;
+
+async function toggleOpsQuietMode() {
+  var commId = state.opsActiveCommunityId || state.activeCommunityId;
+  if (!commId) return;
+  var nextVal = !Boolean(state.opsQuietMode);
+  var res = await apiRequest('/api/community/settings', {
+    method: 'POST',
+    body: JSON.stringify({ community_id: commId, room_quiet_mode: nextVal })
+  });
+  if (res && res.success && res.community) {
+    _syncOpsStewardSwitches(res.community);
+    showToast(nextVal ? 'QUIET MODE ON · ROOM PAUSED' : 'ROOM REOPENED');
+    if (typeof window._pollCommunityRoomTick === 'function' && state.activeScreen === 'community-room') {
+      window._pollCommunityRoomTick();
+    }
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to update Quiet Mode');
+  }
+}
+window.toggleOpsQuietMode = toggleOpsQuietMode;
+
+async function updateOpsPinnedNotice() {
+  var commId = state.opsActiveCommunityId || state.activeCommunityId;
+  if (!commId) return;
+  var inp = document.getElementById('opsPinnedNoticeInput');
+  var val = inp ? inp.value.trim() : '';
+  var res = await apiRequest('/api/community/settings', {
+    method: 'POST',
+    body: JSON.stringify({ community_id: commId, room_pinned_notice: val })
+  });
+  if (res && res.success) {
+    showToast(val ? 'PINNED NOTICE UPDATED' : 'NOTICE CLEARED');
+    if (typeof window._pollCommunityRoomTick === 'function' && state.activeScreen === 'community-room') {
+      window._pollCommunityRoomTick();
+    }
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to update notice');
+  }
+}
+window.updateOpsPinnedNotice = updateOpsPinnedNotice;
+
+async function toggleOpsAccessMode() {
+  var commId = state.opsActiveCommunityId || state.activeCommunityId;
+  if (!commId) return;
+  var visEl = document.getElementById('opsSettingVisibility');
+  var curr = visEl ? String(visEl.value || 'public').toLowerCase() : 'public';
+  var nextVis = (curr === 'private') ? 'public' : 'private';
+  var res = await apiRequest('/api/community/settings', {
+    method: 'POST',
+    body: JSON.stringify({ community_id: commId, visibility: nextVis })
+  });
+  if (res && res.success && res.community) {
+    _syncOpsStewardSwitches(res.community);
+    showToast('ACCESS: ' + (nextVis === 'private' ? 'INVITE LINK ONLY' : 'OPEN TO MEMBERS'));
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to toggle access');
+  }
+}
+window.toggleOpsAccessMode = toggleOpsAccessMode;
+
+async function copyOpsPrimaryInviteLink() {
+  var commId = state.opsActiveCommunityId || state.activeCommunityId;
+  if (!commId) return;
+  if (!state.opsPrimaryInviteUrl) {
+    var created = await apiRequest('/api/invite/create', {
+      method: 'POST',
+      body: JSON.stringify({ community_id: commId, max_uses: 10, expires_in_days: 7 })
+    });
+    if (created && created.success && created.invite_code) {
+      state.opsPrimaryInviteUrl = created.full_invite_url || (window.location.origin + '/invite/' + created.invite_code);
+      var txtEl = document.getElementById('opsInviteLinkText');
+      if (txtEl) txtEl.textContent = state.opsPrimaryInviteUrl.replace(/^https?:\/\//i, '');
+      await loadOpsInvites(commId);
+    } else {
+      showToast((created && created.error) ? created.error : 'Failed to create invite link');
+      return;
+    }
+  }
+  copyInviteUrlText(state.opsPrimaryInviteUrl);
+}
+window.copyOpsPrimaryInviteLink = copyOpsPrimaryInviteLink;
+
+function addConsoleRule() {
+  if (!Array.isArray(state.opsRules)) state.opsRules = [];
+  state.opsRules.push('Be present and respectful.');
+  _renderStudioRulesEditor('consoleRulesList', state.opsRules);
+}
+window.addConsoleRule = addConsoleRule;
+
+async function saveConsoleRules() {
+  var commId = state.opsActiveCommunityId || state.activeCommunityId;
+  if (!commId) return;
+  var btn = document.getElementById('opsSaveRulesBtn');
+  if (btn) btn.disabled = true;
+  var cleanRules = (state.opsRules || []).map(function(r) { return String(r || '').trim(); }).filter(Boolean);
+  var res = await apiRequest('/api/community/settings', {
+    method: 'POST',
+    body: JSON.stringify({ community_id: commId, rules: cleanRules })
+  });
+  if (btn) btn.disabled = false;
+  if (res && res.success) {
+    state.opsRules = cleanRules;
+    _renderStudioRulesEditor('consoleRulesList', state.opsRules);
+    showToast('COMMUNITY RULES SAVED');
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to save rules');
+  }
+}
+window.saveConsoleRules = saveConsoleRules;
+
+async function loadOpsReports(commId) {
+  var box = document.getElementById('opsReportsBox');
+  if (!box) return;
+  box.innerHTML = '<div class="studio-empty-mono">Checking reports...</div>';
+  var res = await apiRequest('/api/community/moderation/reports?community_id=' + encodeURIComponent(commId) + '&status=pending');
+  if (!res || !res.success || !Array.isArray(res.reports)) {
+    box.innerHTML = '<div class="studio-empty-mono">' + escapeHtml((res && res.error) || 'All clear. No notes awaiting review.') + '</div>';
+    return;
+  }
+  if (res.reports.length === 0) {
+    box.innerHTML = '<div class="studio-empty-mono">All clear. No notes awaiting review.</div>';
+    return;
+  }
+  box.innerHTML = res.reports.map(function(r) {
+    var who = r.target_author_name || (r.target_author_handle ? '@' + r.target_author_handle : (r.reporter_handle ? 'Flagged by @' + r.reporter_handle : 'Member'));
+    var preview = r.target_preview || r.details || r.reason || 'Flagged entry';
+    var isRemovable = (r.target_type === 'room_message' || r.target_type === 'moment');
+    return '<div class="studio-report-item">' +
+      '<div class="mono" style="font-size:10px;color:#f59e0b;margin-bottom:4px;letter-spacing:0.06em;">FLAGGED ' + escapeHtml(String(r.target_type || 'NOTE').replace('_', ' ').toUpperCase()) + ' · ' + escapeHtml(String(who).toUpperCase()) + '</div>' +
+      '<p style="font-size:13px;color:#e4e4e7;margin-bottom:10px;">"' + escapeHtml(preview) + '"</p>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+        '<button class="hairline-btn" type="button" onclick="resolveConsoleReport(\'' + jsAttr(r.id) + '\', \'dismiss\', \'' + jsAttr(r.target_type) + '\', \'' + jsAttr(r.target_id) + '\')">KEEP NOTE</button>' +
+        (isRemovable ? '<button class="hairline-btn danger" type="button" onclick="resolveConsoleReport(\'' + jsAttr(r.id) + '\', \'remove\', \'' + jsAttr(r.target_type) + '\', \'' + jsAttr(r.target_id) + '\')">REMOVE NOTE</button>' : '') +
+      '</div>' +
+    '</div>';
+  }).join('');
+}
+window.loadOpsReports = loadOpsReports;
+
+async function resolveConsoleReport(reportId, action, targetType, targetId) {
+  var commId = state.opsActiveCommunityId || state.activeCommunityId;
+  if (!commId) return;
+  var res = await apiRequest('/api/community/moderation/action', {
+    method: 'POST',
+    body: JSON.stringify({
+      community_id: commId,
+      report_id: reportId,
+      action: action,
+      target_type: targetType,
+      target_id: targetId
+    })
+  });
+  if (res && res.success) {
+    showToast(action === 'remove' ? 'NOTE REMOVED' : 'FLAG DISMISSED');
+    await loadOpsReports(commId);
+    if (state.activeCommunityId === commId && typeof openCampusPage === 'function' && state.activeScreen === 'campus-page') {
+      openCampusPage(commId);
+    }
+  } else {
+    showToast((res && res.error) ? res.error : 'Moderation update failed');
+  }
+}
+window.resolveConsoleReport = resolveConsoleReport;
+
+function toggleOpsArchiveConfirm() {
+  var box = document.getElementById('opsArchiveConfirmBox');
+  if (box && box.classList) box.classList.toggle('visible');
+}
+window.toggleOpsArchiveConfirm = toggleOpsArchiveConfirm;
 
 async function submitCommunitySettings() {
   var commId = state.opsActiveCommunityId || state.activeCommunityId;
@@ -3289,6 +3636,7 @@ async function submitCommunitySettings() {
     return;
   }
   var nameEl = document.getElementById('opsSettingName');
+  var cityEl = document.getElementById('opsSettingCity');
   var descEl = document.getElementById('opsSettingDesc');
   var iconEl = document.getElementById('opsSettingIcon');
   var visEl = document.getElementById('opsSettingVisibility');
@@ -3297,6 +3645,7 @@ async function submitCommunitySettings() {
   var payload = {
     community_id: commId,
     name: nameEl ? nameEl.value.trim() : '',
+    city: cityEl ? cityEl.value.trim() : '',
     description: descEl ? descEl.value.trim() : '',
     icon: iconEl ? iconEl.value.trim() : '📍',
     visibility: visEl ? visEl.value : 'public'
@@ -3307,16 +3656,17 @@ async function submitCommunitySettings() {
     return;
   }
 
-  if (btn) { btn.disabled = true; btn.textContent = 'Saving...'; }
+  if (btn) { btn.disabled = true; btn.textContent = 'SAVING...'; }
   var res = await apiRequest('/api/community/settings', {
     method: 'POST',
     body: JSON.stringify(payload)
   });
-  if (btn) { btn.disabled = false; btn.textContent = 'Save Settings'; }
+  if (btn) { btn.disabled = false; btn.textContent = 'SAVE IDENTITY'; }
 
   if (res && res.success) {
-    showToast('Settings updated ✓');
-    if (typeof openCampusPage === 'function') {
+    state.opsActiveCommunityName = payload.name;
+    showToast('IDENTITY UPDATED');
+    if (typeof openCampusPage === 'function' && state.activeCommunityId === commId) {
       await openCampusPage(commId);
     }
   } else {
@@ -3328,79 +3678,114 @@ window.submitCommunitySettings = submitCommunitySettings;
 async function loadOpsMembers(commId) {
   var container = document.getElementById('opsMembersListContainer');
   if (!container) return;
-  container.innerHTML = '<div class="p-3 text-center text-zinc-500 text-[10px]">Loading members...</div>';
-  var res = await apiRequest('/api/community/members?community_id=' + encodeURIComponent(commId));
+  container.innerHTML = '<div class="studio-empty-mono">Loading roster...</div>';
+  var res = await apiRequest('/api/community/members?community_id=' + encodeURIComponent(commId) + '&include_removed=1');
   if (res && res.success && Array.isArray(res.members)) {
-    if (res.members.length === 0) {
-      container.innerHTML = '<div class="p-3 text-center text-zinc-500 text-[10px]">No members found.</div>';
+    var currentUserId = state.currentUser ? state.currentUser.id : '';
+    var removedList = Array.isArray(res.removed_members) ? res.removed_members : [];
+    if (res.members.length === 0 && removedList.length === 0) {
+      container.innerHTML = '<div class="studio-empty-mono">No members found.</div>';
       return;
     }
-    var currentUserId = state.currentUser ? state.currentUser.id : '';
-    container.innerHTML = res.members.map(function(m) {
+    var html = res.members.map(function(m) {
       var isSelf = (m.user_id === currentUserId);
       var isOwner = (m.role === 'owner' || m.role === 'creator');
       var isMod = (m.role === 'moderator');
-      var roleBadge = isOwner ? '<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[8px] font-bold">OWNER</span>'
-        : (isMod ? '<span class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-400 text-[8px] font-bold">MOD</span>'
-        : '<span class="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[8px]">MEMBER</span>');
+      var displayName = m.name || ('@' + (m.handle || 'user'));
+      var initials = _studioMonogramGlobal(displayName || m.handle);
+      var joinedStr = m.joined_at ? String(m.joined_at).slice(0, 10).toUpperCase() : 'ACTIVE';
+      var roleTag = isOwner ? 'OWNER' : (isMod ? 'MOD' : 'MEMBER');
 
       var actionsHtml = '';
       if (!isSelf && !isOwner) {
         var modToggleBtn = isMod
-          ? '<button onclick="toggleCommunityMemberRole(\'' + jsAttr(m.user_id) + '\', \'member\')" class="px-1.5 py-1 rounded bg-zinc-800 text-zinc-300 hover:text-white text-[9px] cursor-pointer">Demote</button>'
-          : '<button onclick="toggleCommunityMemberRole(\'' + jsAttr(m.user_id) + '\', \'moderator\')" class="px-1.5 py-1 rounded bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 text-[9px] cursor-pointer">Promote Mod</button>';
-        var removeBtn = '<button onclick="removeCommunityMember(\'' + jsAttr(m.user_id) + '\', \'' + jsAttr(m.handle || 'member') + '\')" class="px-1.5 py-1 rounded bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 text-[9px] cursor-pointer">Remove</button>';
-        actionsHtml = '<div class="flex items-center gap-1">' + modToggleBtn + removeBtn + '</div>';
+          ? '<button type="button" onclick="toggleCommunityMemberRole(\'' + jsAttr(m.user_id) + '\', \'member\')" class="hairline-btn" style="height:26px;font-size:9px;">DEMOTE</button>'
+          : '<button type="button" onclick="toggleCommunityMemberRole(\'' + jsAttr(m.user_id) + '\', \'moderator\')" class="hairline-btn" style="height:26px;font-size:9px;color:#f59e0b;border-color:rgba(245,158,11,0.38);">MOD</button>';
+        var removeBtn = '<button type="button" onclick="removeCommunityMember(\'' + jsAttr(m.user_id) + '\', \'' + jsAttr(m.handle || m.name || 'member') + '\')" class="hairline-btn danger" style="height:26px;font-size:9px;">REMOVE</button>';
+        actionsHtml = '<div style="display:flex;gap:6px;flex-shrink:0;">' + modToggleBtn + removeBtn + '</div>';
       }
 
-      return '<div class="p-2 rounded-xl bg-zinc-900 border border-white/[.04] flex items-center justify-between text-xs">' +
-        '<div class="flex items-center gap-2 min-w-0">' +
-          '<div class="w-6 h-6 rounded-full bg-zinc-800 flex items-center justify-center text-[10px] text-zinc-300 font-bold shrink-0">' + escapeHtml(m.avatar_letter || (m.handle ? m.handle[0].toUpperCase() : 'U')) + '</div>' +
-          '<div class="min-w-0 truncate">' +
-            '<div class="flex items-center gap-1.5">' +
-              '<span class="text-white font-bold text-[11px] truncate">@' + escapeHtml(m.handle || 'user') + '</span>' +
-              roleBadge +
-            '</div>' +
+      return '<div class="roster-row">' +
+        '<div class="roster-left">' +
+          '<span class="monogram" style="width:28px;height:28px;font-size:10px;">' + escapeHtml(initials) + '</span>' +
+          '<div class="min-w-0">' +
+            '<div class="roster-name">' + escapeHtml(displayName) + '</div>' +
+            '<div class="roster-meta">@' + escapeHtml(m.handle || 'user') + ' · ' + roleTag + ' · ' + escapeHtml(joinedStr) + '</div>' +
           '</div>' +
         '</div>' +
         actionsHtml +
       '</div>';
     }).join('');
+
+    if (removedList.length > 0) {
+      html += '<div class="mono" style="font-size:9.5px;color:#71717a;margin-top:14px;margin-bottom:6px;letter-spacing:0.08em;">REMOVED MEMBERS</div>';
+      html += removedList.map(function(rm) {
+        var rName = rm.name || ('@' + (rm.handle || 'user'));
+        return '<div class="roster-row">' +
+          '<div class="roster-left">' +
+            '<span class="monogram" style="width:28px;height:28px;font-size:10px;opacity:0.5;">' + escapeHtml(_studioMonogramGlobal(rName || rm.handle)) + '</span>' +
+            '<div class="min-w-0">' +
+              '<div class="roster-name" style="color:#71717a;">' + escapeHtml(rName) + '</div>' +
+              '<div class="roster-meta">@' + escapeHtml(rm.handle || 'user') + '</div>' +
+            '</div>' +
+          '</div>' +
+          '<button type="button" class="hairline-btn" style="height:26px;font-size:9px;" onclick="restoreCommunityMember(\'' + jsAttr(rm.user_id) + '\', \'' + jsAttr(rName) + '\')">RESTORE</button>' +
+        '</div>';
+      }).join('');
+    }
+    container.innerHTML = html;
   } else {
-    container.innerHTML = '<div class="p-3 text-center text-rose-400 text-[10px]">' + (res && res.error ? escapeHtml(res.error) : 'Failed to load members') + '</div>';
+    container.innerHTML = '<div class="studio-empty-mono" style="color:#ef4444;">' + (res && res.error ? escapeHtml(res.error) : 'Failed to load members') + '</div>';
   }
 }
 window.loadOpsMembers = loadOpsMembers;
 
+async function restoreCommunityMember(userId, displayName) {
+  var commId = state.opsActiveCommunityId || state.activeCommunityId;
+  if (!commId || !userId) return;
+  var res = await apiRequest('/api/community/members/restore', {
+    method: 'POST',
+    body: JSON.stringify({ community_id: commId, target_user_id: userId })
+  });
+  if (res && res.success) {
+    showToast('RESTORED ' + String(displayName || 'MEMBER').toUpperCase());
+    await loadOpsMembers(commId);
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to restore member');
+  }
+}
+window.restoreCommunityMember = restoreCommunityMember;
+
 async function loadOpsJoinRequests(commId) {
   var container = document.getElementById('opsJoinReqsListContainer');
+  var wrap = document.getElementById('opsJoinRequestsCounterWrap');
   var badge = document.getElementById('opsJoinReqsBadge');
   if (!container) return;
   var res = await apiRequest('/api/community/join-requests?community_id=' + encodeURIComponent(commId));
-  if (res && res.success && Array.isArray(res.requests)) {
+  if (res && res.success && Array.isArray(res.requests) && res.requests.length > 0) {
     if (badge) badge.textContent = res.requests.length;
-    if (res.requests.length === 0) {
-      container.innerHTML = '<div class="p-3 text-center text-zinc-500 text-[10px]">No pending join requests.</div>';
-      return;
-    }
+    if (wrap) wrap.style.display = 'inline';
+    container.style.display = 'block';
     container.innerHTML = res.requests.map(function(r) {
-      return '<div class="p-2 rounded-xl bg-zinc-900 border border-white/[.04] flex items-center justify-between text-xs">' +
-        '<div class="flex items-center gap-2 min-w-0">' +
-          '<div class="w-6 h-6 rounded-full bg-zinc-800 flex items-center justify-center text-[10px] text-zinc-300 font-bold shrink-0">' + escapeHtml(r.avatar_letter || (r.handle ? r.handle[0].toUpperCase() : 'U')) + '</div>' +
-          '<div class="min-w-0 truncate">' +
-            '<span class="text-white font-bold text-[11px] truncate block">@' + escapeHtml(r.handle || 'user') + '</span>' +
-            '<span class="text-[8px] text-zinc-500 font-mono-tag">Requested join</span>' +
+      return '<div class="roster-row">' +
+        '<div class="roster-left">' +
+          '<span class="monogram" style="width:28px;height:28px;font-size:10px;">' + escapeHtml(_studioMonogramGlobal(r.name || r.handle)) + '</span>' +
+          '<div class="min-w-0">' +
+            '<div class="roster-name">@' + escapeHtml(r.handle || 'user') + '</div>' +
+            '<div class="roster-meta">REQUESTED TO JOIN</div>' +
           '</div>' +
         '</div>' +
-        '<div class="flex items-center gap-1">' +
-          '<button onclick="reviewCommunityJoinRequest(\'' + jsAttr(r.id) + '\', \'approve\')" class="px-2 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/20 text-[9px] font-bold cursor-pointer">Approve</button>' +
-          '<button onclick="reviewCommunityJoinRequest(\'' + jsAttr(r.id) + '\', \'reject\')" class="px-2 py-1 rounded bg-rose-500/10 border border-rose-500/30 text-rose-400 hover:bg-rose-500/20 text-[9px] font-bold cursor-pointer">Reject</button>' +
+        '<div style="display:flex;gap:6px;">' +
+          '<button type="button" onclick="reviewCommunityJoinRequest(\'' + jsAttr(r.id) + '\', \'approve\')" class="hairline-btn amber" style="height:26px;font-size:9px;">APPROVE</button>' +
+          '<button type="button" onclick="reviewCommunityJoinRequest(\'' + jsAttr(r.id) + '\', \'reject\')" class="hairline-btn danger" style="height:26px;font-size:9px;">REJECT</button>' +
         '</div>' +
       '</div>';
     }).join('');
   } else {
     if (badge) badge.textContent = '0';
-    container.innerHTML = '<div class="p-3 text-center text-zinc-500 text-[10px]">No pending requests.</div>';
+    if (wrap) wrap.style.display = 'none';
+    container.style.display = 'none';
+    container.innerHTML = '';
   }
 }
 window.loadOpsJoinRequests = loadOpsJoinRequests;
@@ -3413,7 +3798,7 @@ async function toggleCommunityMemberRole(userId, newRole) {
     body: JSON.stringify({ community_id: commId, target_user_id: userId, role: newRole })
   });
   if (res && res.success) {
-    showToast('Role updated to ' + newRole + ' ✓');
+    showToast('Role updated to ' + newRole);
     await loadOpsMembers(commId);
   } else {
     showToast(res && res.error ? res.error : 'Failed to update role');
@@ -3424,13 +3809,13 @@ window.toggleCommunityMemberRole = toggleCommunityMemberRole;
 async function removeCommunityMember(userId, handle) {
   var commId = state.opsActiveCommunityId || state.activeCommunityId;
   if (!commId || !userId) return;
-  if (!confirm('Are you sure you want to remove @' + handle + ' from this community?')) return;
+  if (typeof confirm === 'function' && !confirm('Remove @' + handle + ' from this community?')) return;
   var res = await apiRequest('/api/community/members/remove', {
     method: 'POST',
-    body: JSON.stringify({ community_id: commId, target_user_id: userId, reason: 'Removed by moderator/owner' })
+    body: JSON.stringify({ community_id: commId, target_user_id: userId, reason: 'Removed by steward' })
   });
   if (res && res.success) {
-    showToast('Member removed ✓');
+    showToast('MEMBER REMOVED');
     await loadOpsMembers(commId);
   } else {
     showToast(res && res.error ? res.error : 'Failed to remove member');
@@ -3446,7 +3831,7 @@ async function reviewCommunityJoinRequest(reqId, action) {
     body: JSON.stringify({ community_id: commId, request_id: reqId, action: action })
   });
   if (res && res.success) {
-    showToast('Request ' + action + 'd ✓');
+    showToast('Request ' + action + 'd');
     await loadOpsJoinRequests(commId);
     await loadOpsMembers(commId);
   } else {
@@ -3458,53 +3843,45 @@ window.reviewCommunityJoinRequest = reviewCommunityJoinRequest;
 async function loadOpsInvites(commId) {
   var container = document.getElementById('opsInvitesItemsContainer');
   var badge = document.getElementById('opsInvitesBadge');
-  if (!container) return;
+  var primaryLinkEl = document.getElementById('opsInviteLinkText');
   var res = await apiRequest('/api/community/invites?community_id=' + encodeURIComponent(commId));
   if (res && res.success && Array.isArray(res.invites)) {
-    var activeCount = res.invites.filter(function(i) { return i.status === 'active'; }).length;
-    if (badge) badge.textContent = activeCount;
+    var activeInvites = res.invites.filter(function(i) { return i.status === 'active'; });
+    if (badge) badge.textContent = activeInvites.length;
+    if (activeInvites.length > 0) {
+      var firstUrl = activeInvites[0].full_invite_url || (window.location.origin + '/invite/' + activeInvites[0].invite_code);
+      state.opsPrimaryInviteUrl = firstUrl;
+      if (primaryLinkEl) primaryLinkEl.textContent = firstUrl.replace(/^https?:\/\//i, '');
+    } else {
+      state.opsPrimaryInviteUrl = '';
+      if (primaryLinkEl) primaryLinkEl.textContent = 'Tap COPY to generate active invite link';
+    }
+    if (!container) return;
     if (res.invites.length === 0) {
-      container.innerHTML = '<div class="p-3 text-center text-zinc-500 text-[10px]">No invitations created yet.</div>';
+      container.innerHTML = '<div class="studio-empty-mono">No invitations created yet.</div>';
       return;
     }
     container.innerHTML = res.invites.map(function(inv) {
-      var statusColor = (inv.status === 'active') ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400' :
-                        (inv.status === 'revoked') ? 'bg-rose-500/10 border-rose-500/30 text-rose-400' :
-                        (inv.status === 'exhausted') ? 'bg-amber-500/10 border-amber-500/30 text-amber-400' :
-                        'bg-zinc-800 text-zinc-500 border-zinc-700';
-      var statusBadge = '<span class="px-1.5 py-0.5 rounded text-[8px] font-bold uppercase border ' + statusColor + '">' + escapeHtml(inv.status) + '</span>';
       var copyUrl = inv.full_invite_url || (window.location.origin + '/invite/' + inv.invite_code);
-      var actionsHtml = '';
-      if (inv.status === 'active') {
-        actionsHtml = '<div class="flex items-center gap-1.5">' +
-          '<button onclick="copyInviteUrlText(\'' + jsAttr(copyUrl) + '\')" class="px-2 py-1 rounded bg-amber-500/10 text-amber-400 hover:bg-amber-500/20 text-[9px] font-bold cursor-pointer">Copy Link</button>' +
-          '<button onclick="submitRevokeCommunityInvite(\'' + jsAttr(inv.id) + '\', \'' + jsAttr(inv.invite_code) + '\')" class="px-2 py-1 rounded bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 text-[9px] font-bold cursor-pointer">Revoke</button>' +
-        '</div>';
-      } else {
-        actionsHtml = '<span class="text-[9px] text-zinc-500 font-mono-tag">Inactive</span>';
-      }
-
-      var usesText = (inv.accepted_count || 0) + ' / ' + inv.max_uses + ' uses';
-      var expiryText = inv.expires_at ? ('Expires ' + formatTimeAgoClean(inv.expires_at)) : 'No expiry';
-
-      return '<div class="p-2.5 rounded-xl bg-zinc-900 border border-white/[.04] flex items-center justify-between text-xs">' +
-        '<div class="min-w-0 space-y-0.5">' +
-          '<div class="flex items-center gap-2">' +
-            '<span class="font-mono text-white font-bold text-[11px] tracking-wider">' + escapeHtml(inv.invite_code) + '</span>' +
-            statusBadge +
-          '</div>' +
-          '<div class="flex items-center gap-2 text-[8px] text-zinc-400 font-mono-tag">' +
-            '<span>' + escapeHtml(usesText) + '</span>' +
-            '<span>•</span>' +
-            '<span>' + escapeHtml(expiryText) + '</span>' +
-          '</div>' +
+      var actionsHtml = inv.status === 'active'
+        ? '<div style="display:flex;gap:6px;">' +
+            '<button type="button" onclick="copyInviteUrlText(\'' + jsAttr(copyUrl) + '\')" class="hairline-btn" style="height:24px;font-size:9px;">COPY</button>' +
+            '<button type="button" onclick="submitRevokeCommunityInvite(\'' + jsAttr(inv.id) + '\', \'' + jsAttr(inv.invite_code) + '\')" class="hairline-btn danger" style="height:24px;font-size:9px;">REVOKE</button>' +
+          '</div>'
+        : '<span class="studio-empty-mono">' + escapeHtml(inv.status) + '</span>';
+      return '<div class="roster-row">' +
+        '<div>' +
+          '<div class="roster-name" style="font-family:var(--font-mono);font-size:12px;">' + escapeHtml(inv.invite_code) + '</div>' +
+          '<div class="roster-meta">' + (inv.accepted_count || 0) + ' / ' + inv.max_uses + ' uses · ' + escapeHtml(inv.status.toUpperCase()) + '</div>' +
         '</div>' +
         actionsHtml +
       '</div>';
     }).join('');
   } else {
     if (badge) badge.textContent = '0';
-    container.innerHTML = '<div class="p-3 text-center text-rose-400 text-[10px]">' + (res && res.error ? escapeHtml(res.error) : 'Failed to load invitations') + '</div>';
+    state.opsPrimaryInviteUrl = '';
+    if (primaryLinkEl) primaryLinkEl.textContent = 'Tap COPY to generate active invite link';
+    if (container) container.innerHTML = '<div class="studio-empty-mono" style="color:#ef4444;">' + (res && res.error ? escapeHtml(res.error) : 'Failed to load invitations') + '</div>';
   }
 }
 window.loadOpsInvites = loadOpsInvites;
@@ -3691,23 +4068,28 @@ window.submitTransferOwnership = submitTransferOwnership;
 async function submitCloseCommunity() {
   var commId = state.opsActiveCommunityId || state.activeCommunityId;
   var confirmEl = document.getElementById('opsCloseConfirm');
-  var confirmStr = confirmEl ? confirmEl.value.trim().toUpperCase() : '';
+  var rawConfirm = confirmEl ? confirmEl.value.trim() : '';
+  var expectedName = String(state.opsActiveCommunityName || '').trim();
 
   if (!commId) {
     showToast('No active community');
     return;
   }
-  if (confirmStr !== 'CLOSE') {
-    showToast('Type "CLOSE" to confirm');
+  if (!rawConfirm || (rawConfirm.toUpperCase() !== 'CLOSE' && (!expectedName || rawConfirm.toLowerCase() !== expectedName.toLowerCase()))) {
+    showToast(expectedName ? ('Type "' + expectedName + '" to confirm') : 'Type community name to confirm');
     return;
   }
 
+  var btn = document.getElementById('opsConfirmArchiveBtn');
+  if (btn) btn.disabled = true;
   var res = await apiRequest('/api/community/close', {
     method: 'POST',
-    body: JSON.stringify({ community_id: commId, confirmation: confirmStr, reason: 'Closed by owner' })
+    body: JSON.stringify({ community_id: commId, confirmation: rawConfirm, reason: 'Archived by owner' })
   });
+  if (btn) btn.disabled = false;
+
   if (res && res.success) {
-    showToast('Community closed and archived ✓');
+    showToast('COMMUNITY ARCHIVED');
     closeCreatorOperationsModal();
     if (typeof openCampusPage === 'function') {
       await openCampusPage(commId);
@@ -3795,29 +4177,32 @@ async function openCommunityModerationModal(communityId) {
     if (listEl) {
       if (res.reports.length > 0) {
         listEl.innerHTML = res.reports.map(function(r) {
-          var statusColor = r.status === 'pending' ? 'text-amber-400 bg-amber-500/10 border-amber-500/30' : 'text-zinc-400 bg-zinc-800 border-zinc-700';
-          return '<div class="p-3 rounded-xl bg-zinc-900 border border-white/[.04] space-y-2 text-xs font-mono-tag">' +
-            '<div class="flex justify-between items-start">' +
+          var isPending = String(r.status || '').toLowerCase() === 'pending';
+          var statusColor = isPending ? 'text-amber-400 border-amber-500/40' : 'text-zinc-400 border-zinc-700';
+          var previewText = r.target_preview || r.details || '';
+          var canHideOrRemove = (r.target_type === 'moment' || r.target_type === 'room_message');
+          return '<div class="p-3 bg-black border border-white/10 space-y-2 text-xs font-mono-tag">' +
+            '<div class="flex justify-between items-start gap-2">' +
               '<div>' +
-                '<span class="text-white font-bold block">' + escapeHtml(r.target_type).toUpperCase() + ' · ' + escapeHtml(r.reason) + '</span>' +
-                '<span class="text-[9px] text-zinc-500">By @' + escapeHtml(r.reporter_handle || 'user') + ' · ' + escapeHtml(r.created_at || 'Recent') + '</span>' +
+                '<span class="text-white font-semibold block">' + escapeHtml(String(r.target_type || '').replace('_', ' ').toUpperCase()) + ' · ' + escapeHtml(r.reason) + '</span>' +
+                '<span class="text-[10px] text-zinc-500">By @' + escapeHtml(r.reporter_handle || 'user') + ' · ' + escapeHtml(r.created_at ? String(r.created_at).slice(0, 10) : 'Recent') + '</span>' +
               '</div>' +
-              '<span class="text-[9px] font-bold uppercase px-2 py-0.5 rounded border ' + statusColor + '">' + escapeHtml(r.status) + '</span>' +
+              '<span class="text-[9px] font-semibold uppercase px-2 py-0.5 border ' + statusColor + '">' + escapeHtml(r.status) + '</span>' +
             '</div>' +
-            (r.details ? '<p class="text-[10px] text-zinc-300 font-sans bg-zinc-950 p-2 rounded-lg border border-white/[.03]">' + escapeHtml(r.details) + '</p>' : '') +
-            '<div class="flex items-center gap-2 pt-1 border-t border-zinc-800">' +
-              (r.status === 'pending' ? '<button onclick="handleModerationAction(\'' + jsAttr(r.id) + '\', \'review\', \'' + jsAttr(r.target_type) + '\', \'' + jsAttr(r.target_id) + '\', \'' + jsAttr(commId) + '\')" class="text-amber-400 hover:underline cursor-pointer text-[10px]">Review</button>' : '') +
-              (r.status === 'pending' ? '<button onclick="handleModerationAction(\'' + jsAttr(r.id) + '\', \'dismiss\', \'' + jsAttr(r.target_type) + '\', \'' + jsAttr(r.target_id) + '\', \'' + jsAttr(commId) + '\')" class="text-zinc-400 hover:underline cursor-pointer text-[10px]">Dismiss</button>' : '') +
-              (r.target_type === 'moment' ? '<button onclick="handleModerationAction(\'' + jsAttr(r.id) + '\', \'hide\', \'' + jsAttr(r.target_type) + '\', \'' + jsAttr(r.target_id) + '\', \'' + jsAttr(commId) + '\')" class="text-rose-400 hover:underline cursor-pointer text-[10px]">Hide Content</button>' : '') +
+            (previewText ? '<p class="text-[12px] text-zinc-300 font-sans bg-[#09090b] p-2 border border-white/10">' + escapeHtml(previewText) + '</p>' : '') +
+            '<div class="flex items-center gap-2 pt-1.5 border-t border-white/10">' +
+              (isPending ? '<button onclick="handleModerationAction(\'' + jsAttr(r.id) + '\', \'review\', \'' + jsAttr(r.target_type) + '\', \'' + jsAttr(r.target_id) + '\', \'' + jsAttr(commId) + '\')" class="hairline-btn" style="height:26px;">MARK REVIEWED</button>' : '') +
+              (isPending ? '<button onclick="handleModerationAction(\'' + jsAttr(r.id) + '\', \'dismiss\', \'' + jsAttr(r.target_type) + '\', \'' + jsAttr(r.target_id) + '\', \'' + jsAttr(commId) + '\')" class="hairline-btn" style="height:26px;">KEEP NOTE</button>' : '') +
+              (canHideOrRemove ? '<button onclick="handleModerationAction(\'' + jsAttr(r.id) + '\', \'remove\', \'' + jsAttr(r.target_type) + '\', \'' + jsAttr(r.target_id) + '\', \'' + jsAttr(commId) + '\')" class="hairline-btn danger" style="height:26px;">REMOVE</button>' : '') +
             '</div>' +
           '</div>';
         }).join('');
       } else {
-        listEl.innerHTML = '<div class="p-3 rounded-xl bg-zinc-900 text-xs text-zinc-500 font-mono-tag text-center">No reports filed for this community. Clean record!</div>';
+        listEl.innerHTML = '<div class="studio-empty-mono text-center py-3">All clear. No reports awaiting review.</div>';
       }
     }
   } else {
-    if (listEl) listEl.innerHTML = '<div class="p-3 rounded-xl bg-zinc-900 text-xs text-rose-400 font-mono-tag text-center">' + (res ? res.error : 'Failed to load moderation reports') + '</div>';
+    if (listEl) listEl.innerHTML = '<div class="studio-empty-mono text-center py-3" style="color:#ef4444;">' + (res ? escapeHtml(res.error || 'Failed to load moderation reports') : 'Failed to load moderation reports') + '</div>';
   }
 }
 window.openCommunityModerationModal = openCommunityModerationModal;
@@ -4180,7 +4565,7 @@ window.handleCampusPageBack = handleCampusPageBack;
 
 state.publishingCollectiveMemoryCommId = null;
 
-async function openPublishCollectiveMemoryModal(commId) {
+async function openPublishCollectiveMemoryModal(commId, preselectMomentId) {
   var targetCommId = commId || state.activeCommunityId || '';
   state.publishingCollectiveMemoryCommId = targetCommId;
 
@@ -4200,13 +4585,13 @@ async function openPublishCollectiveMemoryModal(commId) {
   if (countEl) countEl.textContent = '0 selected';
   if (submitBtn) {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Publish Archive →';
+    submitBtn.textContent = 'PUBLISH';
   }
 
   if (modal) modal.style.display = 'flex';
 
   if (listContainer) {
-    listContainer.innerHTML = '<div class="py-4 text-center text-[10px] text-zinc-500 font-mono-tag flex items-center justify-center gap-2"><span class="w-3 h-3 border-2 border-amber-500/40 border-t-amber-500 rounded-full animate-spin"></span><span>Loading community moments...</span></div>';
+    listContainer.innerHTML = '<div class="studio-empty-mono text-center py-3">Loading community moments...</div>';
   }
 
   // Fetch recent community moments for selection
@@ -4216,19 +4601,21 @@ async function openPublishCollectiveMemoryModal(commId) {
       listContainer.innerHTML = data.moments.map(function(m) {
         var captionText = m.caption ? escapeHtml(m.caption) : 'Captured moment';
         var imgUrl = m.main_img || m.image_url || '';
-        return '<label class="p-2 rounded-xl bg-zinc-900 border border-white/[.04] hover:border-amber-500/30 flex items-center gap-2.5 cursor-pointer transition select-none">' +
-          '<input type="checkbox" name="publish_moment_cb" value="' + jsAttr(m.id) + '" onchange="updatePublishMemorySelectedCount()" class="w-4 h-4 rounded border-zinc-700 bg-zinc-950 text-amber-500 focus:ring-0 cursor-pointer">' +
-          (imgUrl ? ('<div class="w-9 h-9 rounded-lg overflow-hidden bg-black shrink-0"><img src="' + escapeHtml(imgUrl) + '" class="w-full h-full object-cover"></div>') : '<div class="w-9 h-9 rounded-lg bg-zinc-800 flex items-center justify-center text-xs shrink-0">📸</div>') +
+        var isPreselected = Boolean(preselectMomentId && String(m.id) === String(preselectMomentId));
+        return '<label class="p-2 bg-[#09090b] border border-white/10 hover:border-amber-500/40 flex items-center gap-2.5 cursor-pointer transition select-none">' +
+          '<input type="checkbox" name="publish_moment_cb" value="' + jsAttr(m.id) + '" ' + (isPreselected ? 'checked ' : '') + 'onchange="updatePublishMemorySelectedCount()" class="w-4 h-4 accent-amber-500 cursor-pointer">' +
+          (imgUrl ? ('<div class="w-9 h-9 overflow-hidden bg-black shrink-0"><img src="' + escapeHtml(imgUrl) + '" class="w-full h-full object-cover"></div>') : '<div class="w-9 h-9 bg-zinc-800 flex items-center justify-center text-xs shrink-0">35</div>') +
           '<div class="min-w-0 flex-1">' +
-            '<p class="text-[11px] text-white font-bold truncate">' + captionText + '</p>' +
-            '<p class="text-[9px] text-zinc-400 font-mono-tag">@' + escapeHtml(m.author_handle || 'user') + ' · ' + escapeHtml(m.timeAgo || 'recent') + '</p>' +
+            '<p class="text-[11px] text-white font-semibold truncate">' + captionText + '</p>' +
+            '<p class="text-[9.5px] text-zinc-400 font-mono-tag">@' + escapeHtml(m.author_handle || 'user') + ' · ' + escapeHtml(m.timeAgo || 'recent') + '</p>' +
           '</div>' +
         '</label>';
       }).join('');
+      updatePublishMemorySelectedCount();
     }
   } else {
     if (listContainer) {
-      listContainer.innerHTML = '<div class="py-4 text-center text-[10px] text-zinc-500 font-mono-tag">No moments available in this community to archive. Share moments first!</div>';
+      listContainer.innerHTML = '<div class="studio-empty-mono text-center py-3">No moments available in this community to archive. Share moments first!</div>';
     }
   }
 }
@@ -4547,13 +4934,99 @@ async function submitCommunityJoinRequest(communityId, inviteCode) {
 }
 window.submitCommunityJoinRequest = submitCommunityJoinRequest;
 
-state.newCommunityType = 'Interest';
+state.newCommunityType = 'Campus';
+state.createStudio = {
+  type: 'Campus',
+  roomEnabled: true,
+  accessMode: 'public',
+  rules: [
+    'Real notes, no performative noise.',
+    "Respect everyone's quiet and privacy.",
+    'No spam or screenshots out of context.'
+  ]
+};
+
+function syncCreateStudioPreview() {
+  var nameEl = document.getElementById('newCommName');
+  var cityEl = document.getElementById('newCommCity');
+  var descEl = document.getElementById('newCommDesc');
+  var name = nameEl ? nameEl.value.trim() : '';
+  var area = cityEl ? cityEl.value.trim() : '';
+  var descVal = descEl ? descEl.value : '';
+  var monoEl = document.getElementById('createMonogram');
+  var pNameEl = document.getElementById('createPreviewName');
+  var pSubEl = document.getElementById('createPreviewSub');
+  var cntEl = document.getElementById('createDescCounter');
+  if (monoEl) monoEl.textContent = _studioMonogramGlobal(name);
+  if (pNameEl) pNameEl.textContent = name || 'Untitled Community';
+  if (pSubEl) pSubEl.textContent = String((state.createStudio && state.createStudio.type) || state.newCommunityType || 'Campus').toUpperCase() + ' · ' + String(area || 'Approximate Area').toUpperCase();
+  if (cntEl) cntEl.textContent = String(descVal.length) + ' / 140';
+}
+window.syncCreateStudioPreview = syncCreateStudioPreview;
+
+function _syncCreateStudioToggles() {
+  var st = state.createStudio || {};
+  var sw = document.getElementById('createRoomToggle');
+  var accLbl = document.getElementById('createAccessLabel');
+  var accBtn = document.getElementById('createAccessBtn');
+  var isOn = st.roomEnabled !== false;
+  var isPriv = (st.accessMode === 'private');
+  if (sw && sw.classList) {
+    if (isOn) sw.classList.add('on'); else sw.classList.remove('on');
+    sw.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+  }
+  if (accLbl) accLbl.textContent = isPriv ? 'Invite Link Only' : 'Open to Members';
+  if (accBtn) accBtn.textContent = isPriv ? 'Switch to Open' : 'Switch to Invite Only';
+}
+
+function toggleCreateRoomOnLaunch() {
+  state.createStudio.roomEnabled = !state.createStudio.roomEnabled;
+  _syncCreateStudioToggles();
+}
+window.toggleCreateRoomOnLaunch = toggleCreateRoomOnLaunch;
+
+function toggleCreateAccessMode() {
+  state.createStudio.accessMode = (state.createStudio.accessMode === 'private') ? 'public' : 'private';
+  _syncCreateStudioToggles();
+}
+window.toggleCreateAccessMode = toggleCreateAccessMode;
+
+function addCreateRule() {
+  if (!state.createStudio) state.createStudio = { rules: [] };
+  if (!Array.isArray(state.createStudio.rules)) state.createStudio.rules = [];
+  state.createStudio.rules.push('Be present and respectful.');
+  _renderStudioRulesEditor('createRulesList', state.createStudio.rules);
+}
+window.addCreateRule = addCreateRule;
 
 function openCreateCommunityModal() {
   if (state.currentUser && !state.currentUser.is_creator && !['admin', 'founder', 'creator'].includes(state.currentUser.role)) {
+    state._openCreateStudioAfterActivation = true;
     openCreatorOnboardingModal();
     return;
   }
+  state._openCreateStudioAfterActivation = false;
+  state.newCommunityType = 'Campus';
+  state.createStudio = {
+    type: 'Campus',
+    roomEnabled: true,
+    accessMode: 'public',
+    rules: [
+      'Real notes, no performative noise.',
+      "Respect everyone's quiet and privacy.",
+      'No spam or screenshots out of context.'
+    ]
+  };
+  var nameInput = document.getElementById('newCommName');
+  var cityInput = document.getElementById('newCommCity');
+  var descInput = document.getElementById('newCommDesc');
+  if (nameInput) nameInput.value = '';
+  if (cityInput) cityInput.value = '';
+  if (descInput) descInput.value = '';
+  selectNewCommunityType('Campus');
+  _syncCreateStudioToggles();
+  _renderStudioRulesEditor('createRulesList', state.createStudio.rules);
+  syncCreateStudioPreview();
   var modal = document.getElementById('createCommunityModal');
   if (modal) modal.style.display = 'flex';
 }
@@ -4567,57 +5040,74 @@ window.closeCreateCommunityModal = closeCreateCommunityModal;
 
 function selectNewCommunityType(type) {
   state.newCommunityType = type;
+  if (state.createStudio) state.createStudio.type = type;
   var group = document.getElementById('createCommunityTypeGroup');
-  if (!group) return;
-  group.querySelectorAll('.comm-type-pill').forEach(function(pill) {
-    if (pill.dataset.type === type) {
-      pill.className = 'comm-type-pill p-2.5 rounded-xl border border-amber-500/60 bg-amber-500/10 text-amber-400 text-xs font-mono-tag font-bold text-left flex items-center gap-2 cursor-pointer';
-    } else {
-      pill.className = 'comm-type-pill p-2.5 rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-400 text-xs font-mono-tag font-bold text-left flex items-center gap-2 cursor-pointer';
-    }
-  });
+  if (group) {
+    group.querySelectorAll('.comm-type-pill').forEach(function(pill) {
+      if (pill.dataset.type === type) {
+        if (pill.classList) pill.classList.add('active');
+      } else {
+        if (pill.classList) pill.classList.remove('active');
+      }
+    });
+  }
+  syncCreateStudioPreview();
 }
 window.selectNewCommunityType = selectNewCommunityType;
 
 async function submitNewCommunity() {
   var nameInput = document.getElementById('newCommName');
+  var cityInput = document.getElementById('newCommCity');
   var descInput = document.getElementById('newCommDesc');
-  var visInput = document.querySelector('input[name="newCommVisibility"]:checked');
+  var visRadio = document.querySelector('input[name="newCommVisibility"]:checked');
 
   var name = nameInput ? nameInput.value.trim() : '';
+  var city = cityInput ? cityInput.value.trim() : '';
   var desc = descInput ? descInput.value.trim() : '';
-  var vis = visInput ? visInput.value : 'public';
-  var type = state.newCommunityType || 'Interest';
+  var vis = (state.createStudio && state.createStudio.accessMode) ? state.createStudio.accessMode : (visRadio ? visRadio.value : 'public');
+  var type = (state.createStudio && state.createStudio.type) || state.newCommunityType || 'Campus';
+  var roomEnabled = state.createStudio ? Boolean(state.createStudio.roomEnabled) : true;
+  var rulesList = (state.createStudio && Array.isArray(state.createStudio.rules))
+    ? state.createStudio.rules.map(function(r) { return String(r || '').trim(); }).filter(Boolean)
+    : [];
 
   if (!name || name.length < 3) {
     showToast('Please enter a valid community name (min 3 chars)');
     return;
   }
 
+  var btn = document.getElementById('createSubmitBtn');
+  if (btn) btn.disabled = true;
   showToast('Creating ' + name + '...');
   var res = await apiRequest('/api/community/create', {
     method: 'POST',
     body: JSON.stringify({
       name: name,
       type: type,
+      city: city,
+      area: city,
       description: desc,
-      visibility: vis
+      visibility: vis,
+      room_enabled: roomEnabled,
+      rules: rulesList
     })
   });
+  if (btn) btn.disabled = false;
 
   if (res && res.success && res.community) {
     if (window.KandidObservability && typeof window.KandidObservability.captureEvent === 'function') {
       window.KandidObservability.captureEvent('community_created', {
-        type: String(type || 'Interest')
+        type: String(type || 'Campus')
       });
     }
     _syncLocalJoinedCommunityMembership(res.community.id, res.community.name || name, true);
     closeCreateCommunityModal();
-    playTactileFeedback('xp');
-    showToast('Community "' + name + '" created! ✦ +50 XP');
+    if (typeof playTactileFeedback === 'function') playTactileFeedback('xp');
+    showToast('COMMUNITY CREATED');
     if (nameInput) nameInput.value = '';
+    if (cityInput) cityInput.value = '';
     if (descInput) descInput.value = '';
-    await openCampusPage(res.community.name);
+    await openCampusPage(res.community.id || res.community.name);
     if (typeof loadMoreAroundYou === 'function') loadMoreAroundYou();
   } else {
     if (res && res.error === 'CREATOR_REQUIRED') {
@@ -15688,8 +16178,14 @@ async function submitCreatorActivation() {
       if (typeof playTactileFeedback === 'function') playTactileFeedback('xp');
       showToast("You're now a Community Creator! ✦");
 
+      var jumpCreate = Boolean(state._openCreateStudioAfterActivation);
+      state._openCreateStudioAfterActivation = false;
       setTimeout(function() {
-        openCreatorDashboardModal();
+        if (jumpCreate && typeof openCreateCommunityModal === 'function') {
+          openCreateCommunityModal();
+        } else {
+          openCreatorDashboardModal();
+        }
       }, 300);
     } else {
       showToast(res && res.error ? res.error : 'Failed to activate creator profile');
@@ -21901,9 +22397,9 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
   }
 
   function _computeRenderSignature(comm, serverEntries, queueEntries) {
-    var head = comm ? [comm.id, comm.members_count, comm.is_closed ? 1 : 0, comm.can_moderate ? 1 : 0, comm.notification_mode].join(':') : '';
+    var head = comm ? [comm.id, comm.members_count, comm.is_closed ? 1 : 0, comm.quiet_mode ? 1 : 0, comm.pinned_notice || '', comm.can_moderate ? 1 : 0, comm.notification_mode].join(':') : '';
     var ePart = (serverEntries || []).map(function(e) {
-      return [e.id, e.deleted ? 1 : 0, e.blocked ? 1 : 0, e.blocked_hidden ? 1 : 0, e.media_url ? 1 : 0, (e.text || '').length, _roomState.activeEntryId === e.id ? 1 : 0].join(':');
+      return [e.id, e.deleted ? 1 : 0, e.flagged ? 1 : 0, e.blocked ? 1 : 0, e.blocked_hidden ? 1 : 0, e.media_url ? 1 : 0, (e.text || '').length, _roomState.activeEntryId === e.id ? 1 : 0].join(':');
     }).join('|');
     var qPart = (queueEntries || []).map(function(q) {
       return [q.localId, _roomState.activeEntryId === q.localId ? 1 : 0].join(':');
@@ -21925,18 +22421,36 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     var btn = document.getElementById('campusRoomDoorway');
     var memEl = document.getElementById('campusRoomDoorwayMembers');
     var snipEl = document.getElementById('campusRoomDoorwaySnippet');
+    var repFlagEl = document.getElementById('campusRoomReportFlag');
+    var repTextEl = document.getElementById('campusRoomReportText');
     if (!btn) return;
     if (!c) {
+      if (repFlagEl) repFlagEl.style.display = 'none';
       btn.style.display = 'none';
       return;
     }
     var summary = c.room_summary || null;
+    if ((summary && summary.room_enabled === false) || c.room_enabled === false) {
+      if (repFlagEl) repFlagEl.style.display = 'none';
+      btn.style.display = 'none';
+      return;
+    }
     var canEnter = summary ? Boolean(summary.can_enter) : Boolean(c.is_joined);
     var count = (summary && typeof summary.members_count === 'number') ? summary.members_count : (c.members_count || 0);
     var closed = Boolean((summary && summary.is_closed) || c.is_closed);
+    var repCount = Number((summary && summary.pending_reports_count) || c.pending_reports_count || 0);
 
     if (memEl) {
       memEl.textContent = '· ' + count + (count === 1 ? ' member' : ' members') + (closed ? ' · CLOSED' : (!canEnter ? ' · MEMBERS ONLY' : ''));
+      memEl.style.display = repCount > 0 ? 'none' : '';
+    }
+    if (repFlagEl && repTextEl) {
+      if (repCount > 0) {
+        repTextEl.textContent = repCount + (repCount === 1 ? ' report to review' : ' reports to review');
+        repFlagEl.style.display = 'inline-flex';
+      } else {
+        repFlagEl.style.display = 'none';
+      }
     }
     if (snipEl) {
       if (!canEnter) {
@@ -21973,26 +22487,68 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
   function _updateRoomHeaderAndColophon() {
     var c = _roomState.community;
     if (!c) return;
+    var canMod = Boolean(c.can_moderate);
+    var isPaused = Boolean(!c.is_closed && c.quiet_mode);
+    var isLocked = Boolean(c.is_closed || isPaused);
+
     var hTitle = document.getElementById('roomHeaderTitle');
     var hMeta = document.getElementById('roomHeaderMeta');
+    var consoleBtn = document.getElementById('roomStewardConsoleBtn');
     if (hTitle) hTitle.textContent = c.name || 'Community Room';
     if (hMeta) {
-      var mCount = typeof c.members_count === 'number' ? c.members_count : (_roomState.members ? _roomState.members.length : 0);
-      hMeta.textContent = (c.is_closed ? 'ROOM · CLOSED · ' : 'ROOM · ') + mCount + (mCount === 1 ? ' MEMBER' : ' MEMBERS');
+      if (canMod) {
+        hMeta.textContent = c.is_closed ? 'STEWARD MODE · CLOSED ARCHIVE' : 'STEWARD MODE · COMMUNITY ROOM';
+      } else {
+        var mCount = typeof c.members_count === 'number' ? c.members_count : (_roomState.members ? _roomState.members.length : 0);
+        hMeta.textContent = (c.is_closed ? 'ROOM · CLOSED · ' : 'ROOM · ') + mCount + (mCount === 1 ? ' MEMBER' : ' MEMBERS');
+      }
+    }
+    if (consoleBtn) consoleBtn.style.display = canMod ? 'inline-flex' : 'none';
+
+    var pinnedBar = document.getElementById('roomPinnedNoticeBar');
+    var pinnedTextEl = document.getElementById('roomPinnedNoticeText');
+    var unpinBtn = document.getElementById('roomUnpinNoticeBtn');
+    var pinnedStr = String(c.pinned_notice || '').trim();
+    if (pinnedBar && pinnedTextEl) {
+      if (pinnedStr) {
+        pinnedTextEl.textContent = pinnedStr;
+        pinnedBar.style.display = 'flex';
+        if (unpinBtn) unpinBtn.style.display = canMod ? 'inline-flex' : 'none';
+      } else {
+        pinnedBar.style.display = 'none';
+      }
+    }
+
+    var quietBanner = document.getElementById('roomQuietBanner');
+    var reopenBtn = document.getElementById('roomReopenBtn');
+    var quietLockedBar = document.getElementById('roomQuietLockedBar');
+    if (quietBanner) {
+      if (isPaused) {
+        quietBanner.style.display = 'flex';
+        if (reopenBtn) reopenBtn.style.display = canMod ? 'inline-flex' : 'none';
+      } else {
+        quietBanner.style.display = 'none';
+      }
+    }
+    if (quietLockedBar) {
+      quietLockedBar.textContent = canMod
+        ? 'QUIET MODE ACTIVE · REOPEN ROOM IN STEWARDSHIP TO POST'
+        : 'QUIET MODE ACTIVE · READING ONLY UNTIL STEWARD REOPENS';
     }
 
     var composerEl = document.getElementById('communityRoomComposer');
     if (composerEl) {
       composerEl.classList.toggle('is-closed', Boolean(c.is_closed));
+      composerEl.classList.toggle('is-paused', isPaused);
     }
     var emptyDesc = document.getElementById('roomEmptyDesc');
     var emptyCta = document.getElementById('roomEmptyCtaBtn');
     if (emptyDesc) {
       emptyDesc.textContent = c.is_closed
         ? 'This room is archived and read-only.'
-        : 'This room is quiet. Leave the first real note for ' + (c.name || 'your community') + '.';
+        : (isPaused ? 'Quiet Mode is active. Reading only until reopened.' : 'This room is quiet. Leave the first real note for ' + (c.name || 'your community') + '.');
     }
-    if (emptyCta) emptyCta.style.display = c.is_closed ? 'none' : '';
+    if (emptyCta) emptyCta.style.display = isLocked ? 'none' : '';
 
     var compInput = document.getElementById('roomComposerInput');
     if (compInput) {
@@ -22150,6 +22706,9 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     var lastTimestampMs = 0;
     var plateCounter = 0;
     var isClosed = Boolean(_roomState.community && _roomState.community.is_closed);
+    var isQuietPaused = Boolean(_roomState.community && !_roomState.community.is_closed && _roomState.community.quiet_mode);
+    var canModerate = Boolean(_roomState.community && _roomState.community.can_moderate);
+    var isSelfSteward = Boolean(canModerate);
 
     combined.forEach(function(entry) {
       var dt = _parseUtcDate(entry.created_at);
@@ -22168,12 +22727,14 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
       }
 
       var isBlocked = !entry.is_self && Boolean(entry.blocked || entry.blocked_hidden);
+      var isFlagged = Boolean(canModerate && entry.flagged && !entry.deleted);
       var canGroupTime = (tsMs && lastTimestampMs) ? ((tsMs - lastTimestampMs) <= 15 * 60 * 1000) : true;
-      var isGrouped = !isBlocked && !entry.deleted && !entry.reply_to && lastAuthorId === entry.author_id && canGroupTime;
+      var isGrouped = !isBlocked && !entry.deleted && !entry.reply_to && !isFlagged && lastAuthorId === entry.author_id && canGroupTime;
 
       var el = document.createElement('article');
       el.className = 'entry'
         + (entry.is_self ? ' is-self' : '')
+        + (isFlagged ? ' is-flagged' : '')
         + (isGrouped ? ' is-grouped' : '')
         + (_roomState.activeEntryId === entry.id ? ' actions-open' : '');
       el.dataset.entryId = entry.id;
@@ -22209,12 +22770,18 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
         return;
       }
 
+      var showStewardBadge = Boolean(
+        (entry.is_self && isSelfSteward) ||
+        (_roomState.community && _roomState.community.creator_handle && entry.author_handle &&
+         String(entry.author_handle).replace(/^@/, '').toLowerCase() === String(_roomState.community.creator_handle).replace(/^@/, '').toLowerCase())
+      );
+
       var headHtml = isGrouped
         ? ''
         : '<div class="entry-head">' +
             '<span class="monogram" aria-hidden="true">' + escapeHtml(entry.author_initials || 'KD') + '</span>' +
             '<span class="entry-author">' + escapeHtml(entry.is_self ? 'YOU' : (entry.author_name || 'Member')) + '</span>' +
-            '<span class="entry-handle">' + escapeHtml(entry.author_handle || '@member') + '</span>' +
+            (showStewardBadge ? '<span class="steward-tag">STEWARD</span>' : '<span class="entry-handle">' + escapeHtml(entry.author_handle || '@member') + '</span>') +
             '<span class="entry-time">' + escapeHtml(timeLabel) + '</span>' +
           '</div>';
 
@@ -22262,16 +22829,35 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
           '</div>'
         : '';
 
+      var flaggedHtml = isFlagged
+        ? '<div class="flagged-strip">' +
+            '<span>FLAGGED BY A MEMBER</span>' +
+            '<button class="hairline-btn cr-review-flag-btn" style="height:24px;border-color:rgba(245,158,11,0.42);color:#f59e0b;" type="button">REVIEW</button>' +
+          '</div>'
+        : '';
+
       var actionsList = [];
       if (!entry.pending) {
-        if (!isClosed) actionsList.push({ act: 'reply', label: 'REPLY', danger: false });
-        if (entry.text || entry.media_caption) actionsList.push({ act: 'copy', label: 'COPY', danger: false });
-        if (!entry.is_self) {
-          actionsList.push({ act: 'report', label: 'REPORT', danger: false });
-          actionsList.push({ act: 'block', label: 'BLOCK', danger: true });
+        if (!isClosed && !isQuietPaused) actionsList.push({ act: 'reply', label: 'REPLY', danger: false });
+        if (canModerate && !isClosed && (entry.text || entry.media_caption)) {
+          actionsList.push({ act: 'pin', label: 'PIN AS NOTICE', danger: false });
         }
-        if (entry.can_delete && !isClosed) {
-          actionsList.push({ act: 'delete', label: 'DELETE', danger: true });
+        if (entry.text || entry.media_caption) actionsList.push({ act: 'copy', label: 'COPY', danger: false });
+        if (canModerate) {
+          if (entry.is_self) {
+            if (entry.can_delete && !isClosed) actionsList.push({ act: 'delete', label: 'DELETE', danger: true });
+          } else {
+            if (!isClosed) actionsList.push({ act: 'remove-note', label: 'REMOVE NOTE', danger: true });
+            actionsList.push({ act: 'remove-member', label: 'REMOVE MEMBER', danger: true });
+          }
+        } else {
+          if (!entry.is_self) {
+            actionsList.push({ act: 'report', label: 'REPORT', danger: false });
+            actionsList.push({ act: 'block', label: 'BLOCK', danger: true });
+          }
+          if (entry.can_delete && !isClosed) {
+            actionsList.push({ act: 'delete', label: 'DELETE', danger: true });
+          }
         }
       }
       var instHtml = actionsList.length
@@ -22282,14 +22868,22 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
           '</div>'
         : '';
 
-      el.innerHTML = headHtml + '<div class="entry-body">' + quoteHtml + proseHtml + plateHtml + pendingHtml + instHtml + '</div>';
+      el.innerHTML = headHtml + '<div class="entry-body">' + quoteHtml + proseHtml + plateHtml + flaggedHtml + pendingHtml + instHtml + '</div>';
 
       el.addEventListener('click', function(e) {
-        if (e.target.closest('.contact-plate') || e.target.closest('.instrument-bar') || e.target.closest('.entry-quote') || e.target.closest('.cr-retry-entry-btn')) return;
+        if (e.target.closest('.contact-plate') || e.target.closest('.instrument-bar') || e.target.closest('.entry-quote') || e.target.closest('.cr-retry-entry-btn') || e.target.closest('.cr-review-flag-btn')) return;
         if (!actionsList.length) return;
         _roomState.activeEntryId = (_roomState.activeEntryId === entry.id) ? null : entry.id;
         _renderRoomTimeline(true);
       });
+
+      var reviewFlagBtn = el.querySelector('.cr-review-flag-btn');
+      if (reviewFlagBtn) {
+        reviewFlagBtn.addEventListener('click', function(e) {
+          e.stopPropagation();
+          _openRoomFlagReviewModal(entry);
+        });
+      }
 
       var quoteBtn = el.querySelector('.entry-quote');
       if (quoteBtn) {
@@ -22574,11 +23168,104 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     }
   }
 
-  function _handleEntryAction(entry, action) {
+  function _openRoomFlagReviewModal(entry) {
+    var quoteTxt = entry.text || entry.media_caption || (entry.media_url ? 'Photo attachment' : 'Flagged note');
+    _showRoomModalHtml(
+      '<div class="modal-title">Review Flagged Note</div>' +
+      '<p class="modal-desc">"' + escapeHtml(quoteTxt) + '"<br><span class="cr-mono" style="font-size:10px;color:#f59e0b;">REASON: ' + escapeHtml(String(entry.flag_reason || 'Member flag').toUpperCase()) + '</span></p>' +
+      '<div class="modal-actions">' +
+        '<button class="modal-btn cancel" type="button" id="crModalCancel">Keep Note</button>' +
+        '<button class="modal-btn confirm-danger" type="button" id="crModalConfirm">Remove Note</button>' +
+      '</div>',
+      function(card) {
+        card.querySelector('#crModalCancel').onclick = async function() {
+          var cancelBtn = card.querySelector('#crModalCancel');
+          if (cancelBtn) cancelBtn.disabled = true;
+          var res = await apiRequest('/api/community/moderation/action', {
+            method: 'POST',
+            body: JSON.stringify({
+              community_id: _roomState.communityId,
+              report_id: entry.report_id || '',
+              target_type: 'room_message',
+              target_id: entry.id,
+              action: 'dismiss'
+            })
+          });
+          if (res && res.success) {
+            closeCommunityRoomModal();
+            await _loadCommunityRoomMessages(true);
+            _showRoomToast('FLAG DISMISSED · NOTE KEPT');
+          } else {
+            if (cancelBtn) cancelBtn.disabled = false;
+            _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'FAILED TO KEEP NOTE');
+          }
+        };
+        card.querySelector('#crModalConfirm').onclick = async function() {
+          var btn = card.querySelector('#crModalConfirm');
+          if (btn) btn.disabled = true;
+          var res = await apiRequest('/api/community/moderation/action', {
+            method: 'POST',
+            body: JSON.stringify({
+              community_id: _roomState.communityId,
+              report_id: entry.report_id || '',
+              target_type: 'room_message',
+              target_id: entry.id,
+              action: 'remove'
+            })
+          });
+          if (res && res.success) {
+            closeCommunityRoomModal();
+            await _loadCommunityRoomMessages(true);
+            _showRoomToast('FLAGGED NOTE REMOVED');
+          } else {
+            if (btn) btn.disabled = false;
+            _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'FAILED TO REMOVE NOTE');
+          }
+        };
+      }
+    );
+  }
+
+  function _openRoomRemoveMemberModal(entry) {
+    var who = entry.author_name || 'Member';
+    _showRoomModalHtml(
+      '<div class="modal-title">Remove ' + escapeHtml(who) + '?</div>' +
+      '<p class="modal-desc">They will be removed from this community roster. You can restore them anytime in Stewardship Console.</p>' +
+      '<div class="modal-actions">' +
+        '<button class="modal-btn cancel" type="button" id="crModalCancel">Cancel</button>' +
+        '<button class="modal-btn confirm-danger" type="button" id="crModalConfirm">Remove</button>' +
+      '</div>',
+      function(card) {
+        card.querySelector('#crModalCancel').onclick = closeCommunityRoomModal;
+        card.querySelector('#crModalConfirm').onclick = async function() {
+          var btn = card.querySelector('#crModalConfirm');
+          if (btn) btn.disabled = true;
+          var res = await apiRequest('/api/community/members/remove', {
+            method: 'POST',
+            body: JSON.stringify({
+              community_id: _roomState.communityId,
+              target_user_id: entry.author_id,
+              reason: 'Removed by steward from Community Room'
+            })
+          });
+          if (res && res.success) {
+            closeCommunityRoomModal();
+            await _loadCommunityRoomMessages(true);
+            _showRoomToast('REMOVED ' + String(who).toUpperCase());
+          } else {
+            if (btn) btn.disabled = false;
+            _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'FAILED TO REMOVE');
+          }
+        };
+      }
+    );
+  }
+
+  async function _handleEntryAction(entry, action) {
     _roomState.activeEntryId = null;
     _renderRoomTimeline(true);
     if (action === 'reply') {
-      if (_roomState.community && _roomState.community.is_closed) return;
+      if (_roomState.community && (_roomState.community.is_closed || _roomState.community.quiet_mode)) return;
       _roomState.replyingTo = {
         id: entry.id,
         author_name: entry.is_self ? 'YOU' : (entry.author_name || 'Member'),
@@ -22592,16 +23279,68 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
       if (textEl) textEl.textContent = _roomState.replyingTo.snippet;
       if (strip) strip.classList.add('visible');
       if (input) input.focus();
+    } else if (action === 'pin') {
+      var noticeText = String(entry.text || entry.media_caption || 'Pinned steward notice.').trim().slice(0, 280);
+      var pinRes = await apiRequest('/api/community/settings', {
+        method: 'POST',
+        body: JSON.stringify({ community_id: _roomState.communityId, room_pinned_notice: noticeText })
+      });
+      if (pinRes && pinRes.success) {
+        if (_roomState.community) _roomState.community.pinned_notice = noticeText;
+        _updateRoomHeaderAndColophon();
+        _showRoomToast('PINNED AS ROOM NOTICE');
+      } else {
+        _showRoomToast((pinRes && pinRes.error) ? pinRes.error.toUpperCase() : 'FAILED TO PIN');
+      }
     } else if (action === 'copy') {
       _copyTextToClipboard(entry.text || entry.media_caption || '');
-    } else if (action === 'delete') {
+    } else if (action === 'delete' || action === 'remove-note') {
       _openRoomDeleteModal(entry);
+    } else if (action === 'remove-member') {
+      _openRoomRemoveMemberModal(entry);
     } else if (action === 'report') {
       _openRoomReportModal(entry);
     } else if (action === 'block') {
       _openRoomBlockModal(entry.author_id, entry.author_name);
     }
   }
+
+  window.unpinCommunityRoomNotice = async function() {
+    if (!_roomState.communityId) return;
+    var res = await apiRequest('/api/community/settings', {
+      method: 'POST',
+      body: JSON.stringify({ community_id: _roomState.communityId, room_pinned_notice: '' })
+    });
+    if (res && res.success) {
+      if (_roomState.community) _roomState.community.pinned_notice = '';
+      _updateRoomHeaderAndColophon();
+      _showRoomToast('NOTICE UNPINNED');
+    } else {
+      _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'FAILED TO UNPIN');
+    }
+  };
+
+  window.reopenCommunityRoomFromBanner = async function() {
+    if (!_roomState.communityId) return;
+    var res = await apiRequest('/api/community/settings', {
+      method: 'POST',
+      body: JSON.stringify({ community_id: _roomState.communityId, room_quiet_mode: false })
+    });
+    if (res && res.success) {
+      if (_roomState.community) _roomState.community.quiet_mode = false;
+      await _loadCommunityRoomMessages(true);
+      _showRoomToast('ROOM REOPENED');
+    } else {
+      _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'FAILED TO REOPEN ROOM');
+    }
+  };
+
+  window.openStewardshipConsoleFromRoom = function() {
+    var cid = _roomState.communityId || (typeof state !== 'undefined' ? state.activeCommunityId : '');
+    if (typeof window.openCreatorOperationsModal === 'function') {
+      window.openCreatorOperationsModal(cid);
+    }
+  };
 
   window.clearCommunityRoomReply = function() {
     _roomState.replyingTo = null;
@@ -22619,7 +23358,7 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
   };
 
   window.toggleCommunityRoomAttachTray = function() {
-    if (_roomState.community && _roomState.community.is_closed) return;
+    if (_roomState.community && (_roomState.community.is_closed || _roomState.community.quiet_mode)) return;
     var tray = document.getElementById('roomAttachTray');
     var btn = document.getElementById('roomAttachBtn');
     if (!tray || !btn) return;
@@ -22628,7 +23367,7 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
   };
 
   window.triggerCommunityRoomPhotoPicker = function(useCamera) {
-    if (_roomState.community && _roomState.community.is_closed) return;
+    if (_roomState.community && (_roomState.community.is_closed || _roomState.community.quiet_mode)) return;
     var inputEl = document.getElementById(useCamera ? 'roomCameraFileInput' : 'roomFileInput');
     if (inputEl) inputEl.click();
   };
@@ -22722,6 +23461,10 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
   async function _postEntry() {
     if (_roomState.community && _roomState.community.is_closed) {
       _showRoomToast('ROOM IS CLOSED (READ-ONLY)');
+      return;
+    }
+    if (_roomState.community && _roomState.community.quiet_mode) {
+      _showRoomToast('QUIET MODE ACTIVE · ROOM PAUSED');
       return;
     }
     var input = document.getElementById('roomComposerInput');
@@ -23136,6 +23879,23 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     if (mList) mList.innerHTML = '';
     var doorway = document.getElementById('campusRoomDoorway');
     if (doorway) doorway.style.display = 'none';
+    ['roomPinnedNoticeBar', 'roomQuietBanner', 'roomStewardConsoleBtn', 'campusRoomReportFlag'].forEach(function(hid) {
+      var hel = document.getElementById(hid);
+      if (hel) hel.style.display = 'none';
+    });
+    var comp = document.getElementById('communityRoomComposer');
+    if (comp && comp.classList) {
+      comp.classList.remove('is-closed');
+      comp.classList.remove('is-paused');
+    }
+    if (typeof state !== 'undefined' && state) {
+      state.opsActiveCommunityId = '';
+      state.opsActiveCommunityName = '';
+      state.opsRules = [];
+      state.opsPrimaryInviteUrl = '';
+    }
+    if (typeof window.closeCreatorOperationsModal === 'function') window.closeCreatorOperationsModal();
+    if (typeof window.closeCreateCommunityModal === 'function') window.closeCreateCommunityModal();
   };
 
   if (typeof document !== 'undefined') {

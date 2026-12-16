@@ -569,10 +569,12 @@
           <button type="button" class="campus-hub-back-btn shrink-0 cursor-pointer" onclick="handleCampusPageBack()" aria-label="Back">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
           </button>
-          <div class="min-w-0 flex-1 text-center px-1">
-              <span class="campus-hub-eyebrow font-mono-tag">Community Hub</span>
+          <div class="hub-owner-badge-monogram" id="headerCampusMonogram" style="display:none;" aria-hidden="true">KD</div>
+          <div class="campus-hub-title-wrap min-w-0 flex-1 text-center px-1">
+              <span class="campus-hub-eyebrow font-mono-tag" id="headerCampusEyebrow">Community Hub</span>
               <h2 id="headerCampusTitle" class="truncate">Local Community</h2>
           </div>
+          <button type="button" id="headerCampusManageBtn" onclick="openCreatorOperationsModal(state.activeCommunityId)" class="hairline-btn hub-owner-manage-btn shrink-0" style="display:none;">MANAGE</button>
           <button type="button" onclick="openCampusOptions()" class="campus-hub-more-btn shrink-0 cursor-pointer" aria-label="Community options">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>
           </button>
@@ -586,9 +588,12 @@
               <div class="room-header-title" id="roomHeaderTitle">Local Community</div>
               <div class="room-header-meta" id="roomHeaderMeta">ROOM · 0 MEMBERS</div>
           </button>
-          <button class="cr-hit-btn cr-info-btn" type="button" aria-label="Room Colophon" onclick="openCommunityRoomInfo()">
-              INFO
-          </button>
+          <div class="cr-header-actions">
+              <button class="hairline-btn cr-console-btn" id="roomStewardConsoleBtn" type="button" style="display:none;" onclick="openStewardshipConsoleFromRoom()">CONSOLE</button>
+              <button class="cr-hit-btn cr-info-btn" type="button" aria-label="Room Colophon" onclick="openCommunityRoomInfo()">
+                  INFO
+              </button>
+          </div>
       </header>
 
       <header id="headerCommunityRoomInfo" style="display:none;" aria-label="Room Info Header">
@@ -2695,6 +2700,19 @@
 
       <!-- COMMUNITY ROOM (ANALOG FIELD-JOURNAL TIMELINE) -->
       <section class="app-screen flex flex-col h-full" id="screen-community-room" style="display:none;" aria-label="Community Room">
+          <div class="room-pinned-notice" id="roomPinnedNoticeBar" style="display:none;" role="region" aria-label="Pinned Notice">
+              <div class="room-pinned-body">
+                  <div class="room-pinned-kicker">PINNED NOTICE</div>
+                  <div class="room-pinned-text" id="roomPinnedNoticeText"></div>
+              </div>
+              <button class="hairline-btn room-unpin-btn" id="roomUnpinNoticeBtn" type="button" style="display:none;" onclick="unpinCommunityRoomNotice()">UNPIN</button>
+          </div>
+
+          <div class="room-quiet-banner" id="roomQuietBanner" style="display:none;" role="status">
+              <span id="roomQuietBannerText">ROOM PAUSED BY STEWARD — Reading only until reopened</span>
+              <button class="hairline-btn room-reopen-btn" id="roomReopenBtn" type="button" style="display:none;" onclick="reopenCommunityRoomFromBanner()">REOPEN</button>
+          </div>
+
           <div class="offline-banner" id="roomOfflineBanner" role="status">
               <span>OFFLINE · NEW NOTES WILL QUEUE</span>
               <button class="offline-retry" type="button" onclick="retryCommunityRoomQueue()">RETRY</button>
@@ -2745,6 +2763,7 @@
           <div class="composer" id="communityRoomComposer">
               <div class="composer-inner">
                   <div class="room-closed-bar" id="roomClosedBar">CLOSED · THIS COMMUNITY ROOM IS ARCHIVED (READ-ONLY)</div>
+                  <div class="room-quiet-locked-bar" id="roomQuietLockedBar" style="display:none;">QUIET MODE ACTIVE · REOPEN ROOM IN STEWARDSHIP TO POST</div>
 
                   <div class="composer-strip" id="roomReplyStrip">
                       <div class="reply-preview">
@@ -3189,6 +3208,10 @@
                 <div class="doorway-kicker">
                     <span>Community Room</span>
                     <span class="doorway-members" id="campusRoomDoorwayMembers">· 0 members</span>
+                    <span class="doorway-report-flag" id="campusRoomReportFlag" style="display:none;">
+                        <span class="owner-dot"></span>
+                        <span id="campusRoomReportText"></span>
+                    </span>
                 </div>
                 <div class="doorway-snippet" id="campusRoomDoorwaySnippet">Open community field-journal room</div>
             </div>
@@ -3242,9 +3265,16 @@
 
                 <!-- Tagged Areas -->
                 <div class="campus-surface-card">
-                    <p class="campus-section-label font-mono-tag" style="margin-bottom: 6px;">Tagged Areas</p>
+                    <div class="flex items-center justify-between gap-2" style="margin-bottom: 8px;">
+                        <p class="campus-section-label font-mono-tag" style="margin-bottom: 0;">Tagged Areas</p>
+                        <button type="button" id="campusOwnerTagAreaBtn" class="hairline-btn" style="display:none; height:26px; font-size:9.5px;" onclick="toggleHubTagAreaInput()">+ TAG AREA</button>
+                    </div>
                     <div class="space-y-1.5" id="campusPageAreasList">
                         <div class="hub-card-muted">No areas tagged yet.</div>
+                    </div>
+                    <div id="campusOwnerTagAreaRow" class="hub-tag-area-row" style="display:none;">
+                        <input id="campusOwnerTagAreaInput" class="studio-field-input" type="text" maxlength="60" placeholder="e.g., Central Library" />
+                        <button type="button" id="campusOwnerTagAreaSaveBtn" class="hairline-btn amber" onclick="saveHubTaggedArea()">ADD</button>
                     </div>
                 </div>
 
@@ -3266,8 +3296,8 @@
                             <p class="campus-section-label font-mono-tag">Collective Memory</p>
                             <h2 class="hub-card-heading">Captured together. Remembered together.</h2>
                         </div>
-                        <button type="button" id="campusPagePublishMemoryBtn" onclick="openPublishCollectiveMemoryModal()" class="shrink-0 font-mono-tag text-[10px] text-amber-400 hover:text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 px-3 py-1.5 font-semibold cursor-pointer transition active:scale-95 flex items-center gap-1.5" style="display: none;">
-                            <span>+ PUBLISH ARCHIVE</span>
+                        <button type="button" id="campusPagePublishMemoryBtn" onclick="openPublishCollectiveMemoryModal()" class="hairline-btn amber shrink-0 cursor-pointer flex items-center gap-1.5" style="display: none;">
+                            <span>+ PUBLISH CHAPTER</span>
                         </button>
                     </div>
 
@@ -3559,69 +3589,93 @@
     </div>
 
     <!-- ===================================================================
-         CREATE COMMUNITY MODAL
+         SCREEN 01 — CREATE COMMUNITY STUDIO ("New Community")
          =================================================================== -->
-    <div id="createCommunityModal" class="fixed inset-0 bg-black/80 apple-blur z-[160] flex items-end justify-center pb-8" style="display:none;">
-        <div class="w-full max-w-sm bg-zinc-950 border border-zinc-800 rounded-t-3xl p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto no-scroll">
-            <div class="flex justify-between items-center border-b border-zinc-900 pb-3">
-                <div>
-                    <span class="text-[9px] font-mono-tag text-amber-500 font-bold uppercase tracking-wider">NEW SPACE</span>
-                    <h3 class="text-sm font-bold text-white tracking-tight">Create a Community</h3>
-                </div>
-                <button onclick="closeCreateCommunityModal()" class="text-zinc-500 hover:text-white cursor-pointer text-xs p-1 font-bold">✕</button>
-            </div>
+    <div id="createCommunityModal" class="fixed inset-0 z-[160] studio-overlay" style="display:none;" role="dialog" aria-modal="true" aria-label="Create Community">
+        <div class="studio-shell">
+            <header class="studio-top-bar">
+                <button type="button" class="cr-hit-btn" onclick="closeCreateCommunityModal()" aria-label="Back">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                </button>
+                <span class="studio-top-title">New Community</span>
+                <div style="width: 38px;"></div>
+            </header>
 
-            <div class="space-y-3.5 text-left">
-                <!-- What brings people together? -->
-                <div class="space-y-1.5">
-                    <label class="text-[10px] font-mono-tag text-zinc-400 uppercase tracking-wider font-bold">What brings people together?</label>
-                    <div class="grid grid-cols-2 gap-2" id="createCommunityTypeGroup">
-                        <button type="button" onclick="selectNewCommunityType('Interest')" class="comm-type-pill p-2.5 rounded-xl border border-amber-500/60 bg-amber-500/10 text-amber-400 text-xs font-mono-tag font-bold text-left flex items-center gap-2 cursor-pointer" data-type="Interest">
-                            <span>📸</span> <span>Interest</span>
-                        </button>
-                        <button type="button" onclick="selectNewCommunityType('Place')" class="comm-type-pill p-2.5 rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-400 text-xs font-mono-tag font-bold text-left flex items-center gap-2 cursor-pointer" data-type="Place">
-                            <span>🏀</span> <span>Place / Space</span>
-                        </button>
-                        <button type="button" onclick="selectNewCommunityType('Campus')" class="comm-type-pill p-2.5 rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-400 text-xs font-mono-tag font-bold text-left flex items-center gap-2 cursor-pointer" data-type="Campus">
-                            <span>🎓</span> <span>Campus</span>
-                        </button>
-                        <button type="button" onclick="selectNewCommunityType('Event')" class="comm-type-pill p-2.5 rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-400 text-xs font-mono-tag font-bold text-left flex items-center gap-2 cursor-pointer" data-type="Event">
-                            <span>⚡</span> <span>Event / Fest</span>
-                        </button>
+            <div class="studio-scroll">
+                <div class="studio-inner">
+                    <div class="studio-preview-card">
+                        <div class="monogram xl" id="createMonogram">KD</div>
+                        <div class="studio-preview-meta">
+                            <div class="studio-preview-name" id="createPreviewName">Untitled Community</div>
+                            <div class="studio-preview-sub" id="createPreviewSub">CAMPUS · APPROXIMATE AREA</div>
+                        </div>
                     </div>
-                </div>
 
-                <!-- Community Name -->
-                <div class="space-y-1">
-                    <label class="text-[10px] font-mono-tag text-zinc-400 uppercase tracking-wider font-bold">Community Name</label>
-                    <input type="text" id="newCommName" placeholder="e.g. North City Photography or Sunday Basketball" class="w-full bg-zinc-900 border border-zinc-800 focus:border-amber-500/60 rounded-xl px-3 py-2.5 text-xs text-white outline-none">
-                </div>
-
-                <!-- Description -->
-                <div class="space-y-1">
-                    <label class="text-[10px] font-mono-tag text-zinc-400 uppercase tracking-wider font-bold">Description / Purpose</label>
-                    <textarea id="newCommDesc" rows="2" placeholder="e.g. People capturing candid street shots around Supaul." class="w-full bg-zinc-900 border border-zinc-800 focus:border-amber-500/60 rounded-xl px-3 py-2 text-xs text-white outline-none resize-none"></textarea>
-                </div>
-
-                <!-- Visibility -->
-                <div class="space-y-1.5">
-                    <label class="text-[10px] font-mono-tag text-zinc-400 uppercase tracking-wider font-bold">Visibility</label>
-                    <div class="flex gap-2">
-                        <label class="flex-1 p-2.5 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center gap-2 cursor-pointer text-xs font-mono-tag text-zinc-300">
-                            <input type="radio" name="newCommVisibility" value="public" checked class="accent-amber-500">
-                            <span>Public (Open)</span>
-                        </label>
-                        <label class="flex-1 p-2.5 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center gap-2 cursor-pointer text-xs font-mono-tag text-zinc-300">
-                            <input type="radio" name="newCommVisibility" value="private" class="accent-amber-500">
-                            <span>Private (Invite)</span>
-                        </label>
+                    <div class="studio-field-block">
+                        <div class="studio-field-head">
+                            <label class="studio-field-label" for="newCommName">Community Name</label>
+                        </div>
+                        <input type="text" id="newCommName" class="studio-field-input" maxlength="60" placeholder="e.g., Campus Photography or Local Club" oninput="syncCreateStudioPreview()" />
                     </div>
-                </div>
-            </div>
 
-            <div class="pt-2 flex gap-2">
-                <button onclick="submitNewCommunity()" class="flex-1 py-3 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-xs rounded-xl uppercase font-mono-tag cursor-pointer transition shadow-lg">CREATE COMMUNITY</button>
-                <button onclick="closeCreateCommunityModal()" class="px-4 py-3 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 font-bold text-xs rounded-xl uppercase font-mono-tag cursor-pointer">Cancel</button>
+                    <div class="studio-field-block">
+                        <div class="studio-field-head">
+                            <span class="studio-field-label">Community Type</span>
+                        </div>
+                        <div class="studio-seg-grid" id="createCommunityTypeGroup">
+                            <button type="button" onclick="selectNewCommunityType('Campus')" class="comm-type-pill studio-seg-pill active" data-type="Campus">Campus</button>
+                            <button type="button" onclick="selectNewCommunityType('Neighborhood')" class="comm-type-pill studio-seg-pill" data-type="Neighborhood">Neighborhood</button>
+                            <button type="button" onclick="selectNewCommunityType('Creative Circle')" class="comm-type-pill studio-seg-pill" data-type="Creative Circle">Creative Circle</button>
+                            <button type="button" onclick="selectNewCommunityType('Local Club')" class="comm-type-pill studio-seg-pill" data-type="Local Club">Local Club</button>
+                        </div>
+                    </div>
+
+                    <div class="studio-field-block">
+                        <div class="studio-field-head">
+                            <label class="studio-field-label" for="newCommCity">Approximate Area</label>
+                        </div>
+                        <input type="text" id="newCommCity" class="studio-field-input" maxlength="80" placeholder="e.g., Indiranagar, Bengaluru" oninput="syncCreateStudioPreview()" />
+                        <p class="studio-privacy-note">Approximate context only. Exact coordinates are never stored or shared.</p>
+                    </div>
+
+                    <div class="studio-field-block">
+                        <div class="studio-field-head">
+                            <label class="studio-field-label" for="newCommDesc">Short Description</label>
+                            <span class="studio-field-counter" id="createDescCounter">0 / 140</span>
+                        </div>
+                        <textarea id="newCommDesc" class="studio-field-textarea" maxlength="140" placeholder="What brings people together in this space?" oninput="syncCreateStudioPreview()"></textarea>
+                    </div>
+
+                    <div class="studio-field-block">
+                        <div class="studio-field-head">
+                            <span class="studio-field-label">Guiding Rules</span>
+                            <button type="button" class="hairline-btn" onclick="addCreateRule()">+ Add Rule</button>
+                        </div>
+                        <div class="rule-editor-list" id="createRulesList"></div>
+                    </div>
+
+                    <div class="studio-field-block">
+                        <div class="studio-field-head">
+                            <span class="studio-field-label">Community Room on Launch</span>
+                        </div>
+                        <div class="studio-toggle-row">
+                            <div>
+                                <div class="studio-toggle-title">Enable Community Room</div>
+                                <div class="studio-toggle-sub">A calm field-journal room for members.</div>
+                            </div>
+                            <button type="button" id="createRoomToggle" class="studio-switch on" onclick="toggleCreateRoomOnLaunch()" aria-label="Enable Community Room" aria-pressed="true"></button>
+                        </div>
+                        <div class="studio-toggle-row">
+                            <div>
+                                <div class="studio-toggle-title">Access Mode</div>
+                                <div class="studio-toggle-sub" id="createAccessLabel">Open to Members</div>
+                            </div>
+                            <button type="button" id="createAccessBtn" class="hairline-btn" onclick="toggleCreateAccessMode()">Switch to Invite Only</button>
+                        </div>
+                    </div>
+
+                    <button type="button" id="createSubmitBtn" onclick="submitNewCommunity()" class="studio-primary-submit">CREATE COMMUNITY</button>
+                </div>
             </div>
         </div>
     </div>
@@ -3722,187 +3776,198 @@
 
 
     <!-- ===================================================================
-         CREATOR OPERATIONS MODAL
+         SCREEN 04 — STEWARDSHIP CONSOLE ("Stewardship Console")
          =================================================================== -->
-    <div id="creatorOperationsModal" class="fixed inset-0 bg-black/85 apple-blur z-[160] flex items-end justify-center pb-6" style="display:none;">
-        <div class="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-3xl p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto no-scroll text-left">
-            <div class="flex justify-between items-center border-b border-zinc-900 pb-3">
-                <div class="space-y-0.5">
-                    <span class="text-[9px] font-mono-tag text-amber-500 font-bold uppercase tracking-wider" id="opsModalSubhead">OWNER CONTROLS</span>
-                    <h3 class="text-sm font-bold text-white tracking-tight" id="opsModalTitle">Community Operations</h3>
+    <div id="creatorOperationsModal" class="fixed inset-0 z-[160] studio-overlay" style="display:none;" role="dialog" aria-modal="true" aria-label="Stewardship Console">
+        <div class="studio-shell">
+            <header class="studio-top-bar">
+                <button type="button" class="cr-hit-btn" onclick="closeCreatorOperationsModal()" aria-label="Back to Hub">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                </button>
+                <span class="studio-top-title" id="opsModalTitle">Stewardship Console</span>
+                <button type="button" class="hairline-btn" onclick="closeCreatorOperationsModal(); openCreateCommunityModal();">+ NEW</button>
+            </header>
+
+            <div class="studio-scroll">
+                <div class="studio-console-inner">
+                    <span id="opsModalSubhead" class="sr-only">STEWARDSHIP CONSOLE</span>
+
+                    <!-- Managed Spaces Strip -->
+                    <div class="studio-console-section" id="opsAllCommunitiesSection">
+                        <div class="studio-console-label">Your Managed Spaces</div>
+                        <div class="studio-console-box" id="opsCommunitiesList">
+                            <div class="studio-empty-mono">Loading communities...</div>
+                        </div>
+                    </div>
+
+                    <!-- Scoped Active Community Stewardship -->
+                    <div id="opsScopedCommunityContainer" style="display:none;">
+                        <!-- 1. Community Identity -->
+                        <div class="studio-console-section">
+                            <div class="studio-console-label">Community Identity</div>
+                            <div class="studio-console-box">
+                                <div id="opsScopedCommunityCard" style="display:none;"></div>
+                                <div class="studio-field-block" style="margin-bottom: 12px;">
+                                    <label class="studio-field-label" for="opsSettingName">Name</label>
+                                    <input id="opsSettingName" class="studio-field-input" style="margin-top: 5px;" type="text" maxlength="60" />
+                                </div>
+                                <div class="studio-field-block" style="margin-bottom: 12px;">
+                                    <label class="studio-field-label" for="opsSettingCity">Approximate Area</label>
+                                    <input id="opsSettingCity" class="studio-field-input" style="margin-top: 5px;" type="text" maxlength="80" placeholder="e.g., Indiranagar, Bengaluru" />
+                                </div>
+                                <div class="studio-field-block" style="margin-bottom: 12px;">
+                                    <label class="studio-field-label" for="opsSettingDesc">Description</label>
+                                    <textarea id="opsSettingDesc" class="studio-field-textarea" style="margin-top: 5px; min-height: 60px;" maxlength="500"></textarea>
+                                </div>
+                                <input id="opsSettingIcon" type="hidden" value="📍" />
+                                <input id="opsSettingVisibility" type="hidden" value="public" />
+                                <button type="button" id="opsSaveSettingsBtn" class="hairline-btn amber" onclick="submitCommunitySettings()">SAVE IDENTITY</button>
+                            </div>
+                        </div>
+
+                        <!-- 2. Room Stewardship -->
+                        <div class="studio-console-section">
+                            <div class="studio-console-label">Room Stewardship</div>
+                            <div class="studio-toggle-row">
+                                <div>
+                                    <div class="studio-toggle-title">Community Room Enabled</div>
+                                    <div class="studio-toggle-sub">Visible inside Community Hub.</div>
+                                </div>
+                                <button type="button" id="opsRoomEnabledSwitch" class="studio-switch on" onclick="toggleOpsRoomEnabled()" aria-label="Community Room Enabled"></button>
+                            </div>
+                            <div class="studio-toggle-row">
+                                <div>
+                                    <div class="studio-toggle-title">Quiet Mode (Pause Room)</div>
+                                    <div class="studio-toggle-sub">Members can read, composer locks.</div>
+                                </div>
+                                <button type="button" id="opsQuietModeSwitch" class="studio-switch" onclick="toggleOpsQuietMode()" aria-label="Quiet Mode"></button>
+                            </div>
+                            <div class="studio-console-box" style="border-top: none;">
+                                <label class="studio-field-label" for="opsPinnedNoticeInput">Pinned Notice</label>
+                                <div class="studio-inline-row" style="margin-top: 6px;">
+                                    <input id="opsPinnedNoticeInput" class="studio-field-input" style="padding: 7px 10px; font-size: 13px;" type="text" maxlength="280" placeholder="Pin a calm notice for members..." />
+                                    <button type="button" class="hairline-btn amber" style="height: 36px;" onclick="updateOpsPinnedNotice()">UPDATE</button>
+                                </div>
+
+                                <div style="margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+                                    <span class="studio-field-label">Access: <span id="opsConsoleAccessText" style="color: #f4f4f5;">Open</span></span>
+                                    <button type="button" class="hairline-btn" style="height: 28px;" onclick="toggleOpsAccessMode()">TOGGLE ACCESS</button>
+                                </div>
+
+                                <div class="studio-invite-bar">
+                                    <span id="opsInviteLinkText" class="truncate">Generating invite link...</span>
+                                    <button type="button" class="hairline-btn" style="height: 26px; shrink: 0;" onclick="copyOpsPrimaryInviteLink()">COPY</button>
+                                </div>
+
+                                <!-- Advanced Invite Controls -->
+                                <details class="studio-details" style="margin-top: 12px;">
+                                    <summary class="studio-details-summary">Manage Shareable Invites &amp; Limits (<span id="opsInvitesBadge">0</span>)</summary>
+                                    <div class="studio-details-body" id="opsInvitesListContainer">
+                                        <div class="studio-grid-2">
+                                            <div>
+                                                <label class="studio-field-label" for="opsInviteMaxUses">Max Uses</label>
+                                                <select id="opsInviteMaxUses" class="studio-select" style="margin-top: 4px;">
+                                                    <option value="1" selected>1 Use (Single)</option>
+                                                    <option value="5">5 Uses</option>
+                                                    <option value="10">10 Uses</option>
+                                                    <option value="25">25 Uses</option>
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label class="studio-field-label" for="opsInviteExpiry">Expiry</label>
+                                                <select id="opsInviteExpiry" class="studio-select" style="margin-top: 4px;">
+                                                    <option value="1">24 Hours</option>
+                                                    <option value="7" selected>7 Days</option>
+                                                    <option value="14">14 Days</option>
+                                                    <option value="30">30 Days</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div style="margin-top: 8px;">
+                                            <label class="studio-field-label" for="opsInviteUsername">Direct Invite Username (Optional)</label>
+                                            <input id="opsInviteUsername" class="studio-field-input" style="margin-top: 4px; padding: 7px 10px; font-size: 12.5px;" type="text" placeholder="@username" />
+                                        </div>
+                                        <button type="button" class="hairline-btn amber" style="width: 100%; height: 34px; margin-top: 10px;" onclick="submitCreateCommunityInvite()">+ Generate Secure Invite Link</button>
+                                        <div id="opsGeneratedInviteBox" class="studio-invite-ready" style="display:none;">
+                                            <div style="display:flex; justify-content:space-between; font-size:10px; margin-bottom:4px;">
+                                                <span class="mono" style="color:#f59e0b;">NEW INVITE READY</span>
+                                                <span id="opsGeneratedInviteCode" class="mono"></span>
+                                            </div>
+                                            <div class="studio-inline-row" style="margin-top:0;">
+                                                <input id="opsGeneratedInviteUrl" type="text" readonly class="studio-field-input" style="padding:5px 8px; font-size:11px;" />
+                                                <button type="button" class="hairline-btn" style="height:30px;" onclick="copyOpsGeneratedInviteUrl()">Copy</button>
+                                            </div>
+                                        </div>
+                                        <div id="opsInvitesItemsContainer" style="margin-top: 10px;">
+                                            <div class="studio-empty-mono">Loading invitations...</div>
+                                        </div>
+                                    </div>
+                                </details>
+                            </div>
+                        </div>
+
+                        <!-- 3. Moderation & Reports -->
+                        <div class="studio-console-section" id="opsReportsSection">
+                            <div class="studio-console-label">Moderation &amp; Reports</div>
+                            <div class="studio-console-box" id="opsReportsBox">
+                                <div class="studio-empty-mono">All clear. No notes awaiting review.</div>
+                            </div>
+                        </div>
+
+                        <!-- 4. Members Roster & Join Requests -->
+                        <div class="studio-console-section">
+                            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
+                                <span class="studio-console-label" style="margin-bottom:0;">Members Roster</span>
+                                <span class="studio-field-counter" id="opsJoinRequestsCounterWrap" style="display:none;">Requests: <span id="opsJoinReqsBadge">0</span></span>
+                            </div>
+                            <div id="opsJoinReqsListContainer" class="studio-console-box" style="margin-bottom: 10px; display:none;"></div>
+                            <div class="studio-console-box" id="opsMembersListContainer">
+                                <div class="studio-empty-mono">Loading roster...</div>
+                            </div>
+                        </div>
+
+                        <!-- 5. Community Rules -->
+                        <div class="studio-console-section">
+                            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
+                                <span class="studio-console-label" style="margin-bottom:0;">Community Rules</span>
+                                <div style="display:flex; gap:6px;">
+                                    <button type="button" class="hairline-btn" style="height:26px;" onclick="addConsoleRule()">+ ADD RULE</button>
+                                    <button type="button" id="opsSaveRulesBtn" class="hairline-btn amber" style="height:26px;" onclick="saveConsoleRules()">SAVE</button>
+                                </div>
+                            </div>
+                            <div class="rule-editor-list" id="consoleRulesList"></div>
+                        </div>
+
+                        <!-- 6. Ownership & Danger Zone -->
+                        <div class="studio-console-section">
+                            <details class="studio-details" style="margin-bottom: 16px;">
+                                <summary class="studio-details-summary">Transfer Ownership</summary>
+                                <div class="studio-console-box" style="border-top:none;">
+                                    <p style="font-size:12px; color:#a1a1aa; margin-bottom:10px; line-height:1.45;">Transfer community ownership to another active member. You will remain an appointed moderator.</p>
+                                    <input id="opsTransferTarget" class="studio-field-input" style="margin-bottom:8px;" type="text" placeholder="New owner user ID or @handle" />
+                                    <input id="opsTransferConfirm" class="studio-field-input" style="margin-bottom:10px; text-transform:uppercase;" type="text" placeholder="Type TRANSFER to confirm" />
+                                    <button type="button" class="hairline-btn" style="border-color: rgba(245, 158, 11, 0.42); color: #f59e0b;" onclick="submitTransferOwnership()">TRANSFER OWNERSHIP</button>
+                                </div>
+                            </details>
+
+                            <div class="studio-console-label" style="color: #ef4444;">Danger Zone</div>
+                            <div class="studio-danger-zone">
+                                <div style="font-size: 13.5px; font-weight: 600; color: #f4f4f5;">Archive Community</div>
+                                <p style="font-size: 12.5px; color: #a1a1aa; margin: 4px 0 12px; line-height: 1.45;">
+                                    Archiving locks new moments and pauses the Community Room permanently.
+                                </p>
+                                <button type="button" class="hairline-btn danger" onclick="toggleOpsArchiveConfirm()">ARCHIVE COMMUNITY</button>
+
+                                <div class="studio-archive-confirm-box" id="opsArchiveConfirmBox">
+                                    <p class="mono" style="font-size: 10px; color: #a1a1aa; margin-bottom: 8px; letter-spacing: 0.06em;">TYPE COMMUNITY NAME TO CONFIRM:</p>
+                                    <input id="opsCloseConfirm" class="studio-field-input" style="margin-bottom: 10px;" type="text" placeholder="Exact Community Name" />
+                                    <button type="button" id="opsConfirmArchiveBtn" class="hairline-btn danger" onclick="submitCloseCommunity()">CONFIRM ARCHIVE</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
-                <button onclick="closeCreatorOperationsModal()" class="text-zinc-500 hover:text-white cursor-pointer text-xs p-1 font-bold">✕</button>
             </div>
-
-            <!-- Scoped Active Community Management Container -->
-            <div id="opsScopedCommunityContainer" class="space-y-3" style="display:none;">
-                <!-- Owner Controls Sub-tabs -->
-                <div class="flex items-center gap-1 p-1 bg-zinc-900/90 rounded-2xl border border-white/[.04] text-[10px] font-mono-tag">
-                    <button type="button" id="opsTabBtnOverview" onclick="switchOpsTab('overview')" class="flex-1 py-1.5 rounded-xl font-bold uppercase text-center bg-amber-500 text-black shadow transition-all cursor-pointer">Overview</button>
-                    <button type="button" id="opsTabBtnSettings" onclick="switchOpsTab('settings')" class="flex-1 py-1.5 rounded-xl font-bold uppercase text-center text-zinc-400 hover:text-white transition-all cursor-pointer">Settings</button>
-                    <button type="button" id="opsTabBtnMembers" onclick="switchOpsTab('members')" class="flex-1 py-1.5 rounded-xl font-bold uppercase text-center text-zinc-400 hover:text-white transition-all cursor-pointer">Members</button>
-                    <button type="button" id="opsTabBtnOwnership" onclick="switchOpsTab('ownership')" class="flex-1 py-1.5 rounded-xl font-bold uppercase text-center text-zinc-400 hover:text-white transition-all cursor-pointer">Ownership</button>
-                </div>
-
-                <!-- Tab Panel: OVERVIEW -->
-                <div id="opsTabPanelOverview" class="space-y-3">
-                    <div id="opsScopedCommunityCard" class="p-3 rounded-2xl bg-zinc-900/80 border border-white/[.06] space-y-2">
-                        <!-- Populated dynamically -->
-                    </div>
-                    <!-- Quick Moderation Link -->
-                    <button id="opsOpenModDeskBtn" onclick="openCommunityModerationModal(state.activeCommunityId); closeCreatorOperationsModal();" class="w-full py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 hover:bg-amber-500/20 font-mono-tag text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer">
-                        <span>🛡️ OPEN SAFETY & MODERATION DESK</span>
-                    </button>
-                </div>
-
-                <!-- Tab Panel: SETTINGS -->
-                <div id="opsTabPanelSettings" class="space-y-3 font-mono-tag text-xs" style="display:none;">
-                    <div class="p-3.5 rounded-2xl bg-zinc-900/80 border border-white/[.06] space-y-2.5">
-                        <div class="space-y-1">
-                            <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Space Name</label>
-                            <input id="opsSettingName" type="text" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3 py-2 text-xs text-white outline-none font-sans">
-                        </div>
-                        <div class="space-y-1">
-                            <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Description</label>
-                            <textarea id="opsSettingDesc" rows="2" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3 py-2 text-xs text-white outline-none font-sans resize-none"></textarea>
-                        </div>
-                        <div class="grid grid-cols-2 gap-2">
-                            <div class="space-y-1">
-                                <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Icon (Emoji)</label>
-                                <input id="opsSettingIcon" type="text" maxlength="4" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3 py-2 text-xs text-white outline-none font-sans">
-                            </div>
-                            <div class="space-y-1">
-                                <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Visibility</label>
-                                <select id="opsSettingVisibility" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-2.5 py-2 text-xs text-white outline-none font-sans">
-                                    <option value="public">Public</option>
-                                    <option value="private">Private</option>
-                                </select>
-                            </div>
-                        </div>
-                        <button type="button" id="opsSaveSettingsBtn" onclick="submitCommunitySettings()" class="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs tracking-wider transition-all cursor-pointer">
-                            Save Settings
-                        </button>
-                    </div>
-                </div>
-
-                <!-- Tab Panel: MEMBERS -->
-                <div id="opsTabPanelMembers" class="space-y-2.5 font-mono-tag text-xs" style="display:none;">
-                    <div class="flex items-center justify-between px-1">
-                        <span class="text-[9px] text-zinc-400 uppercase tracking-widest font-bold">Community Members</span>
-                        <div class="flex items-center gap-1 text-[9px]">
-                            <button type="button" id="opsMemberSubtabList" onclick="switchOpsMemberSubtab('list')" class="px-2 py-0.5 rounded bg-zinc-800 text-amber-400 font-bold cursor-pointer">Members</button>
-                            <button type="button" id="opsMemberSubtabReqs" onclick="switchOpsMemberSubtab('reqs')" class="px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 font-bold hover:text-white cursor-pointer">Join Requests (<span id="opsJoinReqsBadge">0</span>)</button>
-                            <button type="button" id="opsMemberSubtabInvites" onclick="switchOpsMemberSubtab('invites')" class="px-2 py-0.5 rounded bg-zinc-900 text-zinc-400 font-bold hover:text-white cursor-pointer">Invites (<span id="opsInvitesBadge">0</span>)</button>
-                        </div>
-                    </div>
-                    <div id="opsMembersListContainer" class="space-y-1.5 max-h-56 overflow-y-auto pr-1">
-                        <div class="p-3 text-center text-zinc-500 text-[10px]">Loading members...</div>
-                    </div>
-                    <div id="opsJoinReqsListContainer" class="space-y-1.5 max-h-56 overflow-y-auto pr-1" style="display:none;">
-                        <div class="p-3 text-center text-zinc-500 text-[10px]">Loading join requests...</div>
-                    </div>
-                    <div id="opsInvitesListContainer" class="space-y-3 max-h-72 overflow-y-auto pr-1" style="display:none;">
-                        <!-- Create Invite Link Section -->
-                        <div class="p-3 rounded-2xl bg-zinc-900/90 border border-white/[.06] space-y-2 text-[10px]">
-                            <div class="flex items-center justify-between">
-                                <span class="text-amber-400 font-bold uppercase tracking-wider text-[9px]">Create Shareable Invite</span>
-                                <span class="text-[8px] text-zinc-500">Owner Managed</span>
-                            </div>
-                            <div class="grid grid-cols-2 gap-2">
-                                <div class="space-y-1">
-                                    <label class="text-[8px] text-zinc-400 uppercase font-bold block">Max Uses</label>
-                                    <select id="opsInviteMaxUses" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-2 py-1 text-white text-[10px] outline-none">
-                                        <option value="1" selected>1 Use (Single)</option>
-                                        <option value="5">5 Uses</option>
-                                        <option value="10">10 Uses</option>
-                                        <option value="25">25 Uses</option>
-                                    </select>
-                                </div>
-                                <div class="space-y-1">
-                                    <label class="text-[8px] text-zinc-400 uppercase font-bold block">Expiry</label>
-                                    <select id="opsInviteExpiry" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-2 py-1 text-white text-[10px] outline-none">
-                                        <option value="1">24 Hours</option>
-                                        <option value="7" selected>7 Days</option>
-                                        <option value="14">14 Days</option>
-                                        <option value="30">30 Days</option>
-                                    </select>
-                                </div>
-                            </div>
-                            <div class="space-y-1">
-                                <label class="text-[8px] text-zinc-400 uppercase font-bold block">Direct Invite Username (Optional)</label>
-                                <input id="opsInviteUsername" type="text" placeholder="@username" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl px-2.5 py-1 text-white text-[10px] outline-none placeholder:text-zinc-600 font-mono-tag">
-                            </div>
-                            <button type="button" onclick="submitCreateCommunityInvite()" class="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-[10px] uppercase tracking-wider transition-all cursor-pointer shadow">
-                                + Generate Secure Invite Link
-                            </button>
-                            <!-- Generated Link Display -->
-                            <div id="opsGeneratedInviteBox" class="p-2 rounded-xl bg-zinc-950 border border-amber-500/30 space-y-1.5" style="display:none;">
-                                <div class="flex items-center justify-between text-[9px]">
-                                    <span class="text-amber-400 font-bold uppercase">New Invite Ready:</span>
-                                    <span id="opsGeneratedInviteCode" class="text-white font-mono font-bold"></span>
-                                </div>
-                                <div class="flex items-center gap-1.5">
-                                    <input id="opsGeneratedInviteUrl" type="text" readonly class="flex-1 bg-zinc-900 border border-zinc-800 rounded-lg px-2 py-1 text-[9px] text-zinc-300 font-mono truncate outline-none select-all">
-                                    <button type="button" onclick="copyOpsGeneratedInviteUrl()" class="px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 text-[9px] font-bold cursor-pointer shrink-0">Copy</button>
-                                </div>
-                            </div>
-                        </div>
-
-                        <!-- Active / Historical Invites List -->
-                        <div class="space-y-1.5">
-                            <span class="text-[9px] text-zinc-500 uppercase tracking-widest font-bold px-1 block">Active & Recent Invitations</span>
-                            <div id="opsInvitesItemsContainer" class="space-y-1.5">
-                                <div class="p-3 text-center text-zinc-500 text-[10px]">Loading invitations...</div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Tab Panel: OWNERSHIP -->
-                <div id="opsTabPanelOwnership" class="space-y-3 font-mono-tag text-xs" style="display:none;">
-                    <!-- Transfer Ownership -->
-                    <div class="p-3.5 rounded-2xl bg-zinc-900/80 border border-white/[.06] space-y-2">
-                        <span class="text-[9px] text-amber-400 font-bold uppercase tracking-wider block">Transfer Ownership</span>
-                        <p class="text-[10px] text-zinc-400 leading-relaxed font-sans">Transfer community ownership to another active member. You will remain an appointed moderator.</p>
-                        <div class="space-y-1">
-                            <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">New Owner User ID or Handle</label>
-                            <input id="opsTransferTarget" type="text" placeholder="e.g. u_abc123 or handle" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3 py-2 text-xs text-white outline-none font-sans">
-                        </div>
-                        <div class="space-y-1">
-                            <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Type "TRANSFER" to confirm</label>
-                            <input id="opsTransferConfirm" type="text" placeholder="TRANSFER" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3 py-2 text-xs text-white outline-none font-sans uppercase">
-                        </div>
-                        <button type="button" onclick="submitTransferOwnership()" class="w-full py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-400 hover:bg-amber-500/25 font-bold text-xs uppercase tracking-wider transition-all cursor-pointer">
-                            Transfer Ownership
-                        </button>
-                    </div>
-
-                    <!-- Close Community -->
-                    <div class="p-3.5 rounded-2xl bg-rose-950/20 border border-rose-900/40 space-y-2">
-                        <span class="text-[9px] text-rose-400 font-bold uppercase tracking-wider block">Close / Archive Space</span>
-                        <p class="text-[10px] text-zinc-400 leading-relaxed font-sans">Controlled archival freezes community updates. Moments remain preserved.</p>
-                        <div class="space-y-1">
-                            <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Type "CLOSE" to confirm</label>
-                            <input id="opsCloseConfirm" type="text" placeholder="CLOSE" class="w-full bg-zinc-950 border border-rose-800 focus:border-rose-500/50 rounded-xl px-3 py-2 text-xs text-white outline-none font-sans uppercase">
-                        </div>
-                        <button type="button" onclick="submitCloseCommunity()" class="w-full py-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-400 hover:bg-rose-500/25 font-bold text-xs uppercase tracking-wider transition-all cursor-pointer">
-                            Close & Archive Space
-                        </button>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Section: My Communities -->
-            <div class="space-y-1.5" id="opsAllCommunitiesSection">
-                <span class="text-[9px] font-mono-tag text-zinc-500 uppercase tracking-widest font-bold px-1">MY MANAGED COMMUNITIES</span>
-                <div class="space-y-1.5" id="opsCommunitiesList">
-                    <div class="p-2.5 rounded-xl bg-zinc-900 border border-white/[.04] text-xs text-zinc-400 font-mono-tag">Loading communities...</div>
-                </div>
-            </div>
-
-            <button onclick="closeCreatorOperationsModal()" class="w-full py-2.5 bg-zinc-900 hover:bg-zinc-850 text-zinc-300 font-bold text-xs rounded-xl uppercase font-mono-tag cursor-pointer">
-                Close
-            </button>
         </div>
     </div>
 
@@ -3947,25 +4012,25 @@
     </div>
 
     <!-- ===================================================================
-         COMMUNITY MODERATION DESK MODAL (PHASE 9: OWNER/ADMIN MODERATION)
+         COMMUNITY MODERATION DESK MODAL (ANALOG FIELD-JOURNAL STYLE)
          =================================================================== -->
-    <div id="communityModerationModal" class="fixed inset-0 bg-black/85 apple-blur z-[180] flex items-end justify-center pb-6" style="display:none;">
-        <div class="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-3xl p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto no-scroll text-left">
-            <div class="flex justify-between items-center border-b border-zinc-900 pb-3">
+    <div id="communityModerationModal" class="fixed inset-0 bg-black/85 apple-blur z-[180] flex items-center justify-center p-4" style="display:none;">
+        <div class="w-full max-w-md bg-[#09090b] border border-white/15 p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto no-scroll text-left">
+            <div class="flex justify-between items-center border-b border-white/10 pb-3">
                 <div class="space-y-0.5">
-                    <span class="text-[9px] font-mono-tag text-amber-500 font-bold uppercase tracking-wider">COMMUNITY SAFETY DESK</span>
-                    <h3 class="text-sm font-bold text-white tracking-tight">Moderation & Safety Reports</h3>
+                    <span class="text-[10px] font-mono-tag text-amber-500 font-bold uppercase tracking-wider">COMMUNITY SAFETY DESK</span>
+                    <h3 class="text-sm font-bold text-white tracking-tight">Moderation &amp; Safety Reports</h3>
                 </div>
                 <button onclick="closeCommunityModerationModal()" class="text-zinc-500 hover:text-white cursor-pointer text-xs p-1 font-bold">✕</button>
             </div>
 
             <!-- Reports List -->
-            <div class="space-y-2 max-h-72 overflow-y-auto no-scroll" id="moderationReportsList">
-                <div class="p-3 rounded-xl bg-zinc-900 text-xs text-zinc-400 font-mono-tag text-center">Loading pending reports...</div>
+            <div class="space-y-2 max-h-80 overflow-y-auto no-scroll" id="moderationReportsList">
+                <div class="studio-empty-mono">Loading pending reports...</div>
             </div>
 
-            <button onclick="closeCommunityModerationModal()" class="w-full py-2.5 bg-zinc-900 hover:bg-zinc-850 text-white font-bold text-xs rounded-xl uppercase font-mono-tag cursor-pointer">
-                Done
+            <button onclick="closeCommunityModerationModal()" class="hairline-btn" style="width:100%; height:36px;">
+                DONE
             </button>
         </div>
     </div>
@@ -5524,58 +5589,51 @@
         </div>
     </div>
 
-    <!-- PUBLISH COLLECTIVE MEMORY MODAL (Curator/Owner Archive Publishing) -->
-    <div id="publishCollectiveMemoryModal" class="absolute inset-0 z-[9999] bg-black/85 backdrop-blur-md flex items-center justify-center p-4" style="display:none;">
-        <div class="w-full max-w-sm rounded-3xl bg-[#121214] border border-white/[.1] p-6 space-y-4 shadow-2xl animate-in zoom-in-95 duration-200 text-zinc-200 max-h-[90vh] flex flex-col">
-            <div class="flex items-center justify-between pb-2 border-b border-zinc-800 shrink-0">
-                <div class="flex items-center gap-2">
-                    <span class="text-base text-amber-400">🏛️</span>
-                    <div>
-                        <h3 class="text-sm font-bold text-white tracking-tight">Publish Collective Memory</h3>
-                        <p class="text-[10px] text-zinc-400 font-mono-tag">Preserve community moments as living history</p>
-                    </div>
+    <!-- PUBLISH COLLECTIVE MEMORY MODAL (Curator/Owner Chapter Publishing — Analog Field-Journal) -->
+    <div id="publishCollectiveMemoryModal" class="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-4" style="display:none;">
+        <div class="w-full max-w-sm bg-[#09090b] border border-white/18 p-5 space-y-4 shadow-2xl text-zinc-200 max-h-[90vh] flex flex-col">
+            <div class="flex items-start justify-between pb-3 border-b border-white/10 shrink-0">
+                <div>
+                    <span class="text-[10px] font-mono-tag text-amber-400 uppercase tracking-wider font-semibold">COLLECTIVE MEMORY</span>
+                    <h3 class="text-sm font-semibold text-white tracking-tight mt-0.5">Publish Collective Memory</h3>
+                    <p class="text-xs text-zinc-400 mt-0.5">Create a new editorial chapter for your community timeline.</p>
                 </div>
-                <button type="button" onclick="closePublishCollectiveMemoryModal()" class="text-zinc-500 hover:text-white text-base cursor-pointer p-1">✕</button>
+                <button type="button" onclick="closePublishCollectiveMemoryModal()" class="text-zinc-500 hover:text-white text-sm cursor-pointer p-1">✕</button>
             </div>
 
-            <div class="space-y-3 font-mono-tag overflow-y-auto flex-1 pr-1">
+            <div class="space-y-3 overflow-y-auto flex-1 pr-1">
                 <div class="space-y-1">
-                    <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Archive Title *</label>
-                    <input id="memPublishTitle" type="text" placeholder="e.g. Winter Semester Commencement 2026" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none font-sans transition-colors">
+                    <label class="studio-field-label" for="memPublishTitle">Chapter Title *</label>
+                    <input id="memPublishTitle" type="text" placeholder="Chapter title (e.g., Winter Courtyard)" class="studio-field-input" />
                 </div>
                 <div class="space-y-1">
-                    <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">What Happened Here (Story / Recap)</label>
-                    <textarea id="memPublishStory" rows="2" placeholder="Describe the atmosphere, shared experience, and collective energy..." class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none font-sans transition-colors resize-none"></textarea>
+                    <label class="studio-field-label" for="memPublishStory">Short Curator Note</label>
+                    <textarea id="memPublishStory" rows="2" placeholder="Describe the shared moment..." class="studio-field-textarea" style="min-height:60px;"></textarea>
                 </div>
-                <div class="grid grid-cols-2 gap-2">
+                <div class="studio-grid-2">
                     <div class="space-y-1">
-                        <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Theme / Category</label>
-                        <input id="memPublishTheme" type="text" placeholder="e.g. Campus Life" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3 py-2 text-xs text-white outline-none font-sans transition-colors">
+                        <label class="studio-field-label" for="memPublishTheme">Theme</label>
+                        <input id="memPublishTheme" type="text" placeholder="e.g., Campus Life" class="studio-field-input" style="padding:8px 10px; font-size:12.5px;" />
                     </div>
                     <div class="space-y-1">
-                        <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Year</label>
-                        <input id="memPublishYear" type="text" placeholder="e.g. 2026" class="w-full bg-zinc-950 border border-zinc-700 focus:border-amber-500/50 rounded-xl px-3 py-2 text-xs text-white outline-none font-sans transition-colors">
+                        <label class="studio-field-label" for="memPublishYear">Year</label>
+                        <input id="memPublishYear" type="text" placeholder="e.g., 2026" class="studio-field-input" style="padding:8px 10px; font-size:12.5px;" />
                     </div>
                 </div>
                 <div class="space-y-1">
                     <div class="flex items-center justify-between">
-                        <label class="text-[9px] text-zinc-400 uppercase tracking-widest block font-bold">Select Moments to Archive *</label>
-                        <span id="memPublishSelectedCount" class="text-[9px] text-amber-400 font-bold">0 selected</span>
+                        <label class="studio-field-label">Select Moments to Archive *</label>
+                        <span id="memPublishSelectedCount" class="font-mono-tag text-[10px] text-amber-400">0 selected</span>
                     </div>
-                    <div id="memPublishMomentsList" class="space-y-2 max-h-48 overflow-y-auto p-1 rounded-xl bg-zinc-950 border border-white/[.05]">
-                        <div class="py-4 text-center text-[10px] text-zinc-500 font-mono-tag">Loading moments...</div>
+                    <div id="memPublishMomentsList" class="space-y-1.5 max-h-44 overflow-y-auto p-1.5 bg-black border border-white/10">
+                        <div class="studio-empty-mono">Loading moments...</div>
                     </div>
                 </div>
             </div>
 
-            <div class="space-y-2 pt-2 border-t border-zinc-800 shrink-0 font-mono-tag">
-                <button type="button" id="memPublishSubmitBtn" onclick="submitPublishCollectiveMemory()" class="w-full py-3 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-xs rounded-xl tracking-wider transition-all flex items-center justify-center gap-2 cursor-pointer shadow-lg active:scale-[0.98]">
-                    <span>Publish Archive</span>
-                    <span>→</span>
-                </button>
-                <button type="button" onclick="closePublishCollectiveMemoryModal()" class="w-full py-2 bg-zinc-900 text-zinc-400 hover:text-white text-xs rounded-xl cursor-pointer">
-                    Cancel
-                </button>
+            <div class="grid grid-cols-2 gap-2 pt-2 border-t border-white/10 shrink-0">
+                <button type="button" onclick="closePublishCollectiveMemoryModal()" class="hairline-btn" style="height:36px;">CANCEL</button>
+                <button type="button" id="memPublishSubmitBtn" onclick="submitPublishCollectiveMemory()" class="hairline-btn amber" style="height:36px;">PUBLISH</button>
             </div>
         </div>
     </div>
