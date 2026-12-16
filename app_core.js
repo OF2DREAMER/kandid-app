@@ -1562,7 +1562,14 @@ function switchScreenView(screenName) {
   if (screenName === "chat-shared" && composerShared) composerShared.style.display = "flex";
 
   var vp = document.getElementById('mainViewport');
-  if (vp) vp.scrollTop = 0;
+  if (vp) {
+    vp.scrollTop = 0;
+    if (screenName === 'community-room' || screenName === 'community-room-info') {
+      vp.style.paddingBottom = '0px';
+    } else {
+      vp.style.paddingBottom = '';
+    }
+  }
   if (typeof window !== 'undefined' && window._kandidNav && typeof window._kandidNav.onScreenSwitch === 'function') {
     window._kandidNav.onScreenSwitch(screenName, prevScreen);
   }
@@ -2544,33 +2551,34 @@ async function openCampusPage(campusName, initialTab) {
     );
   }
 
+  function _setCampusHubCleanStage(isClean) {
+    var hubContentEl = document.getElementById('campusHubContent');
+    if (!hubContentEl || !hubContentEl.classList) return;
+    if (typeof hubContentEl.classList.toggle === 'function') {
+      hubContentEl.classList.toggle('hub-clean-stage', Boolean(isClean));
+    } else if (typeof hubContentEl.classList.add === 'function' && typeof hubContentEl.classList.remove === 'function') {
+      if (isClean) hubContentEl.classList.add('hub-clean-stage');
+      else hubContentEl.classList.remove('hub-clean-stage');
+    }
+  }
+
   function renderCampusEmptyMomentsState(targetEl, isEligible, commId, commName) {
     if (!targetEl) return;
-    var cameraGlyphHtml =
-      '<div class="w-10 h-10 rounded-full bg-zinc-900 border border-white/[.07] flex items-center justify-center mx-auto text-zinc-300" aria-hidden="true">' +
-        '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">' +
-          '<path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h2.2a1 1 0 00.8-.4l1.1-1.5a1 1 0 01.8-.4h4.2a1 1 0 01.8.4L16 6.6a1 1 0 00.8.4H19a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>' +
-          '<circle cx="12" cy="13" r="3.25"/>' +
-        '</svg>' +
-      '</div>';
     if (isEligible) {
       targetEl.innerHTML =
-        '<div class="campus-empty-card text-center space-y-3">' +
-          cameraGlyphHtml +
-          '<div class="space-y-1">' +
-            '<h3 class="text-sm font-semibold text-white tracking-tight">Your community starts here.</h3>' +
-            '<p class="text-xs text-zinc-400 leading-relaxed max-w-[240px] mx-auto">Share a real moment with your community.</p>' +
-          '</div>' +
+        '<div class="campus-empty-card">' +
+          '<div class="hub-kicker font-mono-tag">RECENT MOMENTS</div>' +
+          '<h3>Your community starts here.</h3>' +
+          '<p>Share a real moment with your community.</p>' +
           '<button type="button" onclick="openCommunityMomentCapture(\'' + jsAttr(commId || '') + '\', \'' + jsAttr(commName || '') + '\')" class="campus-empty-cta">Share a moment</button>' +
         '</div>';
     } else {
       targetEl.innerHTML =
-        '<div class="campus-empty-card text-center space-y-2.5">' +
-          cameraGlyphHtml +
-          '<div class="space-y-1">' +
-            '<h3 class="text-sm font-semibold text-white tracking-tight">Your community starts here.</h3>' +
-            '<p class="text-xs text-zinc-400 leading-relaxed max-w-[240px] mx-auto">Join this community to share moments and experiences.</p>' +
-          '</div>' +
+        '<div class="campus-empty-card">' +
+          '<div class="hub-kicker font-mono-tag">RECENT MOMENTS</div>' +
+          '<h3>Your community starts here.</h3>' +
+          '<p>Join this community to share moments and experiences.</p>' +
+          '<button type="button" onclick="toggleJoinCommunity()" class="campus-empty-cta">[ + JOIN COMMUNITY ]</button>' +
         '</div>';
     }
   }
@@ -2587,14 +2595,17 @@ async function openCampusPage(campusName, initialTab) {
       'campusPageHostBtn',
       'campusPageConnectionCard',
       'campusPageReturnContextHeadline',
+      'campusMomentsToolbar',
       'campusMomentsToolbarAction',
       'campusNonMemberNotice',
+      'campusPagePeopleSection',
       'campusRoomDoorway'
     ];
     hideIds.forEach(function(id) {
       var el = document.getElementById(id);
       if (el) el.style.display = 'none';
     });
+    _setCampusHubCleanStage(false);
 
     var shareBtn = document.getElementById('campusShareMomentBtn');
     if (shareBtn) {
@@ -2802,10 +2813,12 @@ async function openCampusPage(campusName, initialTab) {
       var isEligibleMember = _isCommunityMomentEligible(c);
 
       var shareBtn = document.getElementById('campusShareMomentBtn');
+      var toolbarEl = document.getElementById('campusMomentsToolbar');
       var toolbarActionEl = document.getElementById('campusMomentsToolbarAction');
       var nonMemberNotice = document.getElementById('campusNonMemberNotice');
       var hasPopulatedMoments = Array.isArray(data.moments) && data.moments.length > 0;
 
+      _setCampusHubCleanStage(true);
       if (shareBtn) {
         shareBtn.style.display = isEligibleMember ? 'flex' : 'none';
         if (isEligibleMember) {
@@ -2815,6 +2828,9 @@ async function openCampusPage(campusName, initialTab) {
         } else {
           shareBtn.onclick = null;
         }
+      }
+      if (toolbarEl) {
+        toolbarEl.style.display = hasPopulatedMoments ? 'flex' : 'none';
       }
       if (toolbarActionEl) {
         toolbarActionEl.style.display = (isEligibleMember && hasPopulatedMoments) ? 'block' : 'none';
@@ -2879,40 +2895,56 @@ async function openCampusPage(campusName, initialTab) {
     var pulseState = (data.pulse && data.pulse.pulse_state) || (data.pulse && data.pulse.active_areas_count > 0 && Array.isArray(data.pulse.recent_pulse) && data.pulse.recent_pulse.length > 0 ? 'LIVE NOW' : 'QUIET RIGHT NOW');
     var activeAreasCount = (data.pulse && typeof data.pulse.active_areas_count === 'number') ? data.pulse.active_areas_count : 0;
     if (pulseState === 'LIVE NOW') {
-      if (pulseDotEl) pulseDotEl.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse';
+      if (pulseDotEl) {
+        pulseDotEl.style.display = 'inline-block';
+        pulseDotEl.className = 'w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse';
+      }
       if (pulseTagEl) {
-        pulseTagEl.textContent = '● LIVE NOW';
-        pulseTagEl.className = 'font-mono-tag text-[9px] uppercase tracking-[.2em] text-emerald-400 font-bold';
+        pulseTagEl.textContent = 'LIVE NOW';
+        pulseTagEl.className = 'campus-section-label font-mono-tag text-emerald-400';
       }
       if (pulseHeadingEl) pulseHeadingEl.textContent = 'An experience is happening across the community right now.';
-      if (activeAreasEl) activeAreasEl.textContent = activeAreasCount + ' active areas';
+      if (activeAreasEl) {
+        activeAreasEl.style.display = 'inline';
+        activeAreasEl.textContent = activeAreasCount + ' active areas';
+      }
     } else if (pulseState === 'ACTIVE') {
-      if (pulseDotEl) pulseDotEl.className = 'w-1.5 h-1.5 rounded-full bg-amber-500';
+      if (pulseDotEl) {
+        pulseDotEl.style.display = 'inline-block';
+        pulseDotEl.className = 'w-1.5 h-1.5 rounded-full bg-amber-500';
+      }
       if (pulseTagEl) {
-        pulseTagEl.textContent = '● ACTIVE';
-        pulseTagEl.className = 'font-mono-tag text-[9px] uppercase tracking-[.2em] text-amber-400 font-bold';
+        pulseTagEl.textContent = 'ACTIVE';
+        pulseTagEl.className = 'campus-section-label font-mono-tag text-amber-400';
       }
       if (pulseHeadingEl) pulseHeadingEl.textContent = 'Life is happening across the community.';
-      if (activeAreasEl) activeAreasEl.textContent = activeAreasCount + ' active areas';
+      if (activeAreasEl) {
+        activeAreasEl.style.display = 'inline';
+        activeAreasEl.textContent = activeAreasCount + ' active areas';
+      }
     } else {
-      if (pulseDotEl) pulseDotEl.className = 'w-1.5 h-1.5 rounded-full bg-zinc-600';
+      if (pulseDotEl) pulseDotEl.style.display = 'none';
       if (pulseTagEl) {
-        pulseTagEl.textContent = '○ QUIET RIGHT NOW';
-        pulseTagEl.className = 'font-mono-tag text-[9px] uppercase tracking-[.2em] text-zinc-500 font-bold';
+        pulseTagEl.textContent = 'QUIET RIGHT NOW';
+        pulseTagEl.className = 'campus-section-label font-mono-tag';
       }
       if (pulseHeadingEl) pulseHeadingEl.textContent = 'This space is calm right now. Shared moments will appear here.';
-      if (activeAreasEl) activeAreasEl.textContent = 'Quiet right now';
+      if (activeAreasEl) {
+        activeAreasEl.style.display = 'none';
+        activeAreasEl.textContent = 'Quiet right now';
+      }
     }
 
     if (data.pulse && Array.isArray(data.pulse.recent_pulse) && data.pulse.recent_pulse.length > 0) {
       if (pulseTilesEl) {
+        pulseTilesEl.style.display = 'flex';
         pulseTilesEl.innerHTML = '';
         data.pulse.recent_pulse.forEach(function(p) {
           var tile = document.createElement('div');
-          tile.className = 'w-20 shrink-0 p-2 rounded-xl bg-zinc-900 border border-white/10 space-y-1 cursor-pointer hover:border-amber-500/40 transition active:scale-95';
+          tile.className = 'hub-pulse-tile w-20 shrink-0 p-2 space-y-1 cursor-pointer hover:border-amber-500/40 transition active:scale-95';
           tile.onclick = function() { openPlacePage(p.area); };
           tile.innerHTML =
-            '<div class="w-full aspect-square rounded-lg overflow-hidden bg-black">' +
+            '<div class="w-full aspect-square overflow-hidden bg-black">' +
               '<img src="' + escapeHtml(p.main_img || '') + '" class="w-full h-full object-cover">' +
             '</div>' +
             '<p class="text-[10px] font-bold text-white truncate">' + escapeHtml(p.area) + '</p>' +
@@ -2921,14 +2953,15 @@ async function openCampusPage(campusName, initialTab) {
         });
 
         var pulseActionTile = document.createElement('div');
-        pulseActionTile.className = 'w-20 shrink-0 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-col items-center justify-center text-center cursor-pointer hover:bg-amber-500/20 active:scale-95 transition p-2';
+        pulseActionTile.className = 'w-20 shrink-0 border border-amber-500/40 bg-amber-500/10 flex flex-col items-center justify-center text-center cursor-pointer hover:bg-amber-500/20 active:scale-95 transition p-2';
         pulseActionTile.onclick = function() { openLivePulse(campusName); };
         pulseActionTile.innerHTML = '<span class="text-amber-400 text-xs font-bold font-mono-tag">OPEN</span><span class="text-[9px] text-amber-300 font-mono-tag font-bold">PULSE →</span>';
         pulseTilesEl.appendChild(pulseActionTile);
       }
     } else {
       if (pulseTilesEl) {
-        pulseTilesEl.innerHTML = '<div class="py-2 px-0.5 text-xs text-zinc-500">Quiet right now.</div>';
+        pulseTilesEl.style.display = 'none';
+        pulseTilesEl.innerHTML = '';
       }
     }
 
@@ -2937,7 +2970,7 @@ async function openCampusPage(campusName, initialTab) {
         areasListEl.innerHTML = '';
         data.areas.forEach(function(a) {
           var aRow = document.createElement('div');
-          aRow.className = 'p-2.5 rounded-xl bg-zinc-900/60 border border-white/[.04] flex items-center justify-between gap-2 cursor-pointer hover:border-amber-500/30 transition active:scale-95';
+          aRow.className = 'hub-area-row p-2.5 flex items-center justify-between gap-2 cursor-pointer hover:border-amber-500/30 transition active:scale-95';
           aRow.onclick = function() { openPlacePage(a.name); };
           aRow.innerHTML =
             '<span class="text-xs font-semibold text-white min-w-0 truncate">' + escapeHtml(a.name) + '</span>' +
@@ -2945,7 +2978,7 @@ async function openCampusPage(campusName, initialTab) {
           areasListEl.appendChild(aRow);
         });
       } else {
-        areasListEl.innerHTML = '<div class="py-2 text-center text-xs text-zinc-500">No areas tagged yet.</div>';
+        areasListEl.innerHTML = '<div class="hub-card-muted">No areas tagged yet.</div>';
       }
     }
 
@@ -2983,10 +3016,14 @@ async function openCampusPage(campusName, initialTab) {
           '</div>';
         }).join('');
       } else {
-        memoriesGridEl.innerHTML = '<div class="col-span-2 campus-empty-card text-center text-xs text-zinc-400">No collective memories published yet.</div>';
+        memoriesGridEl.innerHTML = '<p class="col-span-2 hub-card-muted">No collective memories published yet.</p>';
       }
     }
 
+    var peopleSectionEl = document.getElementById('campusPagePeopleSection');
+    if (peopleSectionEl) {
+      peopleSectionEl.style.display = (Array.isArray(data.people) && data.people.length > 0) ? 'block' : 'none';
+    }
     if (peopleListEl && Array.isArray(data.people)) {
       peopleListEl.innerHTML = data.people.map(function(u) {
         return '<div class="flex items-center justify-between gap-2 py-2 border-b border-zinc-900/80">' +
@@ -3006,6 +3043,7 @@ async function openCampusPage(campusName, initialTab) {
     );
     if (isRestricted) {
       if (tabBarEl) tabBarEl.style.display = 'none';
+      _setCampusHubCleanStage(false);
       var panelMoments = document.getElementById('campusPanelMoments');
       var panelPulse = document.getElementById('campusPanelPulse');
       var panelMemories = document.getElementById('campusPanelMemories');
@@ -3031,6 +3069,10 @@ async function openCampusPage(campusName, initialTab) {
       var shareBtn = document.getElementById('campusShareMomentBtn');
       if (shareBtn) shareBtn.style.display = 'none';
       var toolbarActionEl = document.getElementById('campusMomentsToolbarAction');
+      var hubContentLeave = document.getElementById('campusHubContent');
+      if (hubContentLeave && hubContentLeave.classList && typeof hubContentLeave.classList.add === 'function') hubContentLeave.classList.add('hub-clean-stage');
+      var toolbarLeaveEl = document.getElementById('campusMomentsToolbar');
+      if (toolbarLeaveEl) toolbarLeaveEl.style.display = isMomentsEmpty ? 'none' : 'flex';
       if (toolbarActionEl) toolbarActionEl.style.display = 'none';
       var nonMemberNotice = document.getElementById('campusNonMemberNotice');
       if (nonMemberNotice) nonMemberNotice.style.display = 'none';
@@ -4388,6 +4430,10 @@ async function toggleJoinCommunity(inviteCode) {
           openCommunityMomentCapture(state.activeCommunityId || '', name);
         };
       }
+      var hubContentJoin = document.getElementById('campusHubContent');
+      if (hubContentJoin && hubContentJoin.classList && typeof hubContentJoin.classList.add === 'function') hubContentJoin.classList.add('hub-clean-stage');
+      var toolbarEl = document.getElementById('campusMomentsToolbar');
+      if (toolbarEl) toolbarEl.style.display = isMomentsEmpty ? 'none' : 'flex';
       if (toolbarActionEl) toolbarActionEl.style.display = isMomentsEmpty ? 'none' : 'block';
       if (nonMemberNotice) nonMemberNotice.style.display = 'none';
       if (momentsEl && isMomentsEmpty && typeof window !== 'undefined' && typeof window._campusRenderEmptyMoments === 'function') {
@@ -4428,6 +4474,10 @@ async function toggleJoinCommunity(inviteCode) {
         shareBtn.style.display = 'none';
         shareBtn.onclick = null;
       }
+      var hubContentLeave = document.getElementById('campusHubContent');
+      if (hubContentLeave && hubContentLeave.classList && typeof hubContentLeave.classList.add === 'function') hubContentLeave.classList.add('hub-clean-stage');
+      var toolbarLeaveEl = document.getElementById('campusMomentsToolbar');
+      if (toolbarLeaveEl) toolbarLeaveEl.style.display = isMomentsEmpty ? 'none' : 'flex';
       if (toolbarActionEl) toolbarActionEl.style.display = 'none';
       if (nonMemberNotice) nonMemberNotice.style.display = isMomentsEmpty ? 'none' : 'block';
       if (momentsEl && isMomentsEmpty && typeof window !== 'undefined' && typeof window._campusRenderEmptyMoments === 'function') {
@@ -21946,7 +21996,7 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
 
     var compInput = document.getElementById('roomComposerInput');
     if (compInput) {
-      compInput.placeholder = 'Add a note to ' + (c.name || 'this community') + '...';
+      compInput.placeholder = 'Add a note...';
     }
 
     // Colophon Info Panel

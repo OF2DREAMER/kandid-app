@@ -290,19 +290,36 @@ body {
 /* ==========================================================================
    COMMUNITY HUB (MEMBER-SIDE PRESENTATION SCOPED TO #headerCampusPage & #screen-campus-page)
    ========================================================================== */
+#headerCampusPage {
+  height: 54px;
+  min-height: 54px;
+  padding: 0 10px;
+  background-color: #000000;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
 #headerCampusPage .campus-hub-back-btn,
 #headerCampusPage .campus-hub-more-btn {
-  min-height: 32px;
-  min-width: 32px;
+  min-height: 42px;
+  min-width: 42px;
+  color: #f4f4f5;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 9999px;
+  border-radius: 4px;
   transition: color 0.15s ease, background-color 0.15s ease;
 }
 
+#headerCampusPage #headerCampusTitle {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: #f4f4f5;
+}
+
+#headerCampusPage .campus-hub-back-btn:hover,
 #headerCampusPage .campus-hub-more-btn:hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: #09090a;
 }
 
 #headerCampusPage .campus-hub-back-btn:focus-visible,
@@ -316,51 +333,66 @@ body {
 }
 
 #screen-campus-page {
+  background-color: #000000;
+  padding: 0;
   padding-bottom: calc(var(--dock-offset, 0px) + var(--dock-height, 78px) + 28px);
 }
 
+#screen-campus-page .hub-content {
+  padding: 16px;
+}
+
+#screen-campus-page .hub-content.hub-clean-stage {
+  min-height: max(620px, calc(100dvh - 170px));
+}
+
+#screen-campus-page .hub-footer-meta {
+  padding: 0 16px 20px;
+}
+
 #screen-campus-page .campus-hub-header {
-  background: rgba(24, 24, 27, 0.42);
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 20px;
+  background: #09090a;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0;
   padding: 16px;
 }
 
 #screen-campus-page .campus-hub-type {
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 400;
   letter-spacing: 0.08em;
-  color: #a1a1aa;
+  color: #71717a;
   text-transform: uppercase;
 }
 
 #screen-campus-page .campus-hub-title {
-  font-size: 21px;
-  font-weight: 700;
-  line-height: 1.22;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
   letter-spacing: -0.02em;
   color: #f4f4f5;
   overflow-wrap: anywhere;
 }
 
 #screen-campus-page .campus-hub-meta {
-  font-size: 12px;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
   line-height: 1.4;
-  color: #a1a1aa;
+  color: #71717a;
   overflow-wrap: anywhere;
 }
 
 #screen-campus-page .campus-hub-desc {
   font-size: 13px;
-  line-height: 1.48;
-  color: #d4d4d8;
+  line-height: 1.55;
+  color: #a1a1aa;
 }
 
 #screen-campus-page .campus-join-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-family: 'JetBrains Mono', monospace;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -369,13 +401,13 @@ body {
 
 #screen-campus-page .campus-join-btn.is-primary {
   width: 100%;
-  min-height: 38px;
-  padding: 8px 16px;
-  border-radius: 12px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: 0;
   background: #f59e0b;
-  color: #09090b;
+  color: #000000;
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
   border: none;
   cursor: pointer;
 }
@@ -392,10 +424,10 @@ body {
 #screen-campus-page .campus-join-btn.is-secondary {
   width: auto;
   min-height: 32px;
-  padding: 5px 14px;
-  border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  padding: 5px 12px;
+  border-radius: 0;
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.12);
   color: #a1a1aa;
   font-size: 10px;
   cursor: pointer;
@@ -403,18 +435,18 @@ body {
 
 #screen-campus-page .campus-join-btn.is-secondary:hover {
   background: rgba(239, 68, 68, 0.08);
-  border-color: rgba(248, 113, 113, 0.28);
+  border-color: rgba(248, 113, 113, 0.32);
   color: #f87171;
 }
 
 #screen-campus-page .campus-join-btn.is-badge {
   width: auto;
   min-height: 28px;
-  padding: 4px 12px;
-  border-radius: 9999px;
-  background: rgba(245, 158, 11, 0.1);
-  border: 1px solid rgba(245, 158, 11, 0.22);
-  color: #fbbf24;
+  padding: 4px 10px;
+  border-radius: 0;
+  background: rgba(245, 158, 11, 0.06);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: #f59e0b;
   font-size: 10px;
   cursor: default;
 }
@@ -423,8 +455,8 @@ body {
   width: auto;
   min-height: 32px;
   padding: 5px 12px;
-  border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.04);
+  border-radius: 0;
+  background: #111113;
   border: 1px solid rgba(255, 255, 255, 0.08);
   color: #71717a;
   font-size: 10px;
@@ -432,39 +464,43 @@ body {
 }
 
 #screen-campus-page .campus-connection-strip {
-  padding: 10px 14px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 12px 16px;
+  border-radius: 0;
+  background: #09090a;
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 #screen-campus-page .community-tab-bar {
   display: flex;
-  align-items: center;
-  background: rgba(255, 255, 255, 0.03);
-  padding: 3px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  gap: 2px;
+  align-items: stretch;
+  background: #000000;
+  padding: 0;
+  border-radius: 0;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  gap: 0;
 }
 
 #screen-campus-page .community-tab-btn {
   flex: 1 1 0%;
   min-width: 0;
-  min-height: 34px;
-  padding: 7px 6px;
-  border-radius: 9px;
-  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 8.75px;
-  font-weight: 600;
+  height: 42px;
+  min-height: 42px;
+  padding: 0 4px;
+  border-radius: 0;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9.5px;
+  font-weight: 400;
   text-transform: uppercase;
-  letter-spacing: 0.015em;
+  letter-spacing: 0.07em;
   white-space: nowrap;
   color: #71717a;
   background: transparent;
-  border: 1px solid transparent;
+  border: none;
+  border-bottom: 1.5px solid transparent;
+  margin-bottom: -1px;
   cursor: pointer;
-  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+  transition: color 0.15s ease, border-color 0.15s ease;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -473,13 +509,13 @@ body {
 
 @media screen and (max-width: 374px) {
   #screen-campus-page .community-tab-btn {
-    font-size: 7.5px;
-    letter-spacing: -0.01em;
-    padding: 7px 4px;
+    font-size: 8px;
+    letter-spacing: 0.02em;
+    padding: 0 2px;
   }
 
   #screen-campus-page .campus-connection-strip {
-    padding: 9px 10px;
+    padding: 10px 12px;
   }
 
   #screen-campus-page .campus-connection-strip span:not([aria-hidden="true"]) {
@@ -489,7 +525,8 @@ body {
 
 @media (max-width: 640px) {
   #headerCampusPage {
-    padding-top: max(12px, env(safe-area-inset-top, 12px));
+    padding-top: env(safe-area-inset-top, 0px);
+    height: calc(54px + env(safe-area-inset-top, 0px));
   }
 }
 
@@ -498,10 +535,10 @@ body {
 }
 
 #screen-campus-page .community-tab-btn.active {
-  background: #1c1c20;
+  background: transparent;
   color: #f4f4f5;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: none;
+  border-bottom-color: #f4f4f5;
 }
 
 #screen-campus-page .community-tab-panel {
@@ -510,26 +547,105 @@ body {
 
 #screen-campus-page .campus-surface-card,
 #screen-campus-page .campus-empty-card {
-  background: rgba(24, 24, 27, 0.42);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 18px;
+  background: #09090a;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0;
+  padding: 16px;
+  margin-bottom: 12px;
+  text-align: left;
 }
 
-#screen-campus-page .campus-empty-card {
-  padding: 28px 20px;
+#screen-campus-page .campus-empty-card .hub-kicker,
+#screen-campus-page .hub-kicker {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #71717a;
+  margin-bottom: 6px;
+}
+
+#screen-campus-page .campus-empty-card h3,
+#screen-campus-page .hub-card-heading {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #f4f4f5;
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+
+#screen-campus-page .campus-empty-card h3 {
+  margin-top: 0;
+}
+
+#screen-campus-page .campus-empty-card p,
+#screen-campus-page .hub-card-muted {
+  font-size: 13px;
+  line-height: 1.55;
+  color: #a1a1aa;
+}
+
+#screen-campus-page .hub-pulse-heading {
+  font-size: 13px;
+  line-height: 1.55;
+  color: #e4e4e7;
+  font-weight: 400;
+}
+
+#screen-campus-page .hub-kicker-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+#screen-campus-page .hub-ctrl-btn {
+  background-color: #111113;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 0;
+}
+
+#screen-campus-page #campusPageCreatorControls {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#screen-campus-page .hub-lock-box {
+  width: 40px;
+  height: 40px;
+  background-color: #111113;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 0 auto;
+  color: #f59e0b;
+}
+
+#screen-campus-page .hub-pulse-tile,
+#screen-campus-page .hub-area-row {
+  background-color: #111113;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0;
 }
 
 #screen-campus-page .campus-empty-cta {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  margin-top: 14px;
+  height: 36px;
   min-height: 36px;
-  padding: 8px 18px;
-  border-radius: 9999px;
+  padding: 0 14px;
+  border-radius: 0;
   background: #f59e0b;
-  color: #09090b;
-  font-size: 12px;
+  color: #000000;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
   font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   cursor: pointer;
   transition: background-color 0.15s ease, transform 0.12s ease;
 }
@@ -543,7 +659,7 @@ body {
 }
 
 #headerCampusPage .campus-hub-eyebrow {
-  display: block;
+  display: none;
   font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.16em;
@@ -552,11 +668,12 @@ body {
 }
 
 #screen-campus-page .campus-section-label {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
+  font-weight: 400;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: #a1a1aa;
+  color: #71717a;
 }
 
 #screen-campus-page .campus-moments-toolbar {
@@ -1695,11 +1812,10 @@ video,
    COMMUNITY ROOM (ANALOG FIELD-JOURNAL PROTOTYPE DESIGN)
    ========================================================================== */
 #campusRoomDoorway {
-  width: calc(100% + 2rem);
-  margin-left: -1rem;
-  margin-right: -1rem;
+  width: 100%;
+  margin: 0;
   padding: 13px 16px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: none;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   background-color: #09090a;
   display: flex;
@@ -1895,6 +2011,11 @@ video,
 }
 
 /* Screen Containers */
+#appContainer:has(#screen-community-room.active) #mainViewport,
+#appContainer:has(#screen-community-room-info.active) #mainViewport {
+  padding-bottom: 0;
+}
+
 #screen-community-room,
 #screen-community-room-info {
   background-color: #000000;
@@ -2563,16 +2684,27 @@ video,
 
 #communityRoomComposer .composer-input {
   flex: 1;
+  min-width: 0;
   resize: none;
+  height: 42px;
   min-height: 42px;
   max-height: 120px;
   padding: 10px 6px;
   font-size: 14.5px;
-  line-height: 1.45;
+  line-height: 22px;
   color: #f4f4f5;
   background: transparent;
   border: none;
   outline: none;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+#communityRoomComposer .composer-input:placeholder-shown {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  height: 42px !important;
 }
 
 @media screen and (max-width: 640px) {
