@@ -356,11 +356,33 @@
 .mood-react-btn:active {
   transform: scale(0.92);
 }
+.mood-react-btn.is-reacting {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.85);
+  box-shadow: 0 0 16px rgba(245, 158, 11, 0.45);
+  transform: scale(1.08);
+}
 .mood-glyph {
   transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
 }
 .mood-react-btn:hover .mood-glyph {
   transform: scale(1.1);
+}
+.mood-react-btn.is-reacting .mood-glyph {
+  animation: moodReactPulse 0.7s ease-in-out infinite;
+}
+@keyframes moodReactPulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.18); opacity: 0.78; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mood-react-btn,
+  .mood-glyph,
+  .mood-react-btn.is-reacting,
+  .mood-react-btn.is-reacting .mood-glyph {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 .notif-item-enter { animation: fadeScale 0.3s cubic-bezier(0.16, 1, 0.3, 1) both; }
 @keyframes fadeScale {

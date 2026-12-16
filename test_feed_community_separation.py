@@ -2349,18 +2349,19 @@ function makeSandbox(initialCircle, opts) {
     await flushMicrotasks();
     const pCrDirectNewer = cr.s.loadConnectionRequests();
     await flushMicrotasks();
+    const crFriendReqs = cr.pending.filter(p => p.url === '/api/friend/requests');
     // Resolve newer direct call FIRST, then older call from loadNotifications()
-    cr.pending[2].resolve({
+    crFriendReqs[2].resolve({
       success: true,
       requests: [{ id: 'req_bob_fresh', name: 'Bob Fresh', handle: 'bob_fresh', campus: 'Bob Campus' }]
     });
     await pCrDirectNewer;
-    cr.pending[1].resolve({
+    crFriendReqs[1].resolve({
       success: true,
       requests: [{ id: 'req_bob_stale', name: 'Bob Stale', handle: 'bob_stale', campus: 'Old Campus' }]
     });
     await flushMicrotasks();
-    // Finish /api/notifications call spawned after loadConnectionRequests() in pCrViaNotif
+    // Finish /api/notifications call spawned alongside loadConnectionRequests() in pCrViaNotif
     const notifReq = cr.pending.find(p => p.url === '/api/notifications');
     if (notifReq) notifReq.resolve({ notifications: [], unreadCount: 0 });
     await pCrViaNotif;
