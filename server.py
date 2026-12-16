@@ -9762,6 +9762,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
     _STATIC_GZIP_MAX_ENTRIES = 32
     _STATIC_GZIP_EXTS = (".js", ".css", ".html", ".htm", ".json", ".svg", ".xml", ".txt")
     _STATIC_GZIP_MAX_RAW_BYTES = 5 * 1024 * 1024
+    _GZIP_MIN_BYTES = 1024
 
     # Sensitive/credential-bearing JSON responses are excluded from HTTP gzip
     # compression to prevent BREACH compression-oracle side-channel exposure.
@@ -9922,10 +9923,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return False
         return True
 
-    @staticmethod
-    def _gzip_compress_if_smaller(raw_bytes, min_bytes=1024, compresslevel=5):
+    @classmethod
+    def _gzip_compress_if_smaller(cls, raw_bytes, min_bytes=None, compresslevel=5):
         """Compress raw_bytes with gzip when payload reaches min_bytes and shrinks."""
-        if not raw_bytes or len(raw_bytes) < min_bytes:
+        threshold = cls._GZIP_MIN_BYTES if min_bytes is None else min_bytes
+        if not raw_bytes or len(raw_bytes) < threshold:
             return None
         compressed = gzip.compress(raw_bytes, compresslevel=compresslevel)
         return compressed if len(compressed) < len(raw_bytes) else None
@@ -9940,7 +9942,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return None
         if not stat.S_ISREG(st.st_mode):
             return None
-        if st.st_size < 1024 or st.st_size > cls._STATIC_GZIP_MAX_RAW_BYTES:
+        if st.st_size < cls._GZIP_MIN_BYTES or st.st_size > cls._STATIC_GZIP_MAX_RAW_BYTES:
             return None
         cache_key = (real_path, getattr(st, "st_mtime_ns", int(st.st_mtime)), st.st_size)
         with cls._STATIC_GZIP_LOCK:
@@ -10128,7 +10130,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
     def send_json(self, status: int, data: dict, headers: dict = None):
         body = json.dumps(data).encode("utf-8")
-        compressed = self._gzip_compress_if_smaller(body) if self._should_compress_json_response(status, data) else None
+        # Skip eligibility, route checks, payload key traversal, and gzip work for
+        # small payloads below _GZIP_MIN_BYTES; they are always sent uncompressed.
+        compressed = (
+            self._gzip_compress_if_smaller(body)
+            if len(body) >= self._GZIP_MIN_BYTES and self._should_compress_json_response(status, data)
+            else None
+        )
         if compressed is not None:
             body = compressed
             self._emit_vary_accept_encoding = True

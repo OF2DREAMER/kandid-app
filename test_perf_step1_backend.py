@@ -1417,6 +1417,319 @@ class Step1GzipSecurityRemediationTest(unittest.TestCase):
                 parsed = json.loads(plain.decode("utf-8"))
                 self.assertTrue(parsed.get("success"), path)
 
+    def test_05_small_responses_skip_eligibility_scanner_and_gzip(self):
+        # Seed a short-named community so POST /api/invite/create stays < 1,024 B
+        short_cid = "comm_rem_short"
+        conn = sqlite3.connect(server.DB_FILE)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO communities (id, name, type, description, city, creator_id, creator_handle, visibility, members_count) "
+                "VALUES (?, 'Short Club', 'Interest', 'Small invite club', 'Delhi', ?, 'rem_owner', 'public', 1)",
+                (short_cid, self.viewer_id),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'owner', 'active')",
+                (short_cid, self.viewer_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        small_cases = (
+            ("GET", "/api/ping", None, 200, "ordinary"),
+            ("POST", "/api/invite/create", {"community_id": short_cid}, 201, "sensitive_invite"),
+            ("GET", "/api/nonexistent-small-check", None, 404, "error"),
+        )
+        for method, path, body_obj, expected_status, label in small_cases:
+            with (
+                self.subTest(case=label, path=path),
+                patch.object(
+                    server.KandidHandler,
+                    "_should_compress_json_response",
+                    wraps=server.KandidHandler._should_compress_json_response,
+                    autospec=True,
+                ) as spy_elig,
+                patch.object(
+                    server.KandidHandler,
+                    "_payload_has_sensitive_keys",
+                    wraps=server.KandidHandler._payload_has_sensitive_keys,
+                ) as spy_scan,
+                patch.object(
+                    server.KandidHandler,
+                    "_gzip_compress_if_smaller",
+                    wraps=server.KandidHandler._gzip_compress_if_smaller,
+                ) as spy_gz_helper,
+                patch("gzip.compress", wraps=gzip.compress) as spy_gz_comp,
+            ):
+                st, hdrs, raw = self._http(method, path, body_obj=body_obj)
+                self.assertEqual(st, expected_status, (label, raw))
+                self.assertLess(len(raw), 1024, (label, len(raw)))
+                self.assertEqual(spy_elig.call_count, 0, label)
+                self.assertEqual(spy_scan.call_count, 0, label)
+                self.assertEqual(spy_gz_helper.call_count, 0, label)
+                self.assertEqual(spy_gz_comp.call_count, 0, label)
+                self.assertIsNone(hdrs.get("content-encoding"), label)
+                self.assertNotIn("accept-encoding", (hdrs.get("vary") or "").lower(), label)
+                self.assertEqual(int(hdrs.get("content-length", -1)), len(raw), label)
+                cc = hdrs.get("cache-control", "").lower()
+                self.assertIn("no-store", cc, label)
+                self.assertNotIn("public", cc, label)
+                parsed = json.loads(raw.decode("utf-8"))
+                if label == "sensitive_invite":
+                    self.assertIn("invite_code", parsed)
+
+
+class Step1GzipThresholdOptimizationTest(unittest.TestCase):
+    """Exact 1,023 / 1,024 / >1,024 serialized byte boundary tests for send_json()."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._orig_state = (
+            server.DB_FILE,
+            server.DATABASE_URL,
+            server.ENVIRONMENT,
+            server.APP_URL,
+        )
+        cls._tmpdir = tempfile.mkdtemp(prefix="kandid_gzip_thresh_")
+        server.DATABASE_URL = ""
+        server.DB_FILE = os.path.join(cls._tmpdir, "gzip_thresh.db")
+        server.ENVIRONMENT = "production"
+        server.APP_URL = "https://kindid.in"
+        server.init_db()
+
+        conn = sqlite3.connect(server.DB_FILE)
+        try:
+            conn.execute(
+                "INSERT INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, campus) "
+                "VALUES ('u_thr_1', 'thr1@example.test', 'thr_user', 'Threshold User', 'h', 's', 'user', 'active', 1, 1, 'North City')"
+            )
+            conn.execute(
+                "INSERT INTO posts (id, user_id, author_name, author_handle, campus, main_img, pip_img, caption, is_private, moderation_status, circle, created_at) "
+                "VALUES ('post_thr_1', 'u_thr_1', 'Threshold User', 'thr_user', 'North City', 'https://res.cloudinary.com/demo/image/upload/v1/m.jpg', '', '', 0, 'active', 'campus', '2032-03-01T10:00:00Z')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.KandidHandler)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            cls.httpd.shutdown()
+            cls.httpd.server_close()
+        finally:
+            server.DB_FILE, server.DATABASE_URL, server.ENVIRONMENT, server.APP_URL = cls._orig_state
+            shutil.rmtree(cls._tmpdir, ignore_errors=True)
+
+    def _get_feed(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                "/api/feed?circle=all",
+                headers={"Origin": "https://kindid.in", "Accept-Encoding": "gzip"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict((k.lower(), v) for k, v in resp.getheaders()), raw
+        finally:
+            conn.close()
+
+    def _set_post_caption(self, caption):
+        conn = sqlite3.connect(server.DB_FILE)
+        try:
+            conn.execute("UPDATE posts SET caption = ? WHERE id = 'post_thr_1'", (caption,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _exact_serialized_dict(base_dict, target_bytes, pad_key="pad"):
+        """Return a dict copy whose UTF-8 JSON encoding is exactly target_bytes."""
+        d = dict(base_dict)
+        d[pad_key] = ""
+        base_len = len(json.dumps(d).encode("utf-8"))
+        delta = target_bytes - base_len
+        if delta < 0:
+            raise ValueError(f"Base payload already {base_len} > {target_bytes}")
+        d[pad_key] = "x" * delta
+        actual = len(json.dumps(d).encode("utf-8"))
+        if actual != target_bytes:
+            raise AssertionError(f"Expected {target_bytes} serialized bytes, got {actual}")
+        return d
+
+    @staticmethod
+    def _invoke_send_json_direct(status, data, path="/api/feed?circle=all", accept_gzip=True):
+        import io
+        from email.message import Message
+
+        sent_headers = []
+        sent_status = []
+
+        class _DirectHandler(server.KandidHandler):
+            def __init__(self):
+                self.path = path
+                self.headers = Message()
+                if accept_gzip:
+                    self.headers["Accept-Encoding"] = "gzip"
+                self.wfile = io.BytesIO()
+                self._emit_vary_accept_encoding = False
+                self._cache_control_override = None
+
+            def send_response(self, code, message=None):
+                sent_status.append(code)
+
+            def send_header(self, name, value):
+                sent_headers.append((name.lower(), value))
+
+            def end_headers(self):
+                pass
+
+        handler = _DirectHandler()
+        handler.send_json(status, data)
+        return sent_status[0], dict(sent_headers), handler.wfile.getvalue()
+
+    def test_01_live_http_exact_1023_1024_1025_serialized_boundaries(self):
+        # Measure baseline empty-caption feed response bytes on real KandidHandler
+        self._set_post_caption("")
+        st0, _h0, raw0 = self._get_feed()
+        self.assertEqual(st0, 200)
+        base_len = len(raw0)
+        self.assertLess(base_len, 1023)
+
+        for target_size, expect_gz in ((1023, False), (1024, True), (1025, True)):
+            self._set_post_caption("A" * (target_size - base_len))
+            with (
+                self.subTest(serialized_bytes=target_size),
+                patch.object(
+                    server.KandidHandler,
+                    "_should_compress_json_response",
+                    wraps=server.KandidHandler._should_compress_json_response,
+                    autospec=True,
+                ) as spy_elig,
+                patch.object(
+                    server.KandidHandler,
+                    "_payload_has_sensitive_keys",
+                    wraps=server.KandidHandler._payload_has_sensitive_keys,
+                ) as spy_scan,
+                patch.object(
+                    server.KandidHandler,
+                    "_gzip_compress_if_smaller",
+                    wraps=server.KandidHandler._gzip_compress_if_smaller,
+                ) as spy_gz_helper,
+                patch("gzip.compress", wraps=gzip.compress) as spy_gz_comp,
+            ):
+                st, hdrs, wire = self._get_feed()
+                self.assertEqual(st, 200)
+                if not expect_gz:
+                    self.assertEqual(len(wire), target_size)
+                    self.assertEqual(spy_elig.call_count, 0)
+                    self.assertEqual(spy_scan.call_count, 0)
+                    self.assertEqual(spy_gz_helper.call_count, 0)
+                    self.assertEqual(spy_gz_comp.call_count, 0)
+                    self.assertIsNone(hdrs.get("content-encoding"))
+                    self.assertNotIn("accept-encoding", (hdrs.get("vary") or "").lower())
+                    self.assertEqual(int(hdrs.get("content-length", -1)), target_size)
+                else:
+                    self.assertEqual(spy_elig.call_count, 1)
+                    self.assertGreaterEqual(spy_scan.call_count, 1)
+                    self.assertEqual(spy_gz_helper.call_count, 1)
+                    self.assertEqual(spy_gz_comp.call_count, 1)
+                    self.assertEqual(hdrs.get("content-encoding"), "gzip")
+                    self.assertEqual(hdrs.get("vary"), "Origin, Accept-Encoding")
+                    self.assertEqual(int(hdrs.get("content-length", -1)), len(wire))
+                    decompressed = gzip.decompress(wire)
+                    self.assertEqual(len(decompressed), target_size)
+                    self.assertTrue(json.loads(decompressed.decode("utf-8"))["success"])
+
+    def test_02_direct_send_json_sensitive_and_error_boundary_checks(self):
+        # Small sensitive payload (< 1024 B): skips scanner and remains uncompressed
+        small_sensitive = {"success": True, "token": "tok_short_123"}
+        self.assertLess(len(json.dumps(small_sensitive).encode("utf-8")), 1024)
+        with (
+            patch.object(
+                server.KandidHandler,
+                "_should_compress_json_response",
+                wraps=server.KandidHandler._should_compress_json_response,
+                autospec=True,
+            ) as spy_elig,
+            patch.object(
+                server.KandidHandler,
+                "_payload_has_sensitive_keys",
+                wraps=server.KandidHandler._payload_has_sensitive_keys,
+            ) as spy_scan,
+            patch("gzip.compress", wraps=gzip.compress) as spy_gz_comp,
+        ):
+            st, hdrs, body = self._invoke_send_json_direct(200, small_sensitive)
+            self.assertEqual(st, 200)
+            self.assertEqual(spy_elig.call_count, 0)
+            self.assertEqual(spy_scan.call_count, 0)
+            self.assertEqual(spy_gz_comp.call_count, 0)
+            self.assertNotIn("content-encoding", hdrs)
+            self.assertEqual(int(hdrs["content-length"]), len(body))
+
+        # Exact 1,023 / 1,024 / 1,025 bytes on eligible non-sensitive vs sensitive vs error payloads
+        for target_size in (1023, 1024, 1025):
+            sens_payload = self._exact_serialized_dict({"success": True, "token": "tok_exact"}, target_size)
+            with (
+                self.subTest(kind="sensitive_key", size=target_size),
+                patch.object(
+                    server.KandidHandler,
+                    "_should_compress_json_response",
+                    wraps=server.KandidHandler._should_compress_json_response,
+                    autospec=True,
+                ) as spy_elig,
+                patch.object(
+                    server.KandidHandler,
+                    "_payload_has_sensitive_keys",
+                    wraps=server.KandidHandler._payload_has_sensitive_keys,
+                ) as spy_scan,
+                patch.object(
+                    server.KandidHandler,
+                    "_gzip_compress_if_smaller",
+                    wraps=server.KandidHandler._gzip_compress_if_smaller,
+                ) as spy_gz_helper,
+            ):
+                st, hdrs, body = self._invoke_send_json_direct(200, sens_payload)
+                self.assertEqual(st, 200)
+                self.assertNotIn("content-encoding", hdrs)
+                self.assertEqual(len(body), target_size)
+                self.assertEqual(spy_gz_helper.call_count, 0)
+                if target_size < 1024:
+                    self.assertEqual(spy_elig.call_count, 0)
+                    self.assertEqual(spy_scan.call_count, 0)
+                else:
+                    self.assertEqual(spy_elig.call_count, 1)
+                    self.assertEqual(spy_scan.call_count, 1)
+
+            err_payload = self._exact_serialized_dict({"success": False, "error": "Bad request"}, target_size)
+            with (
+                self.subTest(kind="error_status", size=target_size),
+                patch.object(
+                    server.KandidHandler,
+                    "_should_compress_json_response",
+                    wraps=server.KandidHandler._should_compress_json_response,
+                    autospec=True,
+                ) as spy_elig,
+                patch.object(
+                    server.KandidHandler,
+                    "_payload_has_sensitive_keys",
+                    wraps=server.KandidHandler._payload_has_sensitive_keys,
+                ) as spy_scan,
+                patch("gzip.compress", wraps=gzip.compress) as spy_gz_comp,
+            ):
+                st, hdrs, body = self._invoke_send_json_direct(400, err_payload)
+                self.assertEqual(st, 400)
+                self.assertNotIn("content-encoding", hdrs)
+                self.assertEqual(len(body), target_size)
+                self.assertEqual(spy_scan.call_count, 0)
+                self.assertEqual(spy_gz_comp.call_count, 0)
+                self.assertEqual(spy_elig.call_count, 0 if target_size < 1024 else 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
