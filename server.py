@@ -259,6 +259,7 @@ if CLOUDINARY_URL and (not CLOUDINARY_CLOUD_NAME or not CLOUDINARY_API_KEY or no
         CLOUDINARY_CLOUD_NAME = CLOUDINARY_CLOUD_NAME or _c_n
 
 CHAT_ATTACHMENTS_FOLDER = "kandid/chat_attachments"
+COMMUNITY_ROOM_ATTACHMENTS_FOLDER = "kandid/community_room_attachments"
 CHAT_ATTACHMENTS_MAX_BYTES = 10 * 1024 * 1024
 CHAT_ATTACHMENTS_PROXY_TIMEOUT_SECONDS = 15
 CHAT_ATTACHMENTS_DOWNLOAD_TTL_SECONDS = 60
@@ -801,6 +802,261 @@ def get_user_community_role(community_id, user_id, cursor):
             return role
         return "member"
     return None
+
+
+DEFAULT_COMMUNITY_ROOM_GUIDELINES = [
+    "Real notes, no performative noise.",
+    "Respect everyone\u2019s quiet and privacy.",
+    "No spam, promotions, or screenshots out of context.",
+]
+
+
+def _community_monogram_initials(name):
+    parts = [p for p in re.split(r"\s+", str(name or "").strip()) if p]
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[1][0]).upper()
+    if parts:
+        cleaned = re.sub(r"[^A-Za-z0-9]", "", parts[0])
+        return (cleaned[:2] or parts[0][:2]).upper()
+    return "KD"
+
+
+def _resolve_community_room_access(cursor, community_param, user):
+    """Resolve a community and validate active non-suspended membership for Room access.
+
+    Returns ``(status_code, error_payload, comm_dict, viewer_role, is_closed)``.
+    Hidden/removed/suspended communities return 404; non-members or suspended
+    members return 403; active members on closed/archived communities receive
+    ``comm_dict`` with ``is_closed=True`` (read-only access on GET).
+    """
+    target = str(community_param or "").strip()
+    if not target:
+        return 400, {"success": False, "error": "community_id is required", "code": "BAD_REQUEST"}, None, None, False
+
+    cursor.execute(
+        "SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?",
+        (target, target.lower(), target),
+    )
+    comm_row = cursor.fetchone()
+    if not comm_row:
+        return 404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"}, None, None, False
+
+    comm = dict(comm_row)
+    mod_status = (comm.get("moderation_status") or "").strip().lower()
+    comm_status = (comm.get("status") or "").strip().lower()
+    if mod_status in ("hidden", "removed", "suspended"):
+        return 404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"}, None, None, False
+
+    if not user:
+        return 401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, None, None, False
+
+    actual_cid = comm["id"]
+    viewer_role = get_user_community_role(actual_cid, user["id"], cursor)
+    if not viewer_role:
+        return 403, {
+            "success": False,
+            "error": "Join this community to enter its Community Room.",
+            "code": "MEMBERS_ONLY",
+            "community_id": actual_cid,
+        }, None, None, False
+
+    is_closed = (comm_status == "closed" or mod_status == "archived")
+    return 200, None, comm, viewer_role, is_closed
+
+
+def _room_author_initials(name, explicit_letter=None):
+    raw_name = str(name or "").strip()
+    if raw_name:
+        parts = [p for p in re.split(r"\s+", raw_name) if p]
+        if len(parts) >= 2:
+            return (parts[0][0] + parts[1][0]).upper()
+        cleaned = re.sub(r"[^A-Za-z0-9]", "", parts[0])
+        if cleaned:
+            return cleaned[:2].upper()
+    letter = str(explicit_letter or "").strip()
+    return (letter[:2] or "KD").upper()
+
+
+def _serialize_room_created_iso(raw_val):
+    dt = _parse_chat_utc_instant(raw_val)
+    if dt is not None:
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return str(raw_val or _utc_iso_now())
+
+
+def _get_community_room_guidelines(comm_dict):
+    raw_rules = str((comm_dict or {}).get("rules") or "").strip()
+    if raw_rules:
+        parsed = [re.sub(r"^\d+[\.\)]\s*", "", line).strip() for line in raw_rules.splitlines() if line.strip()]
+        if parsed:
+            return parsed[:8]
+    return list(DEFAULT_COMMUNITY_ROOM_GUIDELINES)
+
+
+def _get_room_active_members(cursor, actual_cid, creator_id, viewer_id, viewer_blocked_set):
+    cursor.execute(
+        """
+        SELECT cm.user_id, cm.role, cm.status, cm.joined_at,
+               u.name, u.handle, u.avatar_letter, u.role AS user_account_role
+        FROM community_members cm
+        JOIN users u ON cm.user_id = u.id
+        WHERE cm.community_id = ?
+          AND (cm.status IS NULL OR LOWER(TRIM(cm.status)) = 'active')
+          AND (u.role IS NULL OR LOWER(TRIM(u.role)) != 'banned')
+          AND NOT EXISTS (
+              SELECT 1 FROM community_suspensions cs
+              WHERE cs.user_id = cm.user_id AND cs.community_id = ?
+          )
+        ORDER BY
+          CASE LOWER(COALESCE(cm.role, 'member'))
+            WHEN 'owner' THEN 1
+            WHEN 'creator' THEN 1
+            WHEN 'admin' THEN 2
+            WHEN 'moderator' THEN 3
+            ELSE 4
+          END,
+          cm.joined_at ASC,
+          u.name ASC
+        """,
+        (actual_cid, actual_cid),
+    )
+    rows = [dict(r) for r in cursor.fetchall()]
+    seen_ids = set()
+    members = []
+    for r in rows:
+        uid = r["user_id"]
+        if uid in seen_ids:
+            continue
+        seen_ids.add(uid)
+        uname = str(r.get("name") or "Member").strip() or "Member"
+        uhandle = str(r.get("handle") or "member").strip().lstrip("@")
+        members.append({
+            "id": uid,
+            "name": uname,
+            "handle": f"@{uhandle}",
+            "initials": _room_author_initials(uname, r.get("avatar_letter")),
+            "role": (r.get("role") or "member").lower(),
+            "is_self": (uid == viewer_id),
+            "is_blocked": (uid != viewer_id and uid in viewer_blocked_set),
+        })
+
+    if creator_id and creator_id not in seen_ids:
+        cursor.execute(
+            """
+            SELECT u.id, u.name, u.handle, u.avatar_letter, u.role AS user_account_role
+            FROM users u
+            WHERE u.id = ?
+              AND (u.role IS NULL OR LOWER(TRIM(u.role)) != 'banned')
+              AND NOT EXISTS (
+                  SELECT 1 FROM community_suspensions cs
+                  WHERE cs.user_id = u.id AND cs.community_id = ?
+              )
+            """,
+            (creator_id, actual_cid),
+        )
+        crow = cursor.fetchone()
+        if crow:
+            cdict = dict(crow)
+            uname = str(cdict.get("name") or "Owner").strip() or "Owner"
+            uhandle = str(cdict.get("handle") or "owner").strip().lstrip("@")
+            members.insert(0, {
+                "id": creator_id,
+                "name": uname,
+                "handle": f"@{uhandle}",
+                "initials": _room_author_initials(uname, cdict.get("avatar_letter")),
+                "role": "owner",
+                "is_self": (creator_id == viewer_id),
+                "is_blocked": (creator_id != viewer_id and creator_id in viewer_blocked_set),
+            })
+    return members
+
+
+def _load_room_notification_mode(cursor, actual_cid, comm_name, viewer_id):
+    cursor.execute(
+        "SELECT notification_mode FROM community_room_preferences WHERE community_id = ? AND user_id = ? LIMIT 1",
+        (actual_cid, viewer_id),
+    )
+    prow = cursor.fetchone()
+    if prow:
+        mode = str(prow["notification_mode"] or "quiet").strip().lower()
+        if mode in ("all", "quiet", "muted"):
+            return mode
+    cursor.execute(
+        "SELECT 1 FROM community_mutes WHERE user_id = ? AND target_type = 'community' AND target_id IN (?, ?) LIMIT 1",
+        (viewer_id, actual_cid, comm_name or actual_cid),
+    )
+    if cursor.fetchone():
+        return "muted"
+    return "quiet"
+
+
+def _serialize_room_entry(row, viewer_id, viewer_role, viewer_blocked_set, mutual_blocked_set):
+    uid = row["user_id"]
+    author_name = str(row.get("author_name") or "Member").strip() or "Member"
+    author_handle = str(row.get("author_handle") or "member").strip().lstrip("@")
+    author_initials = _room_author_initials(author_name, row.get("author_avatar_letter"))
+    is_self = (uid == viewer_id)
+    is_deleted = bool(row.get("is_deleted"))
+    is_blocked_by_me = (not is_self and uid in viewer_blocked_set)
+    is_blocked_mutual = (not is_self and uid in mutual_blocked_set)
+
+    reply_to = None
+    if row.get("reply_to_id") and not is_deleted and not is_blocked_mutual:
+        rep_uid = row.get("reply_author_id") or ""
+        rep_deleted = bool(row.get("reply_is_deleted"))
+        rep_blocked = bool(rep_uid and rep_uid != viewer_id and rep_uid in mutual_blocked_set)
+        rep_author = str(row.get("reply_author_name") or "Member").strip() or "Member"
+        if rep_deleted:
+            rep_snippet = "Original note removed"
+        elif rep_blocked:
+            rep_snippet = "Note from blocked member"
+        else:
+            rep_text = str(row.get("reply_content") or "").strip()
+            rep_cap = str(row.get("reply_caption") or "").strip()
+            rep_has_photo = bool(row.get("reply_media_url"))
+            rep_snippet = rep_text or rep_cap or ("Photo plate" if rep_has_photo else "Note")
+        reply_to = {
+            "id": row["reply_to_id"],
+            "author_id": rep_uid,
+            "author_name": rep_author,
+            "snippet": rep_snippet[:180],
+        }
+
+    if is_deleted or is_blocked_mutual:
+        content = ""
+        media_url = ""
+        media_caption = ""
+        attachment_id = ""
+    else:
+        content = row.get("content") or ""
+        raw_media = row.get("media_url") or ""
+        media_url = raw_media if is_safe_community_room_media_url(raw_media) else ""
+        media_caption = row.get("media_caption") or ""
+        attachment_id = row.get("attachment_id") or ""
+
+    can_delete = (not is_deleted) and (
+        is_self or viewer_role in ("owner", "admin", "moderator")
+    )
+    return {
+        "id": row["id"],
+        "community_id": row["community_id"],
+        "author_id": uid,
+        "author_name": author_name,
+        "author_handle": f"@{author_handle}",
+        "author_initials": author_initials,
+        "text": content,
+        "media_url": media_url,
+        "media_caption": media_caption,
+        "attachment_id": attachment_id,
+        "reply_to": reply_to,
+        "random_id": row.get("random_id") or "",
+        "created_at": _serialize_room_created_iso(row.get("created_at")),
+        "is_self": is_self,
+        "deleted": is_deleted,
+        "blocked": is_blocked_by_me,
+        "blocked_hidden": bool(is_blocked_mutual and not is_blocked_by_me),
+        "can_delete": can_delete,
+    }
 
 def _moment_ref(value):
     """Return (ref, malformed) for a community/cluster reference column.
@@ -1765,6 +2021,7 @@ def start_drop_lifecycle_scheduler(interval_seconds=15):
 
 os.makedirs(os.path.join(STATIC_DIR, "data"), exist_ok=True)
 os.makedirs(os.path.join(STATIC_DIR, "data", "chat_attachments"), exist_ok=True)
+os.makedirs(os.path.join(STATIC_DIR, "data", "community_room_attachments"), exist_ok=True)
 os.makedirs(os.path.join(STATIC_DIR, "uploads", "moments"), exist_ok=True)
 os.makedirs(os.path.join(STATIC_DIR, "uploads", "audio"), exist_ok=True)
 os.makedirs(os.path.join(STATIC_DIR, "uploads", "avatars"), exist_ok=True)
@@ -1946,8 +2203,8 @@ def _sign_cloudinary_params(params: dict, api_secret: str) -> str:
     return hashlib.sha1(to_sign.encode("utf-8")).hexdigest()
 
 
-def _upload_chat_attachment_to_cloudinary(raw_bytes: bytes, mime_type: str, att_id: str, fallback_ext: str) -> dict:
-    """Upload private chat attachment to Cloudinary using type='authenticated'.
+def _upload_chat_attachment_to_cloudinary(raw_bytes: bytes, mime_type: str, att_id: str, fallback_ext: str, folder: str = CHAT_ATTACHMENTS_FOLDER) -> dict:
+    """Upload private attachment to Cloudinary using type='authenticated'.
 
     Uses Cloudinary's documented Upload API endpoint
     ``POST /v1_1/<cloud_name>/image/upload`` with ``type=authenticated`` (the
@@ -1959,9 +2216,10 @@ def _upload_chat_attachment_to_cloudinary(raw_bytes: bytes, mime_type: str, att_
     if not (cloud_name and api_key and api_secret):
         raise ChatAttachmentStorageError(503, "ATTACHMENT_STORAGE_UNAVAILABLE", "Attachment storage is not configured")
 
+    target_folder = (folder or CHAT_ATTACHMENTS_FOLDER).strip() or CHAT_ATTACHMENTS_FOLDER
     timestamp = str(int(time.time()))
     sign_params = {
-        "folder": CHAT_ATTACHMENTS_FOLDER,
+        "folder": target_folder,
         "public_id": att_id,
         "timestamp": timestamp,
         "type": "authenticated",
@@ -1973,7 +2231,7 @@ def _upload_chat_attachment_to_cloudinary(raw_bytes: bytes, mime_type: str, att_
         "file": data_uri,
         "api_key": api_key,
         "timestamp": timestamp,
-        "folder": CHAT_ATTACHMENTS_FOLDER,
+        "folder": target_folder,
         "public_id": att_id,
         "type": "authenticated",
         "signature": signature,
@@ -2022,7 +2280,7 @@ def _upload_chat_attachment_to_cloudinary(raw_bytes: bytes, mime_type: str, att_
 
     public_id = str(res_json.get("public_id") or "").strip()
     if not public_id:
-        public_id = f"{CHAT_ATTACHMENTS_FOLDER}/{att_id}"
+        public_id = f"{target_folder}/{att_id}"
     asset_format = str(res_json.get("format") or fallback_ext or "jpg").strip().lower()
     asset_version = str(res_json.get("version") or "").strip()
     return {
@@ -3088,6 +3346,14 @@ def validate_media_url(value, field="url"):
 
 
 _CHAT_ATTACHMENT_URL_RE = re.compile(r"^/api/chat/attachments/att_[0-9a-f]{16}$")
+_COMMUNITY_ROOM_ATTACHMENT_URL_RE = re.compile(r"^/api/community/room/attachments/cra_[0-9a-f]{16}$")
+
+
+def is_safe_community_room_media_url(url):
+    """Validate Community Room photo media URLs (authenticated attachment proxy only)."""
+    if not isinstance(url, str):
+        return False
+    return bool(_COMMUNITY_ROOM_ATTACHMENT_URL_RE.fullmatch(url.strip()))
 
 
 def is_safe_chat_media_url(url):
@@ -5864,6 +6130,80 @@ def _init_db_schema(conn, cursor, is_pg):
     # AUTHENTIC VIRAL GRAPH — MOMENT CLUSTERS & NETWORK LAYER SCHEMA
     # ==============================================================================
     cursor.execute('''
+    CREATE TABLE IF NOT EXISTS community_room_messages (
+        id TEXT PRIMARY KEY,
+        community_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        reply_to_id TEXT DEFAULT NULL,
+        content TEXT DEFAULT '',
+        attachment_id TEXT DEFAULT NULL,
+        media_url TEXT DEFAULT '',
+        media_caption TEXT DEFAULT '',
+        random_id TEXT DEFAULT NULL,
+        is_deleted INTEGER DEFAULT 0,
+        deleted_by TEXT DEFAULT '',
+        deleted_at TEXT DEFAULT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_comm_room_msgs_comm_created ON community_room_messages(community_id, created_at, id);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_comm_room_msgs_user ON community_room_messages(user_id);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_comm_room_msgs_att ON community_room_messages(attachment_id);")
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_comm_room_msgs_comm_user_rand ON community_room_messages(community_id, user_id, random_id) WHERE random_id IS NOT NULL;")
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS community_room_attachments (
+        id TEXT PRIMARY KEY,
+        community_id TEXT NOT NULL,
+        uploader_id TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        file_size INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        storage_provider TEXT DEFAULT 'local',
+        cloudinary_public_id TEXT DEFAULT '',
+        cloudinary_format TEXT DEFAULT '',
+        cloudinary_version TEXT DEFAULT '',
+        storage_deleted_at TEXT DEFAULT NULL,
+        FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE CASCADE,
+        FOREIGN KEY (uploader_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_comm_room_att_comm ON community_room_attachments(community_id);")
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS community_room_attachment_cleanup_queue (
+        att_id TEXT PRIMARY KEY,
+        storage_provider TEXT NOT NULL DEFAULT 'local',
+        cloudinary_public_id TEXT DEFAULT '',
+        cloudinary_format TEXT DEFAULT '',
+        file_path TEXT DEFAULT '',
+        attempts INTEGER DEFAULT 0,
+        last_error TEXT DEFAULT '',
+        claim_token TEXT DEFAULT NULL,
+        lease_expires_at TEXT DEFAULT NULL,
+        next_retry_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_comm_room_att_cleanup_retry ON community_room_attachment_cleanup_queue(next_retry_at);")
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS community_room_preferences (
+        id TEXT PRIMARY KEY,
+        community_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        notification_mode TEXT NOT NULL DEFAULT 'quiet',
+        updated_at TEXT NOT NULL,
+        UNIQUE(community_id, user_id),
+        FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    ''')
+
+    cursor.execute('''
     CREATE TABLE IF NOT EXISTS moment_clusters (
         id TEXT PRIMARY KEY,
         cluster_type TEXT DEFAULT 'context',
@@ -8349,7 +8689,7 @@ def is_blocked_static_path(norm_path):
         return True
     if norm_path in BLOCKED_PROTOTYPE_HTML:
         return True
-    if norm_path == "/data" or norm_path.startswith("/data/") or "chat_attachments" in norm_path:
+    if norm_path == "/data" or norm_path.startswith("/data/") or "chat_attachments" in norm_path or "community_room_attachments" in norm_path:
         return True
     basename = posixpath.basename(norm_path)
     if basename == ".env" or basename.startswith(".env."):
@@ -8746,6 +9086,18 @@ def _chat_attachment_id_from_media_url(media_url):
     return att_id
 
 
+def _room_attachment_id_from_media_url(media_url):
+    if not isinstance(media_url, str):
+        return ""
+    u = media_url.strip()
+    if not u.startswith("/api/community/room/attachments/"):
+        return ""
+    att_id = u[len("/api/community/room/attachments/"):].strip()
+    if not att_id or "/" in att_id or ".." in att_id or "?" in att_id or "#" in att_id:
+        return ""
+    return att_id
+
+
 def _parse_chat_attachment_participants(conv_id):
     if not isinstance(conv_id, str):
         return []
@@ -8796,6 +9148,45 @@ def _validate_chat_attachment_image(raw_bytes):
     return expected_ext, mime_type
 
 
+def _parse_validated_attachment_image_payload(body):
+    """Parse and validate base64 image upload body.
+
+    Returns ``(error_status_and_msg, payload_tuple)`` where
+    ``payload_tuple = (raw_bytes, ext, validated_mime, file_size)``.
+    """
+    raw_data = body.get("data")
+    if "data" in body and raw_data not in (None, "") and not isinstance(raw_data, str):
+        return (400, "Attachment data must be a base64 string"), None
+    raw_file_base64 = body.get("file_base64")
+    if raw_data in (None, "") and "file_base64" in body and raw_file_base64 not in (None, "") and not isinstance(raw_file_base64, str):
+        return (400, "Attachment data must be a base64 string"), None
+    file_data_b64 = raw_data or raw_file_base64
+    if not file_data_b64:
+        return (400, "Attachment data is required"), None
+    if not isinstance(file_data_b64, str):
+        return (400, "Attachment data must be a base64 string"), None
+
+    if "base64," in file_data_b64:
+        _header, base64_str = file_data_b64.split("base64,", 1)
+    else:
+        base64_str = file_data_b64
+
+    try:
+        raw_bytes = base64.b64decode(base64_str)
+    except Exception:
+        return (400, "Invalid base64 data"), None
+
+    file_size = len(raw_bytes)
+    if file_size > CHAT_ATTACHMENTS_MAX_BYTES:
+        return (400, "Attachment exceeds 10MB limit"), None
+
+    ext, validated_mime = _validate_chat_attachment_image(raw_bytes)
+    if not ext or not validated_mime:
+        return (400, "Only valid image files (JPEG, PNG, GIF, WEBP) are supported"), None
+
+    return None, (raw_bytes, ext, validated_mime, file_size)
+
+
 def _is_postgres_connection(conn):
     if isinstance(conn, PostgresConnectionWrapper):
         return True
@@ -8803,45 +9194,59 @@ def _is_postgres_connection(conn):
     return isinstance(inner, PostgresConnectionWrapper)
 
 
-def _acquire_chat_attachment_locks(conn, cursor, att_ids):
+def _acquire_advisory_locks(conn, cursor, prefix, att_ids):
     unique_ids = sorted(dict.fromkeys(aid for aid in att_ids if aid))
     if not unique_ids or not _is_postgres_connection(conn):
         return
     for aid in unique_ids:
-        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"chat_att:{aid}",))
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"{prefix}:{aid}",))
 
 
-def _load_chat_attachment_snapshots(cursor, att_ids):
+def _acquire_chat_attachment_locks(conn, cursor, att_ids):
+    _acquire_advisory_locks(conn, cursor, "chat_att", att_ids)
+
+
+def _acquire_room_attachment_locks(conn, cursor, att_ids):
+    _acquire_advisory_locks(conn, cursor, "room_att", att_ids)
+
+
+def _load_attachment_snapshots_core(cursor, att_table, extra_cols, att_ids):
     unique_ids = sorted(dict.fromkeys(aid for aid in att_ids if aid))
     if not unique_ids:
         return {}
     ph = ",".join("?" for _ in unique_ids)
+    col_sql = ", ".join(extra_cols)
     cursor.execute(
-        f"SELECT id, conversation_id, uploader_id, file_path, mime_type, "
+        f"SELECT id, {col_sql}, uploader_id, file_path, mime_type, "
         f"storage_provider, cloudinary_public_id, cloudinary_format, storage_deleted_at "
-        f"FROM chat_attachments WHERE id IN ({ph})",
+        f"FROM {att_table} WHERE id IN ({ph})",
         tuple(unique_ids),
     )
     return {row["id"]: dict(row) for row in cursor.fetchall()}
 
 
-def _enqueue_unreferenced_chat_attachments(conn, cursor, att_ids, snapshots=None, now_iso=None, acquire_locks=True):
-    """Durably enqueue unreferenced chat attachments for outbox destruction.
+def _load_chat_attachment_snapshots(cursor, att_ids):
+    return _load_attachment_snapshots_core(cursor, "chat_attachments", ["conversation_id"], att_ids)
 
-    Must run inside the caller's DB transaction AFTER message rows referencing
-    those attachments have been deleted or cleared. Callers that already
-    acquired one complete sorted batch of attachment advisory locks upfront
-    must pass acquire_locks=False to prevent split-batch lock inversion.
-    """
+
+def _load_room_attachment_snapshots(cursor, att_ids):
+    return _load_attachment_snapshots_core(cursor, "community_room_attachments", ["community_id"], att_ids)
+
+
+def _enqueue_unreferenced_attachments_core(
+    conn, cursor, att_table, queue_table, ref_table, ref_url_prefix, lock_fn,
+    att_ids, snapshots=None, now_iso=None, acquire_locks=True, ref_where_extra="",
+):
     unique_ids = sorted(dict.fromkeys(aid for aid in att_ids if aid))
     if not unique_ids:
         return []
     if acquire_locks:
-        _acquire_chat_attachment_locks(conn, cursor, unique_ids)
+        lock_fn(conn, cursor, unique_ids)
     snap_map = dict(snapshots or {})
     missing = [aid for aid in unique_ids if aid not in snap_map]
     if missing:
-        snap_map.update(_load_chat_attachment_snapshots(cursor, missing))
+        col_list = ["conversation_id"] if att_table == "chat_attachments" else ["community_id"]
+        snap_map.update(_load_attachment_snapshots_core(cursor, att_table, col_list, missing))
 
     ts_now = now_iso or _utc_iso_now()
     enqueued = []
@@ -8852,8 +9257,8 @@ def _enqueue_unreferenced_chat_attachments(conn, cursor, att_ids, snapshots=None
         if snap.get("storage_deleted_at"):
             continue
         cursor.execute(
-            "SELECT id FROM messages WHERE media_url = ?",
-            (f"/api/chat/attachments/{aid}",),
+            f"SELECT id FROM {ref_table} WHERE media_url = ? {ref_where_extra}",
+            (f"{ref_url_prefix}{aid}",),
         )
         if cursor.fetchall():
             continue
@@ -8868,8 +9273,8 @@ def _enqueue_unreferenced_chat_attachments(conn, cursor, att_ids, snapshots=None
         fmt = str(snap.get("cloudinary_format") or "").strip()
 
         cursor.execute(
-            """
-            INSERT OR IGNORE INTO chat_attachment_cleanup_queue
+            f"""
+            INSERT OR IGNORE INTO {queue_table}
                 (att_id, storage_provider, cloudinary_public_id, cloudinary_format,
                  file_path, attempts, last_error, claim_token, lease_expires_at,
                  next_retry_at, created_at)
@@ -8881,22 +9286,45 @@ def _enqueue_unreferenced_chat_attachments(conn, cursor, att_ids, snapshots=None
     return enqueued
 
 
-def _discover_orphan_chat_attachments(cursor, now_utc_aware=None):
-    """Discover unsent chat_attachments older than the orphan TTL without locking or mutating."""
+def _enqueue_unreferenced_chat_attachments(conn, cursor, att_ids, snapshots=None, now_iso=None, acquire_locks=True):
+    """Durably enqueue unreferenced chat attachments for outbox destruction.
+
+    Must run inside the caller's DB transaction AFTER message rows referencing
+    those attachments have been deleted or cleared. Callers that already
+    acquired one complete sorted batch of attachment advisory locks upfront
+    must pass acquire_locks=False to prevent split-batch lock inversion.
+    """
+    return _enqueue_unreferenced_attachments_core(
+        conn, cursor,
+        "chat_attachments", "chat_attachment_cleanup_queue", "messages", "/api/chat/attachments/",
+        _acquire_chat_attachment_locks, att_ids, snapshots=snapshots, now_iso=now_iso, acquire_locks=acquire_locks,
+    )
+
+
+def _enqueue_unreferenced_room_attachments(conn, cursor, att_ids, snapshots=None, now_iso=None, acquire_locks=True):
+    return _enqueue_unreferenced_attachments_core(
+        conn, cursor,
+        "community_room_attachments", "community_room_attachment_cleanup_queue", "community_room_messages", "/api/community/room/attachments/",
+        _acquire_room_attachment_locks, att_ids, snapshots=snapshots, now_iso=now_iso, acquire_locks=acquire_locks,
+        ref_where_extra="AND (is_deleted IS NULL OR is_deleted = 0)",
+    )
+
+
+def _discover_orphan_attachments_core(cursor, att_table, scope_col, queue_table, ref_table, ref_url_prefix, now_utc_aware=None, ref_where_extra=""):
     ref_utc = now_utc_aware if now_utc_aware is not None else datetime.now(timezone.utc)
     cutoff_utc = ref_utc - timedelta(hours=CHAT_ATTACHMENTS_ORPHAN_TTL_HOURS)
     cursor.execute(
-        """
-        SELECT a.id, a.conversation_id, a.uploader_id, a.file_path, a.mime_type,
+        f"""
+        SELECT a.id, a.{scope_col}, a.uploader_id, a.file_path, a.mime_type,
                a.storage_provider, a.cloudinary_public_id, a.cloudinary_format,
                a.storage_deleted_at, a.created_at
-        FROM chat_attachments a
+        FROM {att_table} a
         WHERE a.storage_deleted_at IS NULL
           AND NOT EXISTS (
-              SELECT 1 FROM chat_attachment_cleanup_queue q WHERE q.att_id = a.id
+              SELECT 1 FROM {queue_table} q WHERE q.att_id = a.id
           )
           AND NOT EXISTS (
-              SELECT 1 FROM messages m WHERE m.media_url = ('/api/chat/attachments/' || a.id)
+              SELECT 1 FROM {ref_table} m WHERE m.media_url = ('{ref_url_prefix}' || a.id) {ref_where_extra}
           )
         """
     )
@@ -8916,6 +9344,20 @@ def _discover_orphan_chat_attachments(cursor, now_utc_aware=None):
     return sorted(dict.fromkeys(candidate_ids)), snapshots
 
 
+def _discover_orphan_chat_attachments(cursor, now_utc_aware=None):
+    """Discover unsent chat_attachments older than the orphan TTL without locking or mutating."""
+    return _discover_orphan_attachments_core(
+        cursor, "chat_attachments", "conversation_id", "chat_attachment_cleanup_queue", "messages", "/api/chat/attachments/", now_utc_aware=now_utc_aware,
+    )
+
+
+def _discover_orphan_room_attachments(cursor, now_utc_aware=None):
+    return _discover_orphan_attachments_core(
+        cursor, "community_room_attachments", "community_id", "community_room_attachment_cleanup_queue", "community_room_messages", "/api/community/room/attachments/",
+        now_utc_aware=now_utc_aware, ref_where_extra="AND (m.is_deleted IS NULL OR m.is_deleted = 0)",
+    )
+
+
 def _enqueue_orphan_chat_attachments(conn, cursor, now_utc_aware=None):
     """Find and claim unsent chat_attachments older than the orphan TTL."""
     candidate_ids, snapshots = _discover_orphan_chat_attachments(cursor, now_utc_aware=now_utc_aware)
@@ -8924,9 +9366,15 @@ def _enqueue_orphan_chat_attachments(conn, cursor, now_utc_aware=None):
     return _enqueue_unreferenced_chat_attachments(conn, cursor, candidate_ids, snapshots=snapshots, now_iso=_utc_iso_now())
 
 
-def _resolve_contained_local_chat_attachment(file_path):
-    """Resolve `file_path` canonically and verify strict containment under STATIC_DIR/data/chat_attachments."""
-    safe_dir = os.path.realpath(os.path.join(STATIC_DIR, "data", "chat_attachments"))
+def _enqueue_orphan_room_attachments(conn, cursor, now_utc_aware=None):
+    candidate_ids, snapshots = _discover_orphan_room_attachments(cursor, now_utc_aware=now_utc_aware)
+    if not candidate_ids:
+        return []
+    return _enqueue_unreferenced_room_attachments(conn, cursor, candidate_ids, snapshots=snapshots, now_iso=_utc_iso_now())
+
+
+def _resolve_contained_local_attachment_dir(file_path, subdir):
+    safe_dir = os.path.realpath(os.path.join(STATIC_DIR, "data", subdir))
     if not file_path or not isinstance(file_path, str):
         return safe_dir, None
     try:
@@ -8935,6 +9383,11 @@ def _resolve_contained_local_chat_attachment(file_path):
     except ValueError:
         return safe_dir, None
     return (safe_dir, real_path) if inside else (safe_dir, None)
+
+
+def _resolve_contained_local_chat_attachment(file_path):
+    """Resolve `file_path` canonically and verify strict containment under STATIC_DIR/data/chat_attachments."""
+    return _resolve_contained_local_attachment_dir(file_path, "chat_attachments")
 
 
 def _open_contained_parent_dir_fd(safe_dir, rel_dir_parts):
@@ -8953,9 +9406,9 @@ def _open_contained_parent_dir_fd(safe_dir, rel_dir_parts):
     return cur_fd
 
 
-def _read_contained_local_chat_attachment(file_path):
-    """Read a legacy local chat attachment using realpath containment + TOCTOU-safe open."""
-    safe_dir, real_path = _resolve_contained_local_chat_attachment(file_path)
+def _read_contained_local_attachment_dir(file_path, subdir):
+    """Read a legacy local attachment using realpath containment + TOCTOU-safe open."""
+    safe_dir, real_path = _resolve_contained_local_attachment_dir(file_path, subdir)
     if not real_path:
         return False, None
     rel_path = os.path.relpath(real_path, safe_dir)
@@ -8991,10 +9444,14 @@ def _read_contained_local_chat_attachment(file_path):
         return True, f.read()
 
 
-def _unlink_local_chat_attachment(file_path):
+def _read_contained_local_chat_attachment(file_path):
+    return _read_contained_local_attachment_dir(file_path, "chat_attachments")
+
+
+def _unlink_local_attachment_dir(file_path, subdir):
     if not file_path:
         return True, ""
-    safe_dir, real_target = _resolve_contained_local_chat_attachment(file_path)
+    safe_dir, real_target = _resolve_contained_local_attachment_dir(file_path, subdir)
     if not real_target:
         return True, ""
     try:
@@ -9042,10 +9499,18 @@ def _unlink_local_chat_attachment(file_path):
         return False, type(exc).__name__
 
 
-def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
-    """Claim leased cleanup entries, destroy remote/local assets outside DB locks,
-    and confirm deletion or schedule exponential retry without rolling back user ops.
-    """
+def _unlink_local_chat_attachment(file_path):
+    return _unlink_local_attachment_dir(file_path, "chat_attachments")
+
+
+def _unlink_local_room_attachment(file_path):
+    return _unlink_local_attachment_dir(file_path, "community_room_attachments")
+
+
+def _process_attachment_cleanup_queue_core(
+    att_table, queue_table, ref_table, ref_url_prefix, unlink_fn,
+    target_att_ids=None, batch_limit=50, ref_where_extra="",
+):
     summary = {"processed": 0, "deleted": 0, "failed": 0, "requeued": 0}
     target_ids = None
     if target_att_ids is not None:
@@ -9056,7 +9521,6 @@ def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
     now_iso = _utc_iso_now()
     lease_iso = _utc_iso_now(CHAT_ATTACHMENTS_LEASE_SECONDS)
 
-    # Transaction 1: claim due rows with an exclusive lease.
     conn = None
     try:
         with _CLEANUP_QUEUE_CLAIM_LOCK:
@@ -9082,7 +9546,7 @@ def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
                 f"""
                 SELECT att_id, storage_provider, cloudinary_public_id, cloudinary_format,
                        file_path, attempts, next_retry_at, lease_expires_at
-                FROM chat_attachment_cleanup_queue
+                FROM {queue_table}
                 WHERE next_retry_at <= ?
                   AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
                   {target_clause}
@@ -9095,17 +9559,16 @@ def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
             for item in due_rows:
                 aid = item["att_id"]
                 cursor.execute(
-                    "SELECT id FROM messages WHERE media_url = ?",
-                    (f"/api/chat/attachments/{aid}",),
+                    f"SELECT id FROM {ref_table} WHERE media_url = ? {ref_where_extra}",
+                    (f"{ref_url_prefix}{aid}",),
                 )
                 if cursor.fetchall():
-                    # Safety belt: still referenced -> drop cleanup item instead of deleting live asset.
-                    cursor.execute("DELETE FROM chat_attachment_cleanup_queue WHERE att_id = ?", (aid,))
+                    cursor.execute(f"DELETE FROM {queue_table} WHERE att_id = ?", (aid,))
                     continue
                 token = secrets.token_hex(8)
                 cursor.execute(
-                    """
-                    UPDATE chat_attachment_cleanup_queue
+                    f"""
+                    UPDATE {queue_table}
                     SET claim_token = ?, lease_expires_at = ?
                     WHERE att_id = ?
                       AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
@@ -9134,11 +9597,9 @@ def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
     if not claimed:
         return summary
 
-    # Step 2: external Cloudinary / local destruction outside DB locks/transactions.
     outcomes = []
     for item in claimed:
         summary["processed"] += 1
-        aid = item["att_id"]
         provider = (item.get("storage_provider") or "").strip().lower()
         if provider == "cloudinary":
             pub_id = str(item.get("cloudinary_public_id") or "").strip()
@@ -9148,10 +9609,9 @@ def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
                     pub_id = fp[len("cloudinary://authenticated/"):]
             ok, err_msg = _destroy_cloudinary_authenticated_asset(pub_id)
         else:
-            ok, err_msg = _unlink_local_chat_attachment(item.get("file_path"))
+            ok, err_msg = unlink_fn(item.get("file_path"))
         outcomes.append((item, ok, err_msg))
 
-    # Transaction 3: confirm deletion or release lease with exponential backoff.
     done_iso = _utc_iso_now()
     conn = None
     try:
@@ -9169,11 +9629,11 @@ def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
                 token = item["claim_token"]
                 if ok:
                     cursor.execute(
-                        "UPDATE chat_attachments SET storage_deleted_at = ? WHERE id = ? AND storage_deleted_at IS NULL",
+                        f"UPDATE {att_table} SET storage_deleted_at = ? WHERE id = ? AND storage_deleted_at IS NULL",
                         (done_iso, aid),
                     )
                     cursor.execute(
-                        "DELETE FROM chat_attachment_cleanup_queue WHERE att_id = ? AND claim_token = ?",
+                        f"DELETE FROM {queue_table} WHERE att_id = ? AND claim_token = ?",
                         (aid, token),
                     )
                     if (cursor.rowcount or 0) > 0:
@@ -9183,8 +9643,8 @@ def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
                     backoff_seconds = min(3600, 60 * (2 ** min(new_attempts - 1, 6)))
                     retry_iso = _utc_iso_now(backoff_seconds)
                     cursor.execute(
-                        """
-                        UPDATE chat_attachment_cleanup_queue
+                        f"""
+                        UPDATE {queue_table}
                         SET attempts = ?, last_error = ?, claim_token = NULL,
                             lease_expires_at = NULL, next_retry_at = ?
                         WHERE att_id = ? AND claim_token = ?
@@ -9208,6 +9668,24 @@ def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
                 pass
         log_operational_event("chat_attachment_cleanup_confirm_error", category="media", properties={"error_type": type(exc).__name__}, level="WARNING")
     return summary
+
+
+def _process_chat_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
+    """Claim leased cleanup entries, destroy remote/local assets outside DB locks,
+    and confirm deletion or schedule exponential retry without rolling back user ops.
+    """
+    return _process_attachment_cleanup_queue_core(
+        "chat_attachments", "chat_attachment_cleanup_queue", "messages", "/api/chat/attachments/",
+        _unlink_local_chat_attachment, target_att_ids=target_att_ids, batch_limit=batch_limit,
+    )
+
+
+def _process_room_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
+    return _process_attachment_cleanup_queue_core(
+        "community_room_attachments", "community_room_attachment_cleanup_queue", "community_room_messages", "/api/community/room/attachments/",
+        _unlink_local_room_attachment, target_att_ids=target_att_ids, batch_limit=batch_limit,
+        ref_where_extra="AND (is_deleted IS NULL OR is_deleted = 0)",
+    )
 
 
 def _run_chat_expiration_cycle(conn):
@@ -9371,11 +9849,32 @@ def _chat_expiration_worker():
                     except Exception:
                         pass
 
-            # Drain durable attachment cleanup queue post-commit.
+            # Drain durable attachment cleanup queues post-commit.
             try:
                 _process_chat_attachment_cleanup_queue()
             except Exception:
                 pass
+            conn_room = None
+            try:
+                conn_room = get_db()
+                if isinstance(conn_room, sqlite3.Connection) and not conn_room.in_transaction:
+                    conn_room.execute("BEGIN IMMEDIATE")
+                rc = conn_room.cursor()
+                room_orphans = _enqueue_orphan_room_attachments(conn_room, rc)
+                conn_room.commit()
+                conn_room.close()
+                conn_room = None
+                _process_room_attachment_cleanup_queue(target_att_ids=room_orphans or None)
+            except Exception:
+                if conn_room is not None:
+                    try:
+                        conn_room.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        conn_room.close()
+                    except Exception:
+                        pass
         except Exception as e:
             # A failed transaction must be rolled back and the connection
             # released on every path; the original error is never masked.
@@ -9562,7 +10061,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
     def _classify_response_policy(self, req_path, raw_query, status, method, is_api, is_admin, cache_override):
         """Explicitly classify response cache policy, CORS emission, and Vary: Origin."""
         req_lower = (req_path or "").lower()
-        is_private_attachment = "chat_attachments" in req_lower
+        is_private_attachment = "chat_attachments" in req_lower or "community_room_attachments" in req_lower
         has_auth_header = bool((self.headers.get("Authorization") or "").strip())
 
         # Security overrides may only tighten to no-store (never grant public cacheability).
@@ -9654,7 +10153,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if etag:
                     self.send_header("ETag", etag)
 
-        if is_api or is_admin or is_invite or "chat_attachments" in req_lower:
+        if is_api or is_admin or is_invite or "chat_attachments" in req_lower or "community_room_attachments" in req_lower:
             self.send_header("X-Robots-Tag", "noindex, nofollow")
 
         # CORS Origin Control & Compression Negotiation
@@ -13158,6 +13657,43 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             drops_list = []
             is_closed_or_archived = (comm_status == "closed" or comm_mod_status == "archived")
+            room_member_role = get_user_community_role(comm_id, user["id"], cursor) if (user and comm_row) else None
+            room_last_entry = None
+            if room_member_role:
+                cursor.execute(
+                    """
+                    SELECT m.id, m.user_id, m.content, m.media_url, m.media_caption, m.created_at,
+                           u.name AS author_name
+                    FROM community_room_messages m
+                    JOIN users u ON m.user_id = u.id
+                    WHERE m.community_id = ?
+                      AND (m.is_deleted IS NULL OR m.is_deleted = 0)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM blocks b
+                          WHERE (b.user_id = ? AND b.blocked_user_id = m.user_id)
+                             OR (b.user_id = m.user_id AND b.blocked_user_id = ?)
+                      )
+                    ORDER BY m.created_at DESC, m.id DESC
+                    LIMIT 1
+                    """,
+                    (comm_id, user["id"], user["id"]),
+                )
+                lrow = cursor.fetchone()
+                if lrow:
+                    ld = dict(lrow)
+                    raw_snip = str(ld.get("content") or ld.get("media_caption") or "").strip()
+                    if not raw_snip and ld.get("media_url"):
+                        raw_snip = "Shared a 35mm plate."
+                    author_first = (str(ld.get("author_name") or "Member").strip().split() or ["Member"])[0]
+                    if ld.get("user_id") == user["id"]:
+                        author_first = "You"
+                    room_last_entry = {
+                        "id": ld["id"],
+                        "author_name": author_first,
+                        "snippet": raw_snip[:160],
+                        "created_at": _serialize_room_created_iso(ld.get("created_at")),
+                        "has_photo": bool(ld.get("media_url")),
+                    }
 
             campus_info = {
                 "id": comm_id,
@@ -13174,6 +13710,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "members_count": members_count,
                 "is_joined": is_joined,
                 "user_role": user_role,
+                "room_summary": {
+                    "can_enter": bool(room_member_role),
+                    "is_closed": is_closed_or_archived,
+                    "members_count": members_count,
+                    "last_entry": room_last_entry,
+                },
                 "drops": []
             }
 
@@ -13336,6 +13878,106 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "your_campus": your_campus,
                 "timeline": timeline
             })
+
+        if path == "/api/community/room/messages":
+            user = get_current_user(self.headers, query=query, require_session=True)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
+            user_id = user["id"]
+
+            target_comm = (
+                query.get("community_id", [""])[0].strip()
+                or query.get("id", [""])[0].strip()
+                or query.get("campus", [""])[0].strip()
+                or query.get("name", [""])[0].strip()
+            )
+            if not target_comm:
+                return self.send_json(400, {"success": False, "error": "community_id is required", "code": "BAD_REQUEST"})
+
+            try:
+                limit = int(query.get("limit", ["80"])[0] or "80")
+            except (TypeError, ValueError):
+                limit = 80
+            limit = max(1, min(200, limit))
+            include_meta = query.get("include_meta", ["1"])[0].strip() != "0"
+
+            conn = get_db()
+            cursor = conn.cursor()
+            code_status, err_payload, comm, viewer_role, is_closed = _resolve_community_room_access(cursor, target_comm, user)
+            if err_payload:
+                conn.close()
+                return self.send_json(code_status, err_payload)
+
+            actual_cid = comm["id"]
+            cursor.execute("SELECT user_id, blocked_user_id FROM blocks WHERE user_id = ? OR blocked_user_id = ?", (user_id, user_id))
+            viewer_blocked_set = set()
+            mutual_blocked_set = set()
+            for brow in cursor.fetchall():
+                if brow["user_id"] == user_id and brow["blocked_user_id"]:
+                    viewer_blocked_set.add(brow["blocked_user_id"])
+                    mutual_blocked_set.add(brow["blocked_user_id"])
+                elif brow["blocked_user_id"] == user_id and brow["user_id"]:
+                    mutual_blocked_set.add(brow["user_id"])
+
+            cursor.execute(
+                """
+                SELECT m.id, m.community_id, m.user_id, m.reply_to_id, m.content,
+                       m.attachment_id, m.media_url, m.media_caption, m.random_id,
+                       m.is_deleted, m.deleted_at, m.created_at,
+                       u.name AS author_name, u.handle AS author_handle, u.avatar_letter AS author_avatar_letter,
+                       r.user_id AS reply_author_id, r.content AS reply_content, r.media_url AS reply_media_url,
+                       r.media_caption AS reply_caption, r.is_deleted AS reply_is_deleted,
+                       ru.name AS reply_author_name
+                FROM community_room_messages m
+                JOIN users u ON m.user_id = u.id
+                LEFT JOIN community_room_messages r ON m.reply_to_id = r.id AND r.community_id = m.community_id
+                LEFT JOIN users ru ON r.user_id = ru.id
+                WHERE m.community_id = ?
+                ORDER BY m.created_at DESC, m.id DESC
+                LIMIT ?
+                """,
+                (actual_cid, limit + 1),
+            )
+            fetched = [dict(r) for r in cursor.fetchall()]
+            has_more = len(fetched) > limit
+            fetched = fetched[:limit]
+            fetched.reverse()
+
+            entries = [
+                _serialize_room_entry(row, user_id, viewer_role, viewer_blocked_set, mutual_blocked_set)
+                for row in fetched
+            ]
+
+            notification_mode = _load_room_notification_mode(cursor, actual_cid, comm.get("name"), user_id)
+            members = _get_room_active_members(cursor, actual_cid, comm.get("creator_id"), user_id, viewer_blocked_set) if include_meta else None
+            members_count = len(members) if members is not None else int(comm.get("members_count") or 1)
+            conn.close()
+
+            comm_payload = {
+                "id": actual_cid,
+                "name": comm.get("name") or "Community",
+                "type": comm.get("type") or "Community",
+                "location": comm.get("city") or "",
+                "creator_handle": (comm.get("creator_handle") or "kandid").lstrip("@"),
+                "description": comm.get("description") or "A calm room for genuine conversation without engagement pressure.",
+                "initials": _community_monogram_initials(comm.get("name")),
+                "members_count": members_count,
+                "is_closed": is_closed,
+                "viewer_role": viewer_role,
+                "can_moderate": viewer_role in ("owner", "admin", "moderator"),
+                "notification_mode": notification_mode,
+                "guidelines": _get_community_room_guidelines(comm),
+            }
+            resp = {
+                "success": True,
+                "community": comm_payload,
+                "entries": entries,
+                "has_more": has_more,
+                "server_time": _utc_iso_now(),
+            }
+            if members is not None:
+                resp["members"] = members
+            return self.send_json(200, resp)
 
         # Phase 17: Community Experience Continuity API
         if path in ("/api/community/continuity", "/api/community/timeline"):
@@ -14751,6 +15393,109 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # Legacy local filesystem fallback with canonical realpath + O_NOFOLLOW containment
             try:
                 found_local, content = _read_contained_local_chat_attachment(raw_file_path)
+                if not found_local:
+                    return self.send_json(404, {"success": False, "error": "Attachment file not found on disk"})
+                self.send_response(200)
+                self.send_header("Content-Type", att.get("mime_type", "image/jpeg"))
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
+            except Exception:
+                return self.send_json(500, {"success": False, "error": "Internal server error reading attachment"})
+
+        if path.startswith("/api/community/room/attachments/"):
+            user = get_current_user(self.headers, query=query, require_session=True)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Unauthorized"})
+            user_id = user["id"]
+
+            att_id = path[len("/api/community/room/attachments/"):].strip()
+            if not re.fullmatch(r"cra_[0-9a-f]{16}", att_id):
+                return self.send_json(400, {"success": False, "error": "Invalid attachment ID"})
+
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, community_id, uploader_id, file_path, mime_type,
+                       storage_provider, cloudinary_public_id, cloudinary_format,
+                       cloudinary_version, storage_deleted_at
+                FROM community_room_attachments
+                WHERE id = ?
+                """,
+                (att_id,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Attachment not found"})
+
+            att = dict(row)
+            if att.get("storage_deleted_at"):
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Attachment not found"})
+
+            cursor.execute("SELECT 1 FROM community_room_attachment_cleanup_queue WHERE att_id = ? LIMIT 1", (att_id,))
+            if cursor.fetchone():
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Attachment not found"})
+
+            code_status, err_payload, _comm, _role, _closed = _resolve_community_room_access(cursor, att.get("community_id"), user)
+            if err_payload:
+                conn.close()
+                return self.send_json(code_status, err_payload)
+
+            uploader_id_att = att.get("uploader_id") or ""
+            if uploader_id_att and uploader_id_att != user_id:
+                cursor.execute(
+                    """
+                    SELECT 1 FROM blocks
+                    WHERE (user_id = ? AND blocked_user_id = ?)
+                       OR (user_id = ? AND blocked_user_id = ?)
+                    LIMIT 1
+                    """,
+                    (user_id, uploader_id_att, uploader_id_att, user_id),
+                )
+                if cursor.fetchone():
+                    conn.close()
+                    return self.send_json(403, {"success": False, "error": "Access denied: User is blocked"})
+
+            conn.close()
+
+            provider = (att.get("storage_provider") or "").strip().lower()
+            raw_file_path = str(att.get("file_path") or "")
+            if not provider:
+                provider = "cloudinary" if raw_file_path.startswith("cloudinary://") else "local"
+
+            if provider == "cloudinary":
+                public_id = str(att.get("cloudinary_public_id") or "").strip()
+                if not public_id and raw_file_path.startswith("cloudinary://authenticated/"):
+                    public_id = raw_file_path[len("cloudinary://authenticated/"):]
+                if not public_id:
+                    return self.send_json(404, {"success": False, "error": "Attachment not found"})
+                asset_fmt = str(att.get("cloudinary_format") or "").strip().lower()
+                if not asset_fmt:
+                    mime_lower = str(att.get("mime_type") or "").lower()
+                    asset_fmt = "png" if "png" in mime_lower else ("gif" if "gif" in mime_lower else ("webp" if "webp" in mime_lower else "jpg"))
+                try:
+                    content, resp_mime = _fetch_cloudinary_private_attachment(
+                        public_id,
+                        asset_format=asset_fmt,
+                        expected_mime=att.get("mime_type", "image/jpeg"),
+                    )
+                except ChatAttachmentStorageError as exc:
+                    return self.send_json(exc.status_code, {"success": False, "error": exc.message, "error_code": exc.error_code})
+
+                self.send_response(200)
+                self.send_header("Content-Type", resp_mime)
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+                return
+
+            try:
+                found_local, content = _read_contained_local_attachment_dir(raw_file_path, "community_room_attachments")
                 if not found_local:
                     return self.send_json(404, {"success": False, "error": "Attachment file not found on disk"})
                 self.send_response(200)
@@ -17428,8 +18173,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             if not comm_id:
                 return self.send_json(400, {"error": "community_id is required"})
-            if target_type not in ("community", "moment", "user"):
-                return self.send_json(400, {"error": "Invalid target_type. Must be community, moment, or user"})
+            if target_type not in ("community", "moment", "user", "room_message"):
+                return self.send_json(400, {"error": "Invalid target_type. Must be community, moment, user, or room_message"})
             if not target_id:
                 return self.send_json(400, {"error": "target_id is required"})
 
@@ -17444,6 +18189,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(404, {"error": "Community not found"})
                 target_id = crow[0]
+            elif target_type == "room_message":
+                code_status, err_payload, comm, _role, _closed = _resolve_community_room_access(cursor, comm_id, user)
+                if err_payload:
+                    conn.close()
+                    return self.send_json(code_status, err_payload)
+                comm_id = comm["id"]
+                cursor.execute(
+                    "SELECT id FROM community_room_messages WHERE id = ? AND community_id = ? AND (is_deleted IS NULL OR is_deleted = 0) LIMIT 1",
+                    (target_id, comm_id),
+                )
+                if not cursor.fetchone():
+                    conn.close()
+                    return self.send_json(404, {"error": "Room note not found"})
 
             # Prevent duplicate report spam from same user on same target
             cursor.execute("""
@@ -18518,6 +19276,406 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
             return self.send_json(200, {"success": True, "message": "Unmuted successfully", "is_muted": False})
+
+        if path == "/api/community/room/attachments":
+            user = get_current_user(self.headers, body, require_session=True)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
+            uploader_id = user["id"]
+
+            if not rate_limiter.check_rate_limit(f"room_attach:{uploader_id}", max_requests=20, window_seconds=60):
+                return self.send_json(429, {"success": False, "error": "Too many attachment uploads. Please slow down.", "error_code": "KANDID_RATE_LIMITED"})
+
+            comm_param = (body.get("community_id") or body.get("community") or body.get("campus") or "").strip()
+            if not comm_param:
+                return self.send_json(400, {"success": False, "error": "community_id is required", "code": "BAD_REQUEST"})
+
+            conn = get_db()
+            cursor = conn.cursor()
+            code_status, err_payload, comm, _viewer_role, is_closed = _resolve_community_room_access(cursor, comm_param, user)
+            if err_payload:
+                conn.close()
+                return self.send_json(code_status, err_payload)
+            if is_closed:
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "This community is closed or archived. The room is read-only.", "code": "COMMUNITY_CLOSED"})
+
+            actual_cid = comm["id"]
+            parse_err, parsed_img = _parse_validated_attachment_image_payload(body)
+            if parse_err:
+                conn.close()
+                return self.send_json(parse_err[0], {"success": False, "error": parse_err[1]})
+
+            raw_bytes, ext, mime_type, file_size = parsed_img
+            # Close validation read connection before calling external storage.
+            conn.close()
+            conn = None
+
+            att_id = "cra_" + secrets.token_hex(8)
+            created_utc = _utc_iso_now()
+            storage_mode = _get_chat_attachments_storage_mode()
+            cloudinary_public_id = ""
+            cloudinary_format = ext
+            cloudinary_version = ""
+
+            if storage_mode == "cloudinary":
+                try:
+                    uploaded = _upload_chat_attachment_to_cloudinary(
+                        raw_bytes, mime_type, att_id, fallback_ext=ext, folder=COMMUNITY_ROOM_ATTACHMENTS_FOLDER
+                    )
+                except ChatAttachmentStorageError as exc:
+                    return self.send_json(exc.status_code, {"success": False, "error": exc.message, "error_code": exc.error_code})
+                cloudinary_public_id = uploaded["public_id"]
+                cloudinary_format = uploaded["format"]
+                cloudinary_version = uploaded["version"]
+                filepath = f"cloudinary://authenticated/{cloudinary_public_id}"
+            else:
+                attach_dir = os.path.join(STATIC_DIR, "data", "community_room_attachments")
+                os.makedirs(attach_dir, exist_ok=True)
+                filepath = os.path.join(attach_dir, f"{att_id}.{ext}")
+                with open(filepath, "wb") as f:
+                    f.write(raw_bytes)
+
+            conn = get_db()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO community_room_attachments
+                        (id, community_id, uploader_id, file_path, mime_type, file_size,
+                         created_at, storage_provider, cloudinary_public_id, cloudinary_format,
+                         cloudinary_version, storage_deleted_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        att_id, actual_cid, uploader_id, filepath, mime_type, file_size,
+                        created_utc, storage_mode, cloudinary_public_id, cloudinary_format,
+                        cloudinary_version,
+                    ),
+                )
+                conn.commit()
+                conn.close()
+                conn = None
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if storage_mode == "cloudinary" and cloudinary_public_id:
+                    try:
+                        _destroy_cloudinary_authenticated_asset(cloudinary_public_id)
+                    except Exception:
+                        pass
+                elif storage_mode == "local" and filepath:
+                    _unlink_local_room_attachment(filepath)
+                return self.send_json(500, {"success": False, "error": "Failed to persist room attachment metadata"})
+
+            return self.send_json(201, {
+                "success": True,
+                "attachment": {
+                    "id": att_id,
+                    "community_id": actual_cid,
+                    "mime_type": mime_type,
+                    "file_size": file_size,
+                    "url": f"/api/community/room/attachments/{att_id}",
+                },
+            })
+
+        if path == "/api/community/room/messages":
+            user = get_current_user(self.headers, body, require_session=True)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
+            user_id = user["id"]
+
+            if not rate_limiter.check_rate_limit(f"room_send:{user_id}", max_requests=30, window_seconds=60):
+                return self.send_json(429, {"success": False, "error": "Too many notes sent. Please wait a moment.", "error_code": "KANDID_RATE_LIMITED"})
+
+            comm_param = (body.get("community_id") or body.get("community") or body.get("campus") or "").strip()
+            content = str(body.get("content") if body.get("content") is not None else (body.get("text") or "")).strip()
+            media_url = str(body.get("media_url") or "").strip()
+            media_caption = str(body.get("media_caption") if body.get("media_caption") is not None else (body.get("caption") or "")).strip()
+            reply_to_id = str(body.get("reply_to_id") or "").strip() or None
+            random_id = str(body.get("random_id") or "").strip() or None
+
+            if not comm_param:
+                return self.send_json(400, {"success": False, "error": "community_id is required"})
+            if len(content) > 2000:
+                return self.send_json(400, {"success": False, "error": "Note must be 2000 characters or fewer"})
+            if len(media_caption) > 240:
+                return self.send_json(400, {"success": False, "error": "Caption must be 240 characters or fewer"})
+            if random_id and (len(random_id) > 128 or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$", random_id)):
+                return self.send_json(400, {"success": False, "error": "Invalid random_id"})
+            if media_url and not is_safe_community_room_media_url(media_url):
+                return self.send_json(400, {"success": False, "error": "Invalid media_url: only verified room attachment URLs are permitted"})
+            if not content and not media_url:
+                return self.send_json(400, {"success": False, "error": "Note text or photo attachment is required"})
+
+            conn = get_db()
+            cursor = conn.cursor()
+            code_status, err_payload, comm, viewer_role, is_closed = _resolve_community_room_access(cursor, comm_param, user)
+            if err_payload:
+                conn.close()
+                return self.send_json(code_status, err_payload)
+            if is_closed:
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "This community is closed or archived. The room is read-only.", "code": "COMMUNITY_CLOSED"})
+
+            actual_cid = comm["id"]
+
+            def _fetch_single_room_entry_payload(msg_id_val):
+                cursor.execute(
+                    """
+                    SELECT m.id, m.community_id, m.user_id, m.reply_to_id, m.content,
+                           m.attachment_id, m.media_url, m.media_caption, m.random_id,
+                           m.is_deleted, m.deleted_at, m.created_at,
+                           u.name AS author_name, u.handle AS author_handle, u.avatar_letter AS author_avatar_letter,
+                           r.user_id AS reply_author_id, r.content AS reply_content, r.media_url AS reply_media_url,
+                           r.media_caption AS reply_caption, r.is_deleted AS reply_is_deleted,
+                           ru.name AS reply_author_name
+                    FROM community_room_messages m
+                    JOIN users u ON m.user_id = u.id
+                    LEFT JOIN community_room_messages r ON m.reply_to_id = r.id AND r.community_id = m.community_id
+                    LEFT JOIN users ru ON r.user_id = ru.id
+                    WHERE m.id = ? AND m.community_id = ?
+                    LIMIT 1
+                    """,
+                    (msg_id_val, actual_cid),
+                )
+                row_found = cursor.fetchone()
+                if not row_found:
+                    return None
+                return _serialize_room_entry(dict(row_found), user_id, viewer_role, set(), set())
+
+            if random_id:
+                cursor.execute(
+                    "SELECT id FROM community_room_messages WHERE community_id = ? AND user_id = ? AND random_id = ? LIMIT 1",
+                    (actual_cid, user_id, random_id),
+                )
+                existing_row = cursor.fetchone()
+                if existing_row:
+                    entry_out = _fetch_single_room_entry_payload(existing_row["id"])
+                    conn.close()
+                    return self.send_json(200, {"success": True, "duplicate": True, "entry": entry_out})
+
+            if reply_to_id:
+                cursor.execute(
+                    "SELECT id, is_deleted FROM community_room_messages WHERE id = ? AND community_id = ? LIMIT 1",
+                    (reply_to_id, actual_cid),
+                )
+                rep_row = cursor.fetchone()
+                if not rep_row:
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Reply target not found in this community"})
+                if rep_row["is_deleted"]:
+                    conn.close()
+                    return self.send_json(400, {"success": False, "error": "Cannot reply to a removed note"})
+
+            att_id_to_bind = _room_attachment_id_from_media_url(media_url) if media_url else ""
+            is_pg = _is_postgres_connection(conn)
+            try:
+                if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+
+                if att_id_to_bind:
+                    att_cur = conn.cursor()
+                    _acquire_room_attachment_locks(conn, att_cur, [att_id_to_bind])
+                    att_cur.execute(
+                        "SELECT id, community_id, uploader_id, storage_deleted_at FROM community_room_attachments WHERE id = ? LIMIT 1",
+                        (att_id_to_bind,),
+                    )
+                    att_row = att_cur.fetchone()
+                    att_cur.execute(
+                        "SELECT 1 FROM community_room_attachment_cleanup_queue WHERE att_id = ? LIMIT 1",
+                        (att_id_to_bind,),
+                    )
+                    att_queued = att_cur.fetchone()
+                    if not att_row or att_row["storage_deleted_at"] or att_queued:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Attachment not found or expired"})
+                    if att_row["uploader_id"] != user_id or att_row["community_id"] != actual_cid:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(403, {"success": False, "error": "Attachment is not authorized for this Community Room"})
+
+                msg_id = "crm_" + secrets.token_hex(6)
+                created_utc = _utc_iso_now()
+                cursor.execute(
+                    """
+                    INSERT INTO community_room_messages
+                        (id, community_id, user_id, reply_to_id, content, attachment_id, media_url, media_caption, random_id, is_deleted, deleted_by, deleted_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', NULL, ?)
+                    """,
+                    (
+                        msg_id, actual_cid, user_id, reply_to_id, content,
+                        att_id_to_bind or None, media_url, media_caption, random_id, created_utc,
+                    ),
+                )
+                conn.commit()
+                entry_out = _fetch_single_room_entry_payload(msg_id)
+                conn.close()
+                return self.send_json(201, {"success": True, "duplicate": False, "entry": entry_out})
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if random_id:
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "SELECT id FROM community_room_messages WHERE community_id = ? AND user_id = ? AND random_id = ? LIMIT 1",
+                        (actual_cid, user_id, random_id),
+                    )
+                    won_row = cursor.fetchone()
+                    if won_row:
+                        entry_out = _fetch_single_room_entry_payload(won_row["id"])
+                        conn.close()
+                        return self.send_json(200, {"success": True, "duplicate": True, "entry": entry_out})
+                conn.close()
+                log_operational_event("community_room_send_error", category="community", properties={"error": type(exc).__name__}, level="ERROR")
+                return self.send_json(500, {"success": False, "error": "Failed to post Community Room note"})
+
+        if path == "/api/community/room/messages/delete":
+            user = get_current_user(self.headers, body, require_session=True)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
+            user_id = user["id"]
+
+            msg_id = str(body.get("message_id") or body.get("id") or "").strip()
+            if not msg_id:
+                return self.send_json(400, {"success": False, "error": "message_id is required"})
+
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, community_id, user_id, attachment_id, media_url, is_deleted FROM community_room_messages WHERE id = ? LIMIT 1",
+                (msg_id,),
+            )
+            msg_row = cursor.fetchone()
+            if not msg_row:
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Note not found"})
+            msg_dict = dict(msg_row)
+
+            req_comm_id = str(body.get("community_id") or body.get("community") or "").strip()
+            code_status, err_payload, comm, viewer_role, is_closed = _resolve_community_room_access(cursor, msg_dict["community_id"], user)
+            if err_payload:
+                conn.close()
+                return self.send_json(code_status, err_payload)
+            if req_comm_id and req_comm_id != comm["id"] and req_comm_id.lower() != str(comm.get("name") or "").lower():
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Note not found in this community"})
+            if is_closed:
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "This community is closed or archived. The room is read-only.", "code": "COMMUNITY_CLOSED"})
+
+            is_author = (msg_dict["user_id"] == user_id)
+            can_mod = viewer_role in ("owner", "admin", "moderator") or user.get("role") in ("admin", "founder")
+            if not is_author and not can_mod:
+                conn.close()
+                return self.send_json(403, {"success": False, "error": "You can only delete your own notes unless you moderate this community"})
+
+            candidate_att_ids = []
+            aid_from_url = _room_attachment_id_from_media_url(msg_dict.get("media_url"))
+            if aid_from_url:
+                candidate_att_ids.append(aid_from_url)
+            if msg_dict.get("attachment_id"):
+                candidate_att_ids.append(msg_dict["attachment_id"])
+            candidate_att_ids = sorted(dict.fromkeys(aid for aid in candidate_att_ids if aid))
+
+            is_pg = _is_postgres_connection(conn)
+            enqueued_att_ids = []
+            try:
+                if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                if candidate_att_ids:
+                    _acquire_room_attachment_locks(conn, cursor, candidate_att_ids)
+                cursor.execute(
+                    """
+                    UPDATE community_room_messages
+                    SET is_deleted = 1, content = '', media_url = '', media_caption = '',
+                        attachment_id = NULL, deleted_by = ?, deleted_at = ?
+                    WHERE id = ? AND community_id = ?
+                    """,
+                    (user_id, _utc_iso_now(), msg_id, comm["id"]),
+                )
+                if candidate_att_ids:
+                    enqueued_att_ids = _enqueue_unreferenced_room_attachments(conn, cursor, candidate_att_ids, acquire_locks=False)
+                conn.commit()
+                conn.close()
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                log_operational_event("community_room_delete_error", category="community", properties={"error": type(exc).__name__}, level="ERROR")
+                return self.send_json(500, {"success": False, "error": "Failed to delete note"})
+
+            if enqueued_att_ids:
+                try:
+                    _process_room_attachment_cleanup_queue(target_att_ids=enqueued_att_ids)
+                except Exception:
+                    pass
+
+            return self.send_json(200, {"success": True, "message_id": msg_id, "deleted": True})
+
+        if path == "/api/community/room/preferences":
+            user = get_current_user(self.headers, body, require_session=True)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
+            user_id = user["id"]
+
+            comm_param = (body.get("community_id") or body.get("community") or body.get("campus") or "").strip()
+            mode = (body.get("notification_mode") or body.get("mode") or "").strip().lower()
+            if not comm_param:
+                return self.send_json(400, {"success": False, "error": "community_id is required"})
+            if mode not in ("all", "quiet", "muted"):
+                return self.send_json(400, {"success": False, "error": "notification_mode must be all, quiet, or muted"})
+
+            conn = get_db()
+            cursor = conn.cursor()
+            code_status, err_payload, comm, _viewer_role, _closed = _resolve_community_room_access(cursor, comm_param, user)
+            if err_payload:
+                conn.close()
+                return self.send_json(code_status, err_payload)
+
+            actual_cid = comm["id"]
+            now_iso = _utc_iso_now()
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO community_room_preferences (id, community_id, user_id, notification_mode, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                ("crp_" + secrets.token_hex(6), actual_cid, user_id, mode, now_iso),
+            )
+            cursor.execute(
+                """
+                UPDATE community_room_preferences
+                SET notification_mode = ?, updated_at = ?
+                WHERE community_id = ? AND user_id = ?
+                """,
+                (mode, now_iso, actual_cid, user_id),
+            )
+            if mode == "muted":
+                cursor.execute(
+                    "INSERT OR REPLACE INTO community_mutes (id, user_id, target_type, target_id) VALUES (?, ?, 'community', ?)",
+                    ("mut_" + secrets.token_hex(6), user_id, actual_cid),
+                )
+            else:
+                cursor.execute(
+                    "DELETE FROM community_mutes WHERE user_id = ? AND target_type = 'community' AND target_id IN (?, ?)",
+                    (user_id, actual_cid, comm.get("name") or actual_cid),
+                )
+            conn.commit()
+            conn.close()
+            return self.send_json(200, {"success": True, "community_id": actual_cid, "notification_mode": mode})
 
         if path == "/api/auth/signup":
             email = body.get("email", "").strip().lower()
@@ -20407,47 +21565,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(403, {"error": "Cannot send attachments to this user", "success": False})
 
-            raw_data = body.get("data")
-            if "data" in body and raw_data not in (None, "") and not isinstance(raw_data, str):
+            parse_err, parsed_img = _parse_validated_attachment_image_payload(body)
+            if parse_err:
                 conn.close()
-                return self.send_json(400, {"error": "Attachment data must be a base64 string", "success": False})
-            raw_file_base64 = body.get("file_base64")
-            if raw_data in (None, "") and "file_base64" in body and raw_file_base64 not in (None, "") and not isinstance(raw_file_base64, str):
-                conn.close()
-                return self.send_json(400, {"error": "Attachment data must be a base64 string", "success": False})
-            file_data_b64 = raw_data or raw_file_base64
-            if not file_data_b64:
-                conn.close()
-                return self.send_json(400, {"error": "Attachment data is required", "success": False})
-            if not isinstance(file_data_b64, str):
-                conn.close()
-                return self.send_json(400, {"error": "Attachment data must be a base64 string", "success": False})
-
-            mime_type = body.get("mime_type") or "image/jpeg"
-            if "base64," in file_data_b64:
-                header, base64_str = file_data_b64.split("base64,", 1)
-                if "data:" in header:
-                    mime_type = header.replace("data:", "").replace(";", "")
-            else:
-                base64_str = file_data_b64
-
-            try:
-                raw_bytes = base64.b64decode(base64_str)
-            except Exception:
-                conn.close()
-                return self.send_json(400, {"error": "Invalid base64 data", "success": False})
-
-            file_size = len(raw_bytes)
-            if file_size > 10 * 1024 * 1024:
-                conn.close()
-                return self.send_json(400, {"error": "Attachment exceeds 10MB limit", "success": False})
-
-            # Magic bytes + container structure validation
-            ext, validated_mime = _validate_chat_attachment_image(raw_bytes)
-            if not ext or not validated_mime:
-                conn.close()
-                return self.send_json(400, {"error": "Only valid image files (JPEG, PNG, GIF, WEBP) are supported", "success": False})
-            mime_type = validated_mime
+                return self.send_json(parse_err[0], {"error": parse_err[1], "success": False})
+            raw_bytes, ext, mime_type, file_size = parsed_img
 
             # Close validation read connection before calling external storage.
             conn.close()
@@ -21518,12 +22640,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 is_pg = _is_postgres_connection(conn)
                 tx_committed = False
                 enqueued_acct_atts = []
+                enqueued_room_atts = []
                 for _attempt in range(5):
                     if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
                         conn.execute("BEGIN IMMEDIATE")
 
                     # Phase 1: Pure read-only discovery -> sorted attachment advisory locks -> recheck
-                    # BEFORE any row mutations so global `att_lock -> users/messages` order holds.
+                    # BEFORE any row mutations so global `chat_att -> room_att -> users/messages` order holds.
                     cursor.execute(
                         "SELECT DISTINCT media_url FROM messages WHERE (sender_id = ? OR receiver_id = ?) AND media_url LIKE ?",
                         (user_id, user_id, "/api/chat/attachments/%"),
@@ -21546,8 +22669,40 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         acct_att_snapshots.update(_load_chat_attachment_snapshots(cursor, missing_msg_att_ids))
                     locked_acct_att_ids = sorted(set(list(acct_att_snapshots.keys()) + msg_att_ids))
                     locked_set = set(locked_acct_att_ids)
+
+                    cursor.execute(
+                        "SELECT DISTINCT attachment_id, media_url FROM community_room_messages WHERE user_id = ? AND (attachment_id IS NOT NULL OR media_url LIKE ?)",
+                        (user_id, "/api/community/room/attachments/%"),
+                    )
+                    room_msg_att_ids = []
+                    for rm_row in cursor.fetchall():
+                        if rm_row["attachment_id"]:
+                            room_msg_att_ids.append(rm_row["attachment_id"])
+                        aid_u = _room_attachment_id_from_media_url(rm_row["media_url"])
+                        if aid_u:
+                            room_msg_att_ids.append(aid_u)
+                    cursor.execute(
+                        """
+                        SELECT id, community_id, uploader_id, file_path, mime_type,
+                               storage_provider, cloudinary_public_id, cloudinary_format, storage_deleted_at
+                        FROM community_room_attachments
+                        WHERE uploader_id = ?
+                        """,
+                        (user_id,),
+                    )
+                    room_att_snapshots = {row["id"]: dict(row) for row in cursor.fetchall()}
+                    missing_room_att_ids = [aid for aid in room_msg_att_ids if aid not in room_att_snapshots]
+                    if missing_room_att_ids:
+                        room_att_snapshots.update(_load_room_attachment_snapshots(cursor, missing_room_att_ids))
+                    locked_room_att_ids = sorted(set(list(room_att_snapshots.keys()) + room_msg_att_ids))
+                    locked_room_set = set(locked_room_att_ids)
+
                     if locked_acct_att_ids:
                         _acquire_chat_attachment_locks(conn, cursor, locked_acct_att_ids)
+                    if locked_room_att_ids:
+                        _acquire_room_attachment_locks(conn, cursor, locked_room_att_ids)
+
+                    if locked_acct_att_ids or locked_room_att_ids:
                         cursor.execute(
                             "SELECT DISTINCT media_url FROM messages WHERE (sender_id = ? OR receiver_id = ?) AND media_url LIKE ?",
                             (user_id, user_id, "/api/chat/attachments/%"),
@@ -21569,7 +22724,34 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         if recheck_missing:
                             acct_att_snapshots.update(_load_chat_attachment_snapshots(cursor, recheck_missing))
                         recheck_all_ids = sorted(set(list(acct_att_snapshots.keys()) + recheck_msg_att_ids))
-                        if any(aid not in locked_set for aid in recheck_all_ids):
+
+                        cursor.execute(
+                            "SELECT DISTINCT attachment_id, media_url FROM community_room_messages WHERE user_id = ? AND (attachment_id IS NOT NULL OR media_url LIKE ?)",
+                            (user_id, "/api/community/room/attachments/%"),
+                        )
+                        recheck_room_msg_atts = []
+                        for rm_row in cursor.fetchall():
+                            if rm_row["attachment_id"]:
+                                recheck_room_msg_atts.append(rm_row["attachment_id"])
+                            aid_u = _room_attachment_id_from_media_url(rm_row["media_url"])
+                            if aid_u:
+                                recheck_room_msg_atts.append(aid_u)
+                        cursor.execute(
+                            """
+                            SELECT id, community_id, uploader_id, file_path, mime_type,
+                                   storage_provider, cloudinary_public_id, cloudinary_format, storage_deleted_at
+                            FROM community_room_attachments
+                            WHERE uploader_id = ?
+                            """,
+                            (user_id,),
+                        )
+                        room_att_snapshots = {row["id"]: dict(row) for row in cursor.fetchall()}
+                        recheck_room_missing = [aid for aid in recheck_room_msg_atts if aid not in room_att_snapshots]
+                        if recheck_room_missing:
+                            room_att_snapshots.update(_load_room_attachment_snapshots(cursor, recheck_room_missing))
+                        recheck_room_all = sorted(set(list(room_att_snapshots.keys()) + recheck_room_msg_atts))
+
+                        if any(aid not in locked_set for aid in recheck_all_ids) or any(aid not in locked_room_set for aid in recheck_room_all):
                             conn.rollback()
                             cursor = conn.cursor()
                             continue
@@ -21589,7 +22771,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     # 3. Delete cluster memberships
                     cursor.execute("DELETE FROM moment_cluster_members WHERE user_id = ?", (user_id,))
 
-                    # 4. Delete direct messages & notifications (detect late unlocked message attachments on PG)
+                    # 4. Delete direct messages, room preferences/messages & notifications (detect late unlocked attachments on PG)
+                    cursor.execute("DELETE FROM community_room_preferences WHERE user_id = ?", (user_id,))
                     if is_pg:
                         cursor.execute(
                             "DELETE FROM messages WHERE sender_id = ? OR receiver_id = ? RETURNING media_url",
@@ -21598,12 +22781,24 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         deleted_msg_atts = [
                             aid for aid in (_chat_attachment_id_from_media_url(r["media_url"]) for r in cursor.fetchall()) if aid
                         ]
-                        if any(aid not in locked_set for aid in deleted_msg_atts):
+                        cursor.execute(
+                            "DELETE FROM community_room_messages WHERE user_id = ? RETURNING attachment_id, media_url",
+                            (user_id,),
+                        )
+                        deleted_room_atts = []
+                        for rm_r in cursor.fetchall():
+                            if rm_r["attachment_id"]:
+                                deleted_room_atts.append(rm_r["attachment_id"])
+                            aid_u = _room_attachment_id_from_media_url(rm_r["media_url"])
+                            if aid_u:
+                                deleted_room_atts.append(aid_u)
+                        if any(aid not in locked_set for aid in deleted_msg_atts) or any(aid not in locked_room_set for aid in deleted_room_atts):
                             conn.rollback()
                             cursor = conn.cursor()
                             continue
                     else:
                         cursor.execute("DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
+                        cursor.execute("DELETE FROM community_room_messages WHERE user_id = ?", (user_id,))
                     cursor.execute("DELETE FROM notifications WHERE user_id = ?", (user_id,))
 
                     # 5. Friendships, blocks, mutes
@@ -21628,7 +22823,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         cursor.execute("DELETE FROM password_resets WHERE email = ?", (user_email,))
 
                     # 8. Acquire exclusive user row lock on PG before DELETE FROM users to fence out
-                    # any concurrent upload (`chat_attachments` FK) or send (`messages` FK) and verify
+                    # any concurrent upload (`chat_attachments` / `community_room_attachments` FK) or send and verify
                     # zero unlocked attachments arrived since Phase 1 discovery.
                     if is_pg:
                         cursor.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
@@ -21642,12 +22837,27 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         ]
                         cursor.execute("SELECT id FROM chat_attachments WHERE uploader_id = ?", (user_id,))
                         late_up_atts = [row["id"] for row in cursor.fetchall()]
-                        if any(aid not in locked_set for aid in late_msg_atts + late_up_atts):
+
+                        cursor.execute(
+                            "SELECT DISTINCT attachment_id, media_url FROM community_room_messages WHERE user_id = ? AND (attachment_id IS NOT NULL OR media_url LIKE ?)",
+                            (user_id, "/api/community/room/attachments/%"),
+                        )
+                        late_room_msg_atts = []
+                        for rm_r in cursor.fetchall():
+                            if rm_r["attachment_id"]:
+                                late_room_msg_atts.append(rm_r["attachment_id"])
+                            aid_u = _room_attachment_id_from_media_url(rm_r["media_url"])
+                            if aid_u:
+                                late_room_msg_atts.append(aid_u)
+                        cursor.execute("SELECT id FROM community_room_attachments WHERE uploader_id = ?", (user_id,))
+                        late_room_up_atts = [row["id"] for row in cursor.fetchall()]
+
+                        if any(aid not in locked_set for aid in late_msg_atts + late_up_atts) or any(aid not in locked_room_set for aid in late_room_msg_atts + late_room_up_atts):
                             conn.rollback()
                             cursor = conn.cursor()
                             continue
 
-                    # Delete user record (cascades chat_attachments uploaded by user_id)
+                    # Delete user record (cascades chat_attachments & community_room_attachments uploaded by user_id)
                     cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
                     enqueued_acct_atts = (
@@ -21655,6 +22865,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             conn, cursor, locked_acct_att_ids, snapshots=acct_att_snapshots, acquire_locks=False
                         )
                         if locked_acct_att_ids else []
+                    )
+                    enqueued_room_atts = (
+                        _enqueue_unreferenced_room_attachments(
+                            conn, cursor, locked_room_att_ids, snapshots=room_att_snapshots, acquire_locks=False
+                        )
+                        if locked_room_att_ids else []
                     )
 
                     conn.commit()
@@ -21674,6 +22890,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if enqueued_acct_atts:
                     try:
                         _process_chat_attachment_cleanup_queue(target_att_ids=enqueued_acct_atts)
+                    except Exception:
+                        pass
+                if enqueued_room_atts:
+                    try:
+                        _process_room_attachment_cleanup_queue(target_att_ids=enqueued_room_atts)
                     except Exception:
                         pass
 

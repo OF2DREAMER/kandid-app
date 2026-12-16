@@ -398,11 +398,23 @@ async function apiRequest(endpoint, options) {
 // PRIVATE CHAT PHOTO URL VALIDATION & BOUNDED BLOB CACHE
 // =====================================================================
 var _CHAT_ATTACHMENT_URL_RE = /^\/api\/chat\/attachments\/att_[0-9a-f]{16}$/;
+var _COMMUNITY_ROOM_ATTACHMENT_URL_RE = /^\/api\/community\/room\/attachments\/cra_[0-9a-f]{16}$/;
 
 function isPrivateChatAttachmentUrl(url) {
   if (typeof url !== 'string') return false;
   return _CHAT_ATTACHMENT_URL_RE.test(url.trim());
 }
+
+function isPrivateRoomAttachmentUrl(url) {
+  if (typeof url !== 'string') return false;
+  return _COMMUNITY_ROOM_ATTACHMENT_URL_RE.test(url.trim());
+}
+
+function isSafeCommunityRoomPhotoUrl(url) {
+  return isPrivateRoomAttachmentUrl(url);
+}
+window.isPrivateRoomAttachmentUrl = isPrivateRoomAttachmentUrl;
+window.isSafeCommunityRoomPhotoUrl = isSafeCommunityRoomPhotoUrl;
 
 function isPermittedChatHttpsUrl(url) {
   if (typeof url !== 'string') return false;
@@ -511,9 +523,18 @@ var ChatPhotoCache = (function() {
     try {
       var imgs = document.querySelectorAll(selector);
       imgs.forEach(function(img) {
-        if (img.id !== 'chatPhotoViewerImg') {
+        if (img.id !== 'chatPhotoViewerImg' && img.id !== 'roomLightboxImg') {
           img.removeAttribute('src');
           img.removeAttribute('data-blob-url');
+          if (img.dataset && img.dataset.roomMediaUrl) {
+            img.style.display = 'none';
+            var rFrame = img.parentElement;
+            if (rFrame) {
+              var rLoading = rFrame.querySelector('.contact-plate-loading');
+              if (rLoading) rLoading.style.display = 'block';
+            }
+            return;
+          }
           img.classList.add('hidden');
           var parentDiv = img.parentElement;
           if (parentDiv) {
@@ -573,7 +594,7 @@ var ChatPhotoCache = (function() {
   async function loadAttachment(url) {
     checkUserOwnership();
 
-    if (!isPrivateChatAttachmentUrl(url)) {
+    if (!isPrivateChatAttachmentUrl(url) && !isPrivateRoomAttachmentUrl(url)) {
       return Promise.reject(new Error('Invalid private attachment URL'));
     }
 
@@ -1238,6 +1259,18 @@ function switchScreenView(screenName) {
     }
   }
 
+  if ((prevScreen === 'community-room' || prevScreen === 'community-room-info') &&
+      screenName !== 'community-room' && screenName !== 'community-room-info') {
+    if (typeof closeCommunityRoomLightbox === 'function') closeCommunityRoomLightbox();
+    if (typeof closeCommunityRoomModal === 'function') closeCommunityRoomModal();
+    if (typeof ChatPhotoCache !== 'undefined') {
+      ChatPhotoCache.detachDomReferences();
+      ChatPhotoCache.clearAll(false);
+    }
+  } else if (screenName === 'community-room' && typeof _roomHydratePhotos === 'function') {
+    _roomHydratePhotos();
+  }
+
   // Cleanup transient camera/review flows on navigation away
   if (!state.isOpeningReview) {
     var reviewStream = document.getElementById('reviewContentStream');
@@ -1318,7 +1351,7 @@ function switchScreenView(screenName) {
   var target = document.getElementById('screen-' + screenName);
   if (target) {
     target.classList.add('active');
-    if (screenName.startsWith('chat-') || screenName === 'empty-search' || screenName === 'error' || screenName === 'block' || screenName === 'block-list' || screenName === 'recently-deleted' || screenName === 'report' || screenName.includes('confirm') || screenName === 'you' || screenName === 'peer-profile' || screenName === 'search') {
+    if (screenName.startsWith('chat-') || screenName === 'empty-search' || screenName === 'error' || screenName === 'block' || screenName === 'block-list' || screenName === 'recently-deleted' || screenName === 'report' || screenName.includes('confirm') || screenName === 'you' || screenName === 'peer-profile' || screenName === 'search' || screenName === 'community-room' || screenName === 'community-room-info') {
         target.style.display = 'flex';
     } else {
         target.style.display = 'block';
@@ -1401,6 +1434,8 @@ function switchScreenView(screenName) {
   var headerChatSettings = document.getElementById("headerChatSettings");
   var headerPeerProfile = document.getElementById("headerPeerProfile");
   var headerCampusPage = document.getElementById("headerCampusPage");
+  var headerCommunityRoom = document.getElementById("headerCommunityRoom");
+  var headerCommunityRoomInfo = document.getElementById("headerCommunityRoomInfo");
 
   if (globalHeader) {
     // Hide all headers first
@@ -1421,6 +1456,8 @@ function switchScreenView(screenName) {
     if (headerChatSettings) headerChatSettings.style.display = "none";
     if (headerPeerProfile) headerPeerProfile.style.display = "none";
     if (headerCampusPage) headerCampusPage.style.display = "none";
+    if (headerCommunityRoom) headerCommunityRoom.style.display = "none";
+    if (headerCommunityRoomInfo) headerCommunityRoomInfo.style.display = "none";
 
     // Show the active one
     var statusText = "LIVE";
@@ -1477,6 +1514,12 @@ function switchScreenView(screenName) {
       var headerCampus = document.getElementById("headerCampusPage");
       if (headerCampus) headerCampus.style.display = "flex";
       statusText = "COMMUNITY";
+    } else if (screenName === "community-room") {
+      if (headerCommunityRoom) headerCommunityRoom.style.display = "flex";
+      statusText = "ROOM";
+    } else if (screenName === "community-room-info") {
+      if (headerCommunityRoomInfo) headerCommunityRoomInfo.style.display = "flex";
+      statusText = "ROOM INFO";
     } else if (screenName === "collective-memory") {
       statusText = "COLLECTIVE MEMORY";
     } else if (screenName === "live-pulse") {
@@ -1505,7 +1548,7 @@ function switchScreenView(screenName) {
   var composerShared = document.getElementById("chatComposerShared");
 
   if (unifiedDock) {
-    if (screenName === "collective-memory" || screenName === "live-pulse" || screenName === "chat-conversation" || screenName === "chat-shared" || screenName === "chat-privacy") {
+    if (screenName === "collective-memory" || screenName === "live-pulse" || screenName === "chat-conversation" || screenName === "chat-shared" || screenName === "chat-privacy" || screenName === "community-room" || screenName === "community-room-info") {
       unifiedDock.style.display = "none";
     } else {
       unifiedDock.style.display = "flex";
@@ -2545,7 +2588,8 @@ async function openCampusPage(campusName, initialTab) {
       'campusPageConnectionCard',
       'campusPageReturnContextHeadline',
       'campusMomentsToolbarAction',
-      'campusNonMemberNotice'
+      'campusNonMemberNotice',
+      'campusRoomDoorway'
     ];
     hideIds.forEach(function(id) {
       var el = document.getElementById(id);
@@ -2688,6 +2732,9 @@ async function openCampusPage(campusName, initialTab) {
       if (typeTagEl) typeTagEl.textContent = c.tag || 'COMMUNITY HUB';
       if (locEl) locEl.textContent = (c.location || 'Local Region') + (c.creator_handle ? ' · Created by @' + c.creator_handle : '');
       if (descEl) descEl.textContent = c.description || 'Authentic moments and shared daily life.';
+      if (typeof updateCampusRoomDoorway === 'function') {
+        updateCampusRoomDoorway(c);
+      }
 
       // Creator Ownership Controls Visibility (Owner-Only)
       var myId = state.currentUser ? String(state.currentUser.id || '').trim() : '';
@@ -4271,7 +4318,7 @@ async function toggleJoinCommunity(inviteCode) {
   if (!btn) return;
 
   var payload = { name: name, community_id: commId, id: commId };
-  var code = inviteCode || state.activeCommunityInviteCode;
+  var code = (typeof inviteCode === 'string' ? inviteCode.trim() : '') || state.activeCommunityInviteCode;
   if (code) {
     payload.invite_code = code;
   }
@@ -4323,6 +4370,14 @@ async function toggleJoinCommunity(inviteCode) {
       if (state.activeCommunityData) {
         state.activeCommunityData.is_joined = true;
         if (!activeRole) state.activeCommunityData.user_role = 'member';
+        if (!state.activeCommunityData.room_summary) {
+          state.activeCommunityData.room_summary = { can_enter: true, is_closed: Boolean(state.activeCommunityData.is_closed), members_count: state.activeCommunityData.members_count || 1, last_entry: null };
+        } else {
+          state.activeCommunityData.room_summary.can_enter = true;
+        }
+        if (typeof updateCampusRoomDoorway === 'function') {
+          updateCampusRoomDoorway(state.activeCommunityData);
+        }
       }
       if (statusEl && !preservePrivilegedRole) {
         statusEl.textContent = 'Member';
@@ -4341,6 +4396,13 @@ async function toggleJoinCommunity(inviteCode) {
       var restrictedEl = document.getElementById('campusPageRestrictedView');
       if (restrictedEl && restrictedEl.style.display !== 'none') {
         openCampusPage(name);
+      } else if (typeof openCampusPage === 'function') {
+        apiRequest('/api/community/detail?id=' + encodeURIComponent(resolvedCommId || name) + '&campus=' + encodeURIComponent(name)).then(function(dRes) {
+          if (dRes && dRes.success && dRes.campus && state.activeCommunityData && String(state.activeCommunityData.id || '') === String(dRes.campus.id || '')) {
+            state.activeCommunityData = dRes.campus;
+            if (typeof updateCampusRoomDoorway === 'function') updateCampusRoomDoorway(dRes.campus);
+          }
+        }).catch(function() {});
       }
     } else {
       showToast('Left ' + name);
@@ -4349,6 +4411,15 @@ async function toggleJoinCommunity(inviteCode) {
       if (state.activeCommunityData) {
         state.activeCommunityData.is_joined = false;
         if (activeRole === 'member') state.activeCommunityData.user_role = null;
+        state.activeCommunityData.room_summary = {
+          can_enter: false,
+          is_closed: Boolean(state.activeCommunityData.is_closed),
+          members_count: state.activeCommunityData.members_count || 0,
+          last_entry: null
+        };
+        if (typeof updateCampusRoomDoorway === 'function') {
+          updateCampusRoomDoorway(state.activeCommunityData);
+        }
       }
       if (statusEl && !preservePrivilegedRole) {
         statusEl.textContent = 'Exploring';
@@ -15753,6 +15824,9 @@ function logoutUser() {
     localStorage.removeItem('kandid_cached_chat_conversations');
   }
   clearChatCachesForUser();
+  if (typeof _resetCommunityRoomForLogout === 'function') {
+    _resetCommunityRoomForLogout();
+  }
   state.chatPendingSends = {};
   state.chatLastReadReceipt = null;
   state.chatReadInFlight = null;
@@ -20019,6 +20093,8 @@ window.chatSyncGlobalInterval = setInterval(function() {
     loadChatMessages(state.activeChatUser, true);
   } else if (state.activeScreen === 'chat-home') {
     loadChatConversations(true);
+  } else if (state.activeScreen === 'community-room' && typeof _pollCommunityRoomTick === 'function') {
+    _pollCommunityRoomTick();
   }
 }, 2500);
 
@@ -20045,6 +20121,8 @@ function _chatForegroundRefresh() {
   } else if (_chatScreenName() === 'chat-home') {
     if (typeof updateChatConversationTimestamps === 'function') updateChatConversationTimestamps();
     loadChatConversations(true);
+  } else if (state.activeScreen === 'community-room' && typeof _pollCommunityRoomTick === 'function') {
+    _pollCommunityRoomTick();
   }
 }
 document.addEventListener('visibilitychange', function() {
@@ -21591,6 +21669,1435 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
 }
 
 // =====================================================================
+// COMMUNITY ROOM (ANALOG FIELD-JOURNAL CONTROLLER)
+// =====================================================================
+(function initKandidCommunityRoom() {
+  var ROOM_QUEUE_PREFIX = 'kandid_room_queue_v1:';
+  var ROOM_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  var _roomBindingsInitialized = false;
+  var _roomToastTimer = null;
+
+  var _roomState = {
+    ownerUserId: '',
+    communityId: '',
+    communityParam: '',
+    community: null,
+    entries: [],
+    members: [],
+    pendingQueue: [],
+    activeEntryId: null,
+    replyingTo: null,
+    attachedPhoto: null, // { dataUrl, fileName, mimeType }
+    isClosed: false,
+    isLoading: false,
+    pollInFlight: false,
+    flushInFlight: false,
+    requestGen: 0,
+    lastRenderSignature: '',
+    pinnedLightboxUrl: ''
+  };
+
+  function _getOwnerUid() {
+    if (typeof getActiveUserId === 'function') return String(getActiveUserId() || '').trim();
+    if (typeof state !== 'undefined' && state && state.currentUser && state.currentUser.id) {
+      return String(state.currentUser.id).trim();
+    }
+    return '';
+  }
+
+  function _queueStorageKey(uid, cid) {
+    if (!uid || !cid) return '';
+    return ROOM_QUEUE_PREFIX + uid + ':' + cid;
+  }
+
+  function _loadQueueFromStorage(uid, cid) {
+    var key = _queueStorageKey(uid, cid);
+    if (!key || typeof localStorage === 'undefined') return [];
+    try {
+      var raw = localStorage.getItem(key);
+      if (!raw) return [];
+      var parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter(function(q) {
+        return q && q.localId && q.randomId && (q.text || q.pendingDataUrl);
+      }) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function _saveQueueToStorage() {
+    var uid = _roomState.ownerUserId;
+    var cid = _roomState.communityId;
+    var key = _queueStorageKey(uid, cid);
+    if (!key || typeof localStorage === 'undefined') return;
+    try {
+      var items = _roomState.pendingQueue || [];
+      if (!items.length) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, JSON.stringify(items));
+      }
+    } catch (e) {
+      // If quota exceeded with an image payload, store text metadata fallback safely
+      try {
+        var compact = (_roomState.pendingQueue || []).filter(function(q) { return !q.pendingDataUrl; });
+        if (compact.length) localStorage.setItem(key, JSON.stringify(compact));
+      } catch (_e2) {}
+    }
+  }
+
+  function _clearAllRoomQueueStorage() {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      var toRemove = [];
+      for (var i = 0; i < localStorage.length; i++) {
+        var k = localStorage.key(i);
+        if (k && k.indexOf(ROOM_QUEUE_PREFIX) === 0) toRemove.push(k);
+      }
+      toRemove.forEach(function(k) { localStorage.removeItem(k); });
+    } catch (e) {}
+  }
+
+  function _showRoomToast(text) {
+    var el = document.getElementById('communityRoomToast');
+    if (!el) {
+      if (typeof showToast === 'function') showToast(text);
+      return;
+    }
+    el.textContent = String(text || '');
+    el.classList.add('show');
+    if (_roomToastTimer) clearTimeout(_roomToastTimer);
+    _roomToastTimer = setTimeout(function() {
+      el.classList.remove('show');
+      _roomToastTimer = null;
+    }, 2000);
+  }
+
+  function _parseUtcDate(raw) {
+    if (!raw) return null;
+    if (raw instanceof Date) return isNaN(raw.getTime()) ? null : raw;
+    var s = String(raw).trim();
+    if (!s) return null;
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s) && s.indexOf('T') === -1) {
+      s = s.replace(' ', 'T');
+    }
+    if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+      s += 'Z';
+    }
+    var dt = new Date(s);
+    if (isNaN(dt.getTime())) return null;
+    return dt;
+  }
+
+  function _format24h(dt) {
+    if (!dt) return '--:--';
+    return String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0');
+  }
+
+  function _formatChapterLabel(dt) {
+    if (!dt) return 'NOTES';
+    var h = dt.getHours();
+    var period = h < 12 ? 'MORNING' : (h < 17 ? 'AFTERNOON' : (h < 21 ? 'EVENING' : 'NIGHT'));
+    var now = new Date();
+    var todayMid = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    var itemMid = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()).getTime();
+    var diffDays = Math.round((todayMid - itemMid) / 86400000);
+    if (diffDays <= 0) return 'TODAY · ' + period;
+    if (diffDays === 1) return 'YESTERDAY · ' + period;
+    var months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+    var datePart = months[dt.getMonth()] + ' ' + dt.getDate();
+    if (dt.getFullYear() !== now.getFullYear()) datePart += ', ' + dt.getFullYear();
+    return datePart + ' · ' + period;
+  }
+
+  function _copyTextToClipboard(text) {
+    var val = String(text || '');
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).then(function() {
+        _showRoomToast('COPIED TO CLIPBOARD');
+      }).catch(function() {
+        _legacyCopy(val);
+      });
+      return;
+    }
+    _legacyCopy(val);
+  }
+
+  function _legacyCopy(val) {
+    if (typeof document === 'undefined') return;
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = val;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      _showRoomToast('COPIED TO CLIPBOARD');
+    } catch (e) {}
+  }
+
+  function _makeRandomId() {
+    var rand = '';
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+      var buf = new Uint8Array(12);
+      crypto.getRandomValues(buf);
+      for (var i = 0; i < buf.length; i++) rand += ('0' + buf[i].toString(16)).slice(-2);
+    } else {
+      rand = Math.random().toString(16).slice(2) + Date.now().toString(16);
+    }
+    return 'rm_' + Date.now().toString(36) + '_' + rand.slice(0, 16);
+  }
+
+  function _computeRenderSignature(comm, serverEntries, queueEntries) {
+    var head = comm ? [comm.id, comm.members_count, comm.is_closed ? 1 : 0, comm.can_moderate ? 1 : 0, comm.notification_mode].join(':') : '';
+    var ePart = (serverEntries || []).map(function(e) {
+      return [e.id, e.deleted ? 1 : 0, e.blocked ? 1 : 0, e.blocked_hidden ? 1 : 0, e.media_url ? 1 : 0, (e.text || '').length, _roomState.activeEntryId === e.id ? 1 : 0].join(':');
+    }).join('|');
+    var qPart = (queueEntries || []).map(function(q) {
+      return [q.localId, _roomState.activeEntryId === q.localId ? 1 : 0].join(':');
+    }).join('|');
+    return head + '||' + ePart + '||' + qPart;
+  }
+
+  function _setOfflineBannerVisible(visible) {
+    var banner = document.getElementById('roomOfflineBanner');
+    if (banner) banner.classList.toggle('visible', Boolean(visible));
+  }
+
+  function _syncOfflineState() {
+    var isOffline = (typeof navigator !== 'undefined' && navigator.onLine === false) || (_roomState.pendingQueue && _roomState.pendingQueue.length > 0);
+    _setOfflineBannerVisible(isOffline);
+  }
+
+  function _updateDoorwayFromCommunity(c) {
+    var btn = document.getElementById('campusRoomDoorway');
+    var memEl = document.getElementById('campusRoomDoorwayMembers');
+    var snipEl = document.getElementById('campusRoomDoorwaySnippet');
+    if (!btn) return;
+    if (!c) {
+      btn.style.display = 'none';
+      return;
+    }
+    var summary = c.room_summary || null;
+    var canEnter = summary ? Boolean(summary.can_enter) : Boolean(c.is_joined);
+    var count = (summary && typeof summary.members_count === 'number') ? summary.members_count : (c.members_count || 0);
+    var closed = Boolean((summary && summary.is_closed) || c.is_closed);
+
+    if (memEl) {
+      memEl.textContent = '· ' + count + (count === 1 ? ' member' : ' members') + (closed ? ' · CLOSED' : (!canEnter ? ' · MEMBERS ONLY' : ''));
+    }
+    if (snipEl) {
+      if (!canEnter) {
+        snipEl.textContent = 'Join ' + (c.name || 'this community') + ' to open the Community Room';
+      } else if (summary && summary.last_entry) {
+        var le = summary.last_entry;
+        var aName = String(le.author_name || 'Member').trim();
+        var sText = String(le.snippet || (le.has_photo ? 'Shared a 35mm plate.' : 'Shared a note')).trim();
+        snipEl.textContent = aName + ': ' + sText;
+      } else if (closed) {
+        snipEl.textContent = 'Read-only field-journal archive';
+      } else {
+        snipEl.textContent = 'Quiet space — open to leave the first note';
+      }
+    }
+    btn.dataset.canEnter = canEnter ? '1' : '0';
+    btn.onclick = function() {
+      if (!canEnter) {
+        var joinBtn = document.getElementById('campusPageJoinBtn');
+        if (joinBtn && typeof joinBtn.scrollIntoView === 'function') {
+          joinBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        _showRoomToast('JOIN ' + String(c.name || 'COMMUNITY').toUpperCase() + ' TO ENTER ROOM');
+        return;
+      }
+      if (typeof window.openCommunityRoom === 'function') {
+        window.openCommunityRoom();
+      }
+    };
+    btn.style.display = 'flex';
+  }
+  window.updateCampusRoomDoorway = _updateDoorwayFromCommunity;
+
+  function _updateRoomHeaderAndColophon() {
+    var c = _roomState.community;
+    if (!c) return;
+    var hTitle = document.getElementById('roomHeaderTitle');
+    var hMeta = document.getElementById('roomHeaderMeta');
+    if (hTitle) hTitle.textContent = c.name || 'Community Room';
+    if (hMeta) {
+      var mCount = typeof c.members_count === 'number' ? c.members_count : (_roomState.members ? _roomState.members.length : 0);
+      hMeta.textContent = (c.is_closed ? 'ROOM · CLOSED · ' : 'ROOM · ') + mCount + (mCount === 1 ? ' MEMBER' : ' MEMBERS');
+    }
+
+    var composerEl = document.getElementById('communityRoomComposer');
+    if (composerEl) {
+      composerEl.classList.toggle('is-closed', Boolean(c.is_closed));
+    }
+    var emptyDesc = document.getElementById('roomEmptyDesc');
+    var emptyCta = document.getElementById('roomEmptyCtaBtn');
+    if (emptyDesc) {
+      emptyDesc.textContent = c.is_closed
+        ? 'This room is archived and read-only.'
+        : 'This room is quiet. Leave the first real note for ' + (c.name || 'your community') + '.';
+    }
+    if (emptyCta) emptyCta.style.display = c.is_closed ? 'none' : '';
+
+    var compInput = document.getElementById('roomComposerInput');
+    if (compInput) {
+      compInput.placeholder = 'Add a note to ' + (c.name || 'this community') + '...';
+    }
+
+    // Colophon Info Panel
+    var mono = document.getElementById('roomInfoMonogram');
+    var infoName = document.getElementById('roomInfoName');
+    var infoSub = document.getElementById('roomInfoSub');
+    var infoDesc = document.getElementById('roomInfoDesc');
+    var memLabel = document.getElementById('roomMembersLabel');
+    if (mono) mono.textContent = c.initials || 'KD';
+    if (infoName) infoName.textContent = c.name || 'Local Community';
+    if (infoSub) {
+      var locStr = (c.location || '').trim();
+      var creatorStr = c.creator_handle ? 'Created by @' + String(c.creator_handle).replace(/^@/, '') : '';
+      infoSub.textContent = [locStr, creatorStr].filter(Boolean).join(' · ') || 'Shared community space';
+    }
+    if (infoDesc) infoDesc.textContent = c.description || 'A calm room for genuine conversation without engagement pressure.';
+    if (memLabel) {
+      var totalM = typeof c.members_count === 'number' ? c.members_count : (_roomState.members ? _roomState.members.length : 0);
+      memLabel.textContent = 'Members · ' + totalM;
+    }
+
+    var mode = c.notification_mode || 'quiet';
+    document.querySelectorAll('#roomNotifOptions .notif-opt').forEach(function(btn) {
+      btn.classList.toggle('active', btn.dataset.roomMode === mode);
+    });
+
+    var rulesList = document.getElementById('roomRulesList');
+    if (rulesList && Array.isArray(c.guidelines)) {
+      rulesList.innerHTML = c.guidelines.map(function(rule, idx) {
+        var num = String(idx + 1).padStart(2, '0');
+        return '<li><span class="idx">' + escapeHtml(num) + '</span><span>' + escapeHtml(rule) + '</span></li>';
+      }).join('');
+    }
+  }
+
+  function _setStageMode(mode) {
+    // mode: 'loading' | 'empty' | 'timeline' | 'error'
+    var scrollEl = document.getElementById('roomJournalScroll');
+    var emptyEl = document.getElementById('roomEmptyPanel');
+    var loadEl = document.getElementById('roomLoadingPanel');
+    var errEl = document.getElementById('roomErrorPanel');
+    if (scrollEl) scrollEl.style.display = mode === 'timeline' ? 'block' : 'none';
+    if (emptyEl) emptyEl.classList.toggle('visible', mode === 'empty');
+    if (loadEl) loadEl.classList.toggle('visible', mode === 'loading');
+    if (errEl) errEl.classList.toggle('visible', mode === 'error');
+  }
+
+  function _syncJumpLatestBtn() {
+    var scrollEl = document.getElementById('roomJournalScroll');
+    var jumpBtn = document.getElementById('roomJumpLatestBtn');
+    if (!scrollEl || !jumpBtn) return;
+    var dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    jumpBtn.classList.toggle('visible', dist > 120);
+  }
+
+  function _roomHydratePhotos() {
+    if (typeof ChatPhotoCache === 'undefined') return;
+    var container = document.getElementById('roomJournalColumn');
+    if (!container) return;
+    var imgs = container.querySelectorAll('img[data-room-media-url]');
+    imgs.forEach(function(img) {
+      var url = img.dataset.roomMediaUrl;
+      if (!url || !isPrivateRoomAttachmentUrl(url)) return;
+      var cached = ChatPhotoCache.get(url);
+      var frame = img.parentElement;
+      var loadingEl = frame ? frame.querySelector('.contact-plate-loading') : null;
+      var errEl = frame ? frame.querySelector('.contact-plate-error') : null;
+      if (cached) {
+        if (img.src !== cached) img.src = cached;
+        img.dataset.blobUrl = cached;
+        img.style.display = 'block';
+        if (loadingEl) loadingEl.style.display = 'none';
+        if (errEl) errEl.style.display = 'none';
+        return;
+      }
+      if (img.dataset.fetching === url) return;
+      img.dataset.fetching = url;
+      ChatPhotoCache.loadAttachment(url).then(function(blobUrl) {
+        if (!img.isConnected || img.dataset.roomMediaUrl !== url) return;
+        img.src = blobUrl;
+        img.dataset.blobUrl = blobUrl;
+        img.style.display = 'block';
+        if (loadingEl) loadingEl.style.display = 'none';
+        if (errEl) errEl.style.display = 'none';
+      }).catch(function() {
+        if (!img.isConnected) return;
+        img.style.display = 'none';
+        if (loadingEl) loadingEl.style.display = 'none';
+        if (errEl) errEl.style.display = 'block';
+      }).finally(function() {
+        if (img.dataset.fetching === url) delete img.dataset.fetching;
+      });
+    });
+  }
+  window._roomHydratePhotos = _roomHydratePhotos;
+
+  function _renderRoomTimeline(forceRender) {
+    var col = document.getElementById('roomJournalColumn');
+    if (!col) return;
+
+    var combined = (_roomState.entries || []).slice();
+    var seenRandoms = {};
+    combined.forEach(function(e) { if (e && e.random_id) seenRandoms[e.random_id] = true; });
+    (_roomState.pendingQueue || []).forEach(function(q) {
+      if (q && q.communityId === _roomState.communityId && !seenRandoms[q.randomId]) {
+        combined.push({
+          id: q.localId,
+          localId: q.localId,
+          random_id: q.randomId,
+          author_id: _roomState.ownerUserId || 'self',
+          author_name: 'YOU',
+          author_handle: (_roomState.currentHandle || '@you'),
+          author_initials: (_roomState.currentInitials || 'YO'),
+          text: q.text || '',
+          media_url: '',
+          pendingDataUrl: q.pendingDataUrl || '',
+          media_caption: q.caption || '',
+          reply_to: q.replyTo || null,
+          created_at: q.createdAt,
+          is_self: true,
+          deleted: false,
+          blocked: false,
+          can_delete: false,
+          pending: true
+        });
+      }
+    });
+
+    if (!combined.length) {
+      col.innerHTML = '';
+      _roomState.lastRenderSignature = '';
+      _setStageMode('empty');
+      return;
+    }
+
+    var sig = _computeRenderSignature(_roomState.community, _roomState.entries, _roomState.pendingQueue);
+    if (!forceRender && sig === _roomState.lastRenderSignature && col.children.length > 0) {
+      _setStageMode('timeline');
+      return;
+    }
+    _roomState.lastRenderSignature = sig;
+    _setStageMode('timeline');
+
+    var scrollEl = document.getElementById('roomJournalScroll');
+    var wasNearBottom = scrollEl ? ((scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight) < 80) : true;
+    var prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+
+    col.innerHTML = '';
+    var lastChapter = null;
+    var lastAuthorId = null;
+    var lastTimestampMs = 0;
+    var plateCounter = 0;
+    var isClosed = Boolean(_roomState.community && _roomState.community.is_closed);
+
+    combined.forEach(function(entry) {
+      var dt = _parseUtcDate(entry.created_at);
+      var chapter = _formatChapterLabel(dt);
+      var timeLabel = _format24h(dt);
+      var tsMs = dt ? dt.getTime() : 0;
+
+      if (chapter !== lastChapter) {
+        var divider = document.createElement('div');
+        divider.className = 'chapter-rule';
+        divider.innerHTML = '<span>' + escapeHtml(chapter) + '</span>';
+        col.appendChild(divider);
+        lastChapter = chapter;
+        lastAuthorId = null;
+        lastTimestampMs = 0;
+      }
+
+      var isBlocked = !entry.is_self && Boolean(entry.blocked || entry.blocked_hidden);
+      var canGroupTime = (tsMs && lastTimestampMs) ? ((tsMs - lastTimestampMs) <= 15 * 60 * 1000) : true;
+      var isGrouped = !isBlocked && !entry.deleted && !entry.reply_to && lastAuthorId === entry.author_id && canGroupTime;
+
+      var el = document.createElement('article');
+      el.className = 'entry'
+        + (entry.is_self ? ' is-self' : '')
+        + (isGrouped ? ' is-grouped' : '')
+        + (_roomState.activeEntryId === entry.id ? ' actions-open' : '');
+      el.dataset.entryId = entry.id;
+
+      if (isBlocked) {
+        if (entry.blocked_hidden) {
+          el.innerHTML = '<div class="entry-muted-line"><span>HIDDEN ENTRY</span></div>';
+        } else {
+          el.innerHTML =
+            '<div class="entry-muted-line">' +
+              '<span>BLOCKED MEMBER (' + escapeHtml(String(entry.author_name || 'MEMBER').toUpperCase()) + ')</span>' +
+              '<button type="button" class="cr-unblock-inline">UNBLOCK</button>' +
+            '</div>';
+          var unbBtn = el.querySelector('.cr-unblock-inline');
+          if (unbBtn) {
+            unbBtn.addEventListener('click', function(e) {
+              e.stopPropagation();
+              _setMemberBlocked(entry.author_id, entry.author_name, false);
+            });
+          }
+        }
+        col.appendChild(el);
+        lastAuthorId = null;
+        lastTimestampMs = 0;
+        return;
+      }
+
+      if (entry.deleted) {
+        el.innerHTML = '<div class="entry-muted-line"><span>ENTRY REMOVED · ' + escapeHtml(timeLabel) + '</span></div>';
+        col.appendChild(el);
+        lastAuthorId = null;
+        lastTimestampMs = 0;
+        return;
+      }
+
+      var headHtml = isGrouped
+        ? ''
+        : '<div class="entry-head">' +
+            '<span class="monogram" aria-hidden="true">' + escapeHtml(entry.author_initials || 'KD') + '</span>' +
+            '<span class="entry-author">' + escapeHtml(entry.is_self ? 'YOU' : (entry.author_name || 'Member')) + '</span>' +
+            '<span class="entry-handle">' + escapeHtml(entry.author_handle || '@member') + '</span>' +
+            '<span class="entry-time">' + escapeHtml(timeLabel) + '</span>' +
+          '</div>';
+
+      var quoteHtml = entry.reply_to
+        ? '<button class="entry-quote" type="button" data-jump-id="' + escapeHtml(entry.reply_to.id) + '">' +
+            '<span class="entry-quote-meta">RE: ' + escapeHtml(entry.reply_to.author_name || 'Member') + '</span>' +
+            '<span class="entry-quote-text">' + escapeHtml(entry.reply_to.snippet || '') + '</span>' +
+          '</button>'
+        : '';
+
+      var proseHtml = entry.text
+        ? '<div class="entry-prose-row">' +
+            '<p class="entry-prose">' + escapeHtml(entry.text) + '</p>' +
+            (isGrouped ? '<span class="entry-grouped-time">' + escapeHtml(timeLabel) + '</span>' : '') +
+          '</div>'
+        : '';
+
+      var hasSafeRemotePhoto = isSafeCommunityRoomPhotoUrl(entry.media_url);
+      var isValidPendingDataPhoto = Boolean(entry.pending && entry.pendingDataUrl && /^data:image\/(?:jpeg|png|gif|webp);base64,/i.test(entry.pendingDataUrl));
+      var plateHtml = '';
+      var frameCode = '';
+      if (hasSafeRemotePhoto || isValidPendingDataPhoto) {
+        plateCounter += 1;
+        frameCode = '35MM · ' + String(plateCounter).padStart(2, '0') + 'A';
+        var imgTag = hasSafeRemotePhoto
+          ? '<img data-room-media-url="' + escapeHtml(entry.media_url) + '" alt="' + escapeHtml(entry.media_caption || 'Shared photo') + '" style="display:none;" />'
+            + '<span class="contact-plate-loading">DEVELOPING PLATE...</span>'
+            + '<span class="contact-plate-error" style="display:none;">PLATE UNAVAILABLE</span>'
+          : '<img src="' + escapeHtml(entry.pendingDataUrl) + '" alt="Queued photo" />';
+        plateHtml =
+          '<figure class="contact-plate">' +
+            '<div class="contact-plate-frame">' + imgTag + '</div>' +
+            '<div class="contact-plate-strip">' +
+              '<span>' + escapeHtml(frameCode) + '</span>' +
+              '<span>TAP TO INSPECT</span>' +
+            '</div>' +
+            (entry.media_caption ? '<figcaption class="contact-plate-cap">' + escapeHtml(entry.media_caption) + '</figcaption>' : '') +
+          '</figure>';
+      }
+
+      var pendingHtml = entry.pending
+        ? '<div class="entry-pending">' +
+            '<span>PENDING · OFFLINE QUEUE</span>' +
+            '<button type="button" class="cr-retry-entry-btn">RETRY</button>' +
+          '</div>'
+        : '';
+
+      var actionsList = [];
+      if (!entry.pending) {
+        if (!isClosed) actionsList.push({ act: 'reply', label: 'REPLY', danger: false });
+        if (entry.text || entry.media_caption) actionsList.push({ act: 'copy', label: 'COPY', danger: false });
+        if (!entry.is_self) {
+          actionsList.push({ act: 'report', label: 'REPORT', danger: false });
+          actionsList.push({ act: 'block', label: 'BLOCK', danger: true });
+        }
+        if (entry.can_delete && !isClosed) {
+          actionsList.push({ act: 'delete', label: 'DELETE', danger: true });
+        }
+      }
+      var instHtml = actionsList.length
+        ? '<div class="instrument-bar" role="toolbar">' +
+            actionsList.map(function(item) {
+              return '<button class="inst-btn' + (item.danger ? ' danger' : '') + '" data-act="' + item.act + '" type="button">' + item.label + '</button>';
+            }).join('') +
+          '</div>'
+        : '';
+
+      el.innerHTML = headHtml + '<div class="entry-body">' + quoteHtml + proseHtml + plateHtml + pendingHtml + instHtml + '</div>';
+
+      el.addEventListener('click', function(e) {
+        if (e.target.closest('.contact-plate') || e.target.closest('.instrument-bar') || e.target.closest('.entry-quote') || e.target.closest('.cr-retry-entry-btn')) return;
+        if (!actionsList.length) return;
+        _roomState.activeEntryId = (_roomState.activeEntryId === entry.id) ? null : entry.id;
+        _renderRoomTimeline(true);
+      });
+
+      var quoteBtn = el.querySelector('.entry-quote');
+      if (quoteBtn) {
+        quoteBtn.addEventListener('click', function(e) {
+          e.stopPropagation();
+          var targetId = quoteBtn.dataset.jumpId;
+          var targetEl = null;
+          col.querySelectorAll('[data-entry-id]').forEach(function(node) {
+            if (node.dataset.entryId === targetId) targetEl = node;
+          });
+          if (targetEl) {
+            if (typeof targetEl.scrollIntoView === 'function') {
+              targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+            targetEl.classList.remove('flash-highlight');
+            void targetEl.offsetWidth;
+            targetEl.classList.add('flash-highlight');
+          }
+        });
+      }
+
+      var plateEl = el.querySelector('.contact-plate');
+      if (plateEl) {
+        plateEl.addEventListener('click', function(e) {
+          e.stopPropagation();
+          _openRoomLightbox(entry, frameCode || '35MM', timeLabel);
+        });
+      }
+
+      var retryEntryBtn = el.querySelector('.cr-retry-entry-btn');
+      if (retryEntryBtn) {
+        retryEntryBtn.addEventListener('click', function(e) {
+          e.stopPropagation();
+          _flushPendingRoomQueue(entry.localId);
+        });
+      }
+
+      el.querySelectorAll('.inst-btn').forEach(function(btn) {
+        btn.addEventListener('click', function(e) {
+          e.stopPropagation();
+          _handleEntryAction(entry, btn.dataset.act);
+        });
+      });
+
+      col.appendChild(el);
+      lastAuthorId = entry.author_id;
+      lastTimestampMs = tsMs;
+    });
+
+    if (scrollEl) {
+      if (wasNearBottom) {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      } else {
+        scrollEl.scrollTop = prevScrollTop;
+      }
+      _syncJumpLatestBtn();
+    }
+
+    _roomHydratePhotos();
+  }
+
+  function _renderRoomMembers() {
+    var listEl = document.getElementById('roomMemberList');
+    if (!listEl) return;
+    listEl.innerHTML = '';
+    (_roomState.members || []).forEach(function(m) {
+      var row = document.createElement('div');
+      row.className = 'member-row';
+      var roleBadge = '';
+      if (m.role === 'owner' || m.role === 'creator') {
+        roleBadge = '<span class="member-role-badge">OWNER</span>';
+      } else if (m.role === 'moderator' || m.role === 'admin') {
+        roleBadge = '<span class="member-role-badge">MOD</span>';
+      }
+      row.innerHTML =
+        '<div class="member-left">' +
+          '<span class="monogram">' + escapeHtml(m.initials || 'KD') + '</span>' +
+          '<div>' +
+            '<div class="member-name">' + escapeHtml(m.is_self ? (m.name + ' (You)') : m.name) + roleBadge + '</div>' +
+            '<div class="member-handle">' + escapeHtml(m.handle || '@member') + '</div>' +
+          '</div>' +
+        '</div>' +
+        (m.is_self
+          ? ''
+          : '<button class="member-btn' + (m.is_blocked ? ' is-blocked' : '') + '" type="button">' + (m.is_blocked ? 'UNBLOCK' : 'BLOCK') + '</button>');
+      var actionBtn = row.querySelector('button');
+      if (actionBtn) {
+        actionBtn.addEventListener('click', function() {
+          if (m.is_blocked) {
+            _setMemberBlocked(m.id, m.name, false);
+          } else {
+            _openRoomBlockModal(m.id, m.name);
+          }
+        });
+      }
+      listEl.appendChild(row);
+    });
+  }
+
+  function _openRoomLightbox(entry, frameCode, timeLabel) {
+    var lb = document.getElementById('communityRoomLightbox');
+    var img = document.getElementById('roomLightboxImg');
+    var meta = document.getElementById('roomLightboxMeta');
+    if (!lb || !img || !meta) return;
+
+    var authorLabel = entry.is_self ? 'YOU' : (entry.author_name || 'Member');
+    meta.textContent = frameCode + ' · ' + authorLabel + ' · ' + timeLabel + (entry.media_caption ? ' — ' + entry.media_caption : '');
+    img.src = '';
+
+    if (entry.pending && entry.pendingDataUrl) {
+      img.src = entry.pendingDataUrl;
+    } else if (isPrivateRoomAttachmentUrl(entry.media_url) && typeof ChatPhotoCache !== 'undefined') {
+      _roomState.pinnedLightboxUrl = entry.media_url;
+      ChatPhotoCache.pin(entry.media_url);
+      ChatPhotoCache.loadAttachment(entry.media_url).then(function(blobUrl) {
+        if (lb.classList.contains('open') && _roomState.pinnedLightboxUrl === entry.media_url) {
+          img.src = blobUrl;
+        }
+      }).catch(function() {
+        _showRoomToast('PHOTO UNAVAILABLE');
+      });
+    }
+    lb.classList.add('open');
+    lb.style.display = 'flex';
+  }
+
+  window.closeCommunityRoomLightbox = function() {
+    var lb = document.getElementById('communityRoomLightbox');
+    var img = document.getElementById('roomLightboxImg');
+    if (lb) {
+      lb.classList.remove('open');
+      lb.style.display = 'none';
+    }
+    if (img) img.removeAttribute('src');
+    if (_roomState.pinnedLightboxUrl && typeof ChatPhotoCache !== 'undefined') {
+      ChatPhotoCache.unpin(_roomState.pinnedLightboxUrl);
+      _roomState.pinnedLightboxUrl = '';
+    }
+  };
+
+  window.closeCommunityRoomModal = function() {
+    var backdrop = document.getElementById('communityRoomModal');
+    if (backdrop) {
+      backdrop.classList.remove('open');
+      backdrop.style.display = 'none';
+    }
+  };
+
+  function _showRoomModalHtml(innerHtml, bindFn) {
+    var backdrop = document.getElementById('communityRoomModal');
+    var card = document.getElementById('roomModalCard');
+    if (!backdrop || !card) return;
+    card.innerHTML = innerHtml;
+    if (typeof bindFn === 'function') bindFn(card);
+    backdrop.classList.add('open');
+    backdrop.style.display = 'flex';
+  }
+
+  function _openRoomDeleteModal(entry) {
+    var commName = (_roomState.community && _roomState.community.name) || 'this community';
+    _showRoomModalHtml(
+      '<div class="modal-title">Delete this note?</div>' +
+      '<p class="modal-desc">This removes this note from ' + escapeHtml(commName) + ' for everyone.</p>' +
+      '<div class="modal-actions">' +
+        '<button class="modal-btn cancel" type="button" id="crModalCancel">Cancel</button>' +
+        '<button class="modal-btn confirm-danger" type="button" id="crModalConfirm">Delete</button>' +
+      '</div>',
+      function(card) {
+        card.querySelector('#crModalCancel').onclick = closeCommunityRoomModal;
+        card.querySelector('#crModalConfirm').onclick = async function() {
+          var btn = card.querySelector('#crModalConfirm');
+          if (btn) btn.disabled = true;
+          var res = await apiRequest('/api/community/room/messages/delete', {
+            method: 'POST',
+            body: JSON.stringify({
+              community_id: _roomState.communityId,
+              message_id: entry.id
+            })
+          });
+          if (res && res.success) {
+            closeCommunityRoomModal();
+            await _loadCommunityRoomMessages(true);
+            _showRoomToast('NOTE DELETED');
+          } else {
+            if (btn) btn.disabled = false;
+            _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'FAILED TO DELETE');
+          }
+        };
+      }
+    );
+  }
+
+  function _openRoomReportModal(entry) {
+    var selectedReason = 'Spam';
+    var reasons = ['Spam', 'Harassment', 'Off-topic', 'Unsafe content'];
+    _showRoomModalHtml(
+      '<div class="modal-title">Report note</div>' +
+      '<p class="modal-desc">Select a reason. Moderators will review quietly.</p>' +
+      '<div class="report-reasons">' +
+        reasons.map(function(r, i) {
+          return '<button class="reason-btn' + (i === 0 ? ' selected' : '') + '" data-reason="' + escapeHtml(r) + '" type="button">' + escapeHtml(r) + '</button>';
+        }).join('') +
+      '</div>' +
+      '<div class="modal-actions">' +
+        '<button class="modal-btn cancel" type="button" id="crModalCancel">Cancel</button>' +
+        '<button class="modal-btn confirm-amber" type="button" id="crModalConfirm">Submit</button>' +
+      '</div>',
+      function(card) {
+        card.querySelectorAll('.reason-btn').forEach(function(b) {
+          b.onclick = function() {
+            selectedReason = b.dataset.reason;
+            card.querySelectorAll('.reason-btn').forEach(function(x) {
+              x.classList.toggle('selected', x === b);
+            });
+          };
+        });
+        card.querySelector('#crModalCancel').onclick = closeCommunityRoomModal;
+        card.querySelector('#crModalConfirm').onclick = async function() {
+          var btn = card.querySelector('#crModalConfirm');
+          if (btn) btn.disabled = true;
+          var res = await apiRequest('/api/community/report', {
+            method: 'POST',
+            body: JSON.stringify({
+              community_id: _roomState.communityId,
+              target_type: 'room_message',
+              target_id: entry.id,
+              reason: selectedReason
+            })
+          });
+          if (res && res.success) {
+            closeCommunityRoomModal();
+            _showRoomToast(res.duplicate ? 'ALREADY REPORTED' : 'REPORT SUBMITTED');
+          } else {
+            if (btn) btn.disabled = false;
+            _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'REPORT FAILED');
+          }
+        };
+      }
+    );
+  }
+
+  function _openRoomBlockModal(userId, name) {
+    _showRoomModalHtml(
+      '<div class="modal-title">Block ' + escapeHtml(name || 'Member') + '?</div>' +
+      '<p class="modal-desc">Their notes will be hidden in this room. You can unblock them anytime in Room Info.</p>' +
+      '<div class="modal-actions">' +
+        '<button class="modal-btn cancel" type="button" id="crModalCancel">Cancel</button>' +
+        '<button class="modal-btn confirm-danger" type="button" id="crModalConfirm">Block</button>' +
+      '</div>',
+      function(card) {
+        card.querySelector('#crModalCancel').onclick = closeCommunityRoomModal;
+        card.querySelector('#crModalConfirm').onclick = async function() {
+          var btn = card.querySelector('#crModalConfirm');
+          if (btn) btn.disabled = true;
+          await _setMemberBlocked(userId, name, true);
+          closeCommunityRoomModal();
+        };
+      }
+    );
+  }
+
+  async function _setMemberBlocked(targetId, targetName, shouldBlock) {
+    if (!targetId) return;
+    var endpoint = shouldBlock ? '/api/community/block' : '/api/community/unblock';
+    var res = await apiRequest(endpoint, {
+      method: 'POST',
+      body: JSON.stringify({ target_id: targetId })
+    });
+    if (res && res.success) {
+      (_roomState.members || []).forEach(function(m) {
+        if (m.id === targetId) m.is_blocked = shouldBlock;
+      });
+      (_roomState.entries || []).forEach(function(e) {
+        if (e.author_id === targetId && !e.is_self) e.blocked = shouldBlock;
+      });
+      _renderRoomMembers();
+      _renderRoomTimeline(true);
+      await _loadCommunityRoomMessages(true);
+      _showRoomToast((shouldBlock ? 'BLOCKED ' : 'UNBLOCKED ') + String(targetName || 'MEMBER').toUpperCase());
+    } else {
+      _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'ACTION FAILED');
+    }
+  }
+
+  function _handleEntryAction(entry, action) {
+    _roomState.activeEntryId = null;
+    _renderRoomTimeline(true);
+    if (action === 'reply') {
+      if (_roomState.community && _roomState.community.is_closed) return;
+      _roomState.replyingTo = {
+        id: entry.id,
+        author_name: entry.is_self ? 'YOU' : (entry.author_name || 'Member'),
+        snippet: entry.text || entry.media_caption || (entry.media_url ? 'Photo plate' : 'Note')
+      };
+      var nameEl = document.getElementById('roomReplyPreviewName');
+      var textEl = document.getElementById('roomReplyPreviewText');
+      var strip = document.getElementById('roomReplyStrip');
+      var input = document.getElementById('roomComposerInput');
+      if (nameEl) nameEl.textContent = 'REPLYING TO ' + String(_roomState.replyingTo.author_name).toUpperCase();
+      if (textEl) textEl.textContent = _roomState.replyingTo.snippet;
+      if (strip) strip.classList.add('visible');
+      if (input) input.focus();
+    } else if (action === 'copy') {
+      _copyTextToClipboard(entry.text || entry.media_caption || '');
+    } else if (action === 'delete') {
+      _openRoomDeleteModal(entry);
+    } else if (action === 'report') {
+      _openRoomReportModal(entry);
+    } else if (action === 'block') {
+      _openRoomBlockModal(entry.author_id, entry.author_name);
+    }
+  }
+
+  window.clearCommunityRoomReply = function() {
+    _roomState.replyingTo = null;
+    var strip = document.getElementById('roomReplyStrip');
+    if (strip) strip.classList.remove('visible');
+  };
+
+  window.clearCommunityRoomAttachedImg = function() {
+    _roomState.attachedPhoto = null;
+    var strip = document.getElementById('roomImgStrip');
+    var thumb = document.getElementById('roomImgPreviewThumb');
+    if (strip) strip.classList.remove('visible');
+    if (thumb) thumb.removeAttribute('src');
+    _syncPostBtn();
+  };
+
+  window.toggleCommunityRoomAttachTray = function() {
+    if (_roomState.community && _roomState.community.is_closed) return;
+    var tray = document.getElementById('roomAttachTray');
+    var btn = document.getElementById('roomAttachBtn');
+    if (!tray || !btn) return;
+    var open = tray.classList.toggle('visible');
+    btn.classList.toggle('active', open);
+  };
+
+  window.triggerCommunityRoomPhotoPicker = function(useCamera) {
+    if (_roomState.community && _roomState.community.is_closed) return;
+    var inputEl = document.getElementById(useCamera ? 'roomCameraFileInput' : 'roomFileInput');
+    if (inputEl) inputEl.click();
+  };
+
+  function _handleRoomFilePicked(e) {
+    var input = e.target;
+    var file = input && input.files && input.files[0];
+    if (input) input.value = '';
+    if (!file) return;
+    if (file.size > ROOM_MAX_IMAGE_BYTES) {
+      _showRoomToast('PHOTO MUST BE UNDER 10MB');
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function(ev) {
+      var dataUrl = ev && ev.target ? ev.target.result : '';
+      if (!dataUrl || typeof dataUrl !== 'string') {
+        _showRoomToast('FAILED TO READ PHOTO');
+        return;
+      }
+      _roomState.attachedPhoto = {
+        dataUrl: dataUrl,
+        fileName: file.name || 'plate.jpg',
+        mimeType: file.type || 'image/jpeg'
+      };
+      var thumb = document.getElementById('roomImgPreviewThumb');
+      var label = document.getElementById('roomImgPreviewLabel');
+      var strip = document.getElementById('roomImgStrip');
+      var tray = document.getElementById('roomAttachTray');
+      var btn = document.getElementById('roomAttachBtn');
+      if (thumb) thumb.src = dataUrl;
+      if (label) label.textContent = String(file.name || '35MM FRAME READY').toUpperCase();
+      if (strip) strip.classList.add('visible');
+      if (tray) tray.classList.remove('visible');
+      if (btn) btn.classList.remove('active');
+      _syncPostBtn();
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function _syncPostBtn() {
+    var input = document.getElementById('roomComposerInput');
+    var btn = document.getElementById('roomPostBtn');
+    if (!btn) return;
+    var hasText = input ? input.value.trim().length > 0 : false;
+    var ready = Boolean(hasText || _roomState.attachedPhoto);
+    btn.classList.toggle('ready', ready);
+  }
+
+  async function _sendPayloadToServer(qItem) {
+    var commId = qItem.communityId || _roomState.communityId;
+    var mediaUrl = qItem.uploadedMediaUrl || '';
+    if (qItem.pendingDataUrl && !mediaUrl) {
+      var upRes = await apiRequest('/api/community/room/attachments', {
+        method: 'POST',
+        _timeout: 25000,
+        body: JSON.stringify({
+          community_id: commId,
+          data: qItem.pendingDataUrl,
+          mime_type: qItem.mimeType || 'image/jpeg'
+        })
+      });
+      if (!upRes || !upRes.success || !upRes.attachment || !upRes.attachment.url) {
+        return { ok: false, network: Boolean(upRes && (upRes._network || upRes._timeout)), error: (upRes && upRes.error) || 'Upload failed' };
+      }
+      mediaUrl = upRes.attachment.url;
+      qItem.uploadedMediaUrl = mediaUrl;
+    }
+
+    var sendRes = await apiRequest('/api/community/room/messages', {
+      method: 'POST',
+      _timeout: 15000,
+      body: JSON.stringify({
+        community_id: commId,
+        content: qItem.text || '',
+        media_url: mediaUrl,
+        reply_to_id: qItem.replyTo ? qItem.replyTo.id : '',
+        random_id: qItem.randomId
+      })
+    });
+    if (sendRes && sendRes.success && sendRes.entry) {
+      return { ok: true, entry: sendRes.entry };
+    }
+    return {
+      ok: false,
+      network: Boolean(sendRes && (sendRes._network || sendRes._timeout)),
+      error: (sendRes && sendRes.error) || 'Failed to post note'
+    };
+  }
+
+  async function _postEntry() {
+    if (_roomState.community && _roomState.community.is_closed) {
+      _showRoomToast('ROOM IS CLOSED (READ-ONLY)');
+      return;
+    }
+    var input = document.getElementById('roomComposerInput');
+    var text = input ? input.value.trim() : '';
+    var photo = _roomState.attachedPhoto;
+    if (!text && !photo) return;
+    if (!_roomState.communityId) {
+      _showRoomToast('OPEN A COMMUNITY ROOM FIRST');
+      return;
+    }
+
+    var qItem = {
+      localId: 'loc_' + Date.now() + '_' + Math.random().toString(16).slice(2, 8),
+      randomId: _makeRandomId(),
+      communityId: _roomState.communityId,
+      text: text,
+      replyTo: _roomState.replyingTo ? Object.assign({}, _roomState.replyingTo) : null,
+      pendingDataUrl: photo ? photo.dataUrl : '',
+      mimeType: photo ? photo.mimeType : '',
+      caption: '',
+      createdAt: new Date().toISOString()
+    };
+
+    if (input) {
+      input.value = '';
+      input.style.height = 'auto';
+    }
+    clearCommunityRoomReply();
+    clearCommunityRoomAttachedImg();
+    _syncPostBtn();
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      _roomState.pendingQueue.push(qItem);
+      _saveQueueToStorage();
+      _syncOfflineState();
+      _renderRoomTimeline(true);
+      scrollCommunityRoomToLatest();
+      _showRoomToast('QUEUED FOR RECONNECT');
+      return;
+    }
+
+    _roomState.pendingQueue.push(qItem);
+    _renderRoomTimeline(true);
+    scrollCommunityRoomToLatest();
+
+    var outcome = await _sendPayloadToServer(qItem);
+    if (outcome.ok) {
+      _roomState.pendingQueue = _roomState.pendingQueue.filter(function(it) { return it.localId !== qItem.localId; });
+      _saveQueueToStorage();
+      _syncOfflineState();
+      if (_roomState.entries && !_roomState.entries.some(function(e) { return e.id === outcome.entry.id; })) {
+        _roomState.entries.push(outcome.entry);
+      }
+      _renderRoomTimeline(true);
+      scrollCommunityRoomToLatest();
+      _syncHubDoorwayLatest(outcome.entry);
+    } else if (outcome.network) {
+      _saveQueueToStorage();
+      _syncOfflineState();
+      _renderRoomTimeline(true);
+      _showRoomToast('QUEUED FOR RECONNECT');
+    } else {
+      _roomState.pendingQueue = _roomState.pendingQueue.filter(function(it) { return it.localId !== qItem.localId; });
+      _saveQueueToStorage();
+      _syncOfflineState();
+      _renderRoomTimeline(true);
+      _showRoomToast(String(outcome.error || 'FAILED TO POST').toUpperCase());
+    }
+  }
+
+  async function _flushPendingRoomQueue(onlyLocalId) {
+    if (_roomState.flushInFlight || !_roomState.pendingQueue.length) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      _showRoomToast('STILL OFFLINE');
+      return;
+    }
+    _roomState.flushInFlight = true;
+    var sentAny = false;
+    try {
+      var targets = onlyLocalId
+        ? _roomState.pendingQueue.filter(function(q) { return q.localId === onlyLocalId; })
+        : _roomState.pendingQueue.slice();
+
+      for (var i = 0; i < targets.length; i++) {
+        var q = targets[i];
+        var res = await _sendPayloadToServer(q);
+        if (res.ok) {
+          sentAny = true;
+          _roomState.pendingQueue = _roomState.pendingQueue.filter(function(it) { return it.localId !== q.localId; });
+          if (_roomState.entries && !_roomState.entries.some(function(e) { return e.id === res.entry.id; })) {
+            _roomState.entries.push(res.entry);
+          }
+        } else if (res.network) {
+          _saveQueueToStorage();
+          _syncOfflineState();
+          _renderRoomTimeline(true);
+          return;
+        } else {
+          // Permanent validation/auth rejection: drop invalid queued item
+          _roomState.pendingQueue = _roomState.pendingQueue.filter(function(it) { return it.localId !== q.localId; });
+          _showRoomToast(String(res.error || 'FAILED TO SEND').toUpperCase());
+        }
+      }
+      _saveQueueToStorage();
+      _syncOfflineState();
+      _renderRoomTimeline(true);
+      if (sentAny) {
+        _showRoomToast(onlyLocalId ? 'ENTRY SENT' : 'RECONNECTED · QUEUE SENT');
+        await _loadCommunityRoomMessages(true);
+      }
+    } finally {
+      _roomState.flushInFlight = false;
+    }
+  }
+  window.retryCommunityRoomQueue = function() { return _flushPendingRoomQueue(null); };
+
+  function _syncHubDoorwayLatest(entry) {
+    if (!entry || typeof state === 'undefined' || !state || !state.activeCommunityData) return;
+    if (String(state.activeCommunityData.id || '') !== String(_roomState.communityId || '')) return;
+    var rawSnip = String(entry.text || entry.media_caption || (entry.media_url ? 'Shared a 35mm plate.' : '')).trim();
+    var aFirst = entry.is_self ? 'You' : String(entry.author_name || 'Member').split(/\s+/)[0];
+    state.activeCommunityData.room_summary = {
+      can_enter: true,
+      is_closed: Boolean(_roomState.community && _roomState.community.is_closed),
+      members_count: _roomState.community ? _roomState.community.members_count : state.activeCommunityData.members_count,
+      last_entry: rawSnip ? {
+        id: entry.id,
+        author_name: aFirst,
+        snippet: rawSnip,
+        created_at: entry.created_at,
+        has_photo: Boolean(entry.media_url)
+      } : null
+    };
+    _updateDoorwayFromCommunity(state.activeCommunityData);
+  }
+
+  async function _loadCommunityRoomMessages(silent) {
+    if (!_roomState.communityParam && !_roomState.communityId) return;
+    if (silent && _roomState.pollInFlight) return;
+    var target = _roomState.communityId || _roomState.communityParam;
+    var reqGen = _roomState.requestGen;
+    _roomState.pollInFlight = true;
+    try {
+      var res = await apiRequest('/api/community/room/messages?community_id=' + encodeURIComponent(target) + '&limit=80&include_meta=1');
+      if (reqGen !== _roomState.requestGen) return;
+
+      if (res && res.success) {
+        _roomState.community = res.community || _roomState.community;
+        if (_roomState.community && _roomState.community.id) {
+          _roomState.communityId = _roomState.community.id;
+        }
+        _roomState.entries = Array.isArray(res.entries) ? res.entries : [];
+        if (Array.isArray(res.members)) _roomState.members = res.members;
+        if (typeof state !== 'undefined' && state && state.currentUser) {
+          _roomState.currentHandle = state.currentUser.handle ? ('@' + String(state.currentUser.handle).replace(/^@/, '')) : '@you';
+          var uName = String(state.currentUser.name || state.currentUser.handle || 'YO').trim();
+          _roomState.currentInitials = (uName.split(/\s+/).length >= 2
+            ? uName.split(/\s+/)[0][0] + uName.split(/\s+/)[1][0]
+            : uName.slice(0, 2)).toUpperCase();
+        }
+        _updateRoomHeaderAndColophon();
+        _renderRoomMembers();
+        _syncOfflineState();
+        _renderRoomTimeline(!silent);
+
+        // Update Hub doorway summary from latest server entry
+        if (typeof state !== 'undefined' && state && state.activeCommunityData && _roomState.community &&
+            String(state.activeCommunityData.id || '') === String(_roomState.community.id || '')) {
+          var latestNonDel = null;
+          for (var i = _roomState.entries.length - 1; i >= 0; i--) {
+            var eItem = _roomState.entries[i];
+            if (!eItem.deleted && !eItem.blocked && !eItem.blocked_hidden) {
+              latestNonDel = eItem;
+              break;
+            }
+          }
+          if (latestNonDel) {
+            _syncHubDoorwayLatest(latestNonDel);
+          } else {
+            state.activeCommunityData.room_summary = {
+              can_enter: true,
+              is_closed: Boolean(_roomState.community.is_closed),
+              members_count: _roomState.community.members_count,
+              last_entry: null
+            };
+            _updateDoorwayFromCommunity(state.activeCommunityData);
+          }
+        }
+        return;
+      }
+
+      if (res && (res._network || res._timeout)) {
+        _setOfflineBannerVisible(true);
+        if (!_roomState.entries.length && !silent) {
+          var errTitle = document.getElementById('roomErrorTitle');
+          var errDesc = document.getElementById('roomErrorDesc');
+          if (errTitle) errTitle.textContent = 'Connection unavailable';
+          if (errDesc) errDesc.textContent = 'Check your internet connection and tap Retry.';
+          _setStageMode('error');
+        }
+      } else if (!silent) {
+        var eTitle = document.getElementById('roomErrorTitle');
+        var eDesc = document.getElementById('roomErrorDesc');
+        if (eTitle) eTitle.textContent = (res && res._status === 403) ? 'Members only' : 'Room unavailable';
+        if (eDesc) eDesc.textContent = (res && res.error) ? res.error : 'Unable to open this Community Room.';
+        _setStageMode('error');
+      }
+    } finally {
+      _roomState.pollInFlight = false;
+    }
+  }
+
+  function _bindRoomDomHandlers() {
+    if (_roomBindingsInitialized || typeof document === 'undefined') return;
+    _roomBindingsInitialized = true;
+
+    var scrollEl = document.getElementById('roomJournalScroll');
+    if (scrollEl) {
+      scrollEl.addEventListener('scroll', _syncJumpLatestBtn);
+    }
+
+    var inputEl = document.getElementById('roomComposerInput');
+    if (inputEl) {
+      inputEl.addEventListener('input', function() {
+        inputEl.style.height = 'auto';
+        inputEl.style.height = Math.min(inputEl.scrollHeight, 120) + 'px';
+        _syncPostBtn();
+      });
+      inputEl.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          _postEntry();
+        }
+      });
+    }
+
+    var postBtn = document.getElementById('roomPostBtn');
+    if (postBtn) postBtn.addEventListener('click', _postEntry);
+
+    var f1 = document.getElementById('roomFileInput');
+    var f2 = document.getElementById('roomCameraFileInput');
+    if (f1) f1.addEventListener('change', _handleRoomFilePicked);
+    if (f2) f2.addEventListener('change', _handleRoomFilePicked);
+
+    document.querySelectorAll('#roomNotifOptions .notif-opt').forEach(function(btn) {
+      btn.addEventListener('click', async function() {
+        var mode = btn.dataset.roomMode;
+        if (!mode || !_roomState.communityId) return;
+        document.querySelectorAll('#roomNotifOptions .notif-opt').forEach(function(b) {
+          b.classList.toggle('active', b === btn);
+        });
+        var res = await apiRequest('/api/community/room/preferences', {
+          method: 'POST',
+          body: JSON.stringify({
+            community_id: _roomState.communityId,
+            notification_mode: mode
+          })
+        });
+        if (res && res.success) {
+          if (_roomState.community) _roomState.community.notification_mode = res.notification_mode;
+          _showRoomToast('NOTIFICATIONS: ' + String(btn.textContent || mode).toUpperCase());
+        } else {
+          _updateRoomHeaderAndColophon();
+          _showRoomToast((res && res.error) ? res.error.toUpperCase() : 'PREFERENCE UPDATE FAILED');
+        }
+      });
+    });
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', function() {
+        if (_roomState.pendingQueue && _roomState.pendingQueue.length) {
+          _flushPendingRoomQueue(null);
+        } else {
+          _syncOfflineState();
+        }
+      });
+      window.addEventListener('offline', function() {
+        _syncOfflineState();
+      });
+    }
+  }
+
+  window.openCommunityRoom = async function(commTarget) {
+    _bindRoomDomHandlers();
+    var uid = _getOwnerUid();
+    var resolvedParam = String(
+      commTarget
+      || (typeof state !== 'undefined' && state && (state.activeCommunityId || state.activeCommunity))
+      || _roomState.communityId
+      || _roomState.communityParam
+      || ''
+    ).trim();
+
+    if (!resolvedParam) {
+      if (typeof showToast === 'function') showToast('Select a community first');
+      return;
+    }
+
+    var isSameCommunity = Boolean(
+      uid === _roomState.ownerUserId &&
+      ((_roomState.communityId && resolvedParam === _roomState.communityId) ||
+       (_roomState.communityParam && resolvedParam.toLowerCase() === _roomState.communityParam.toLowerCase())) &&
+      _roomState.community
+    );
+
+    _roomState.requestGen += 1;
+    _roomState.ownerUserId = uid;
+    _roomState.communityParam = resolvedParam;
+    if (!isSameCommunity) {
+      _roomState.communityId = '';
+      _roomState.community = null;
+      _roomState.entries = [];
+      _roomState.members = [];
+      _roomState.activeEntryId = null;
+      _roomState.lastRenderSignature = '';
+      clearCommunityRoomReply();
+      clearCommunityRoomAttachedImg();
+      if (typeof state !== 'undefined' && state && state.activeCommunityData) {
+        var acd = state.activeCommunityData;
+        var hTitle = document.getElementById('roomHeaderTitle');
+        var hMeta = document.getElementById('roomHeaderMeta');
+        if (hTitle) hTitle.textContent = acd.name || resolvedParam;
+        if (hMeta) {
+          var cnt = acd.members_count || 0;
+          hMeta.textContent = 'ROOM · ' + cnt + (cnt === 1 ? ' MEMBER' : ' MEMBERS');
+        }
+        _roomState.communityId = String(acd.id || '');
+      }
+      _roomState.pendingQueue = _loadQueueFromStorage(uid, _roomState.communityId);
+      _setStageMode('loading');
+    } else {
+      _roomState.pendingQueue = _loadQueueFromStorage(uid, _roomState.communityId);
+      _renderRoomTimeline(true);
+    }
+
+    if (typeof switchScreenView === 'function') {
+      switchScreenView('community-room');
+    }
+    await _loadCommunityRoomMessages(false);
+    if (_roomState.pendingQueue && _roomState.pendingQueue.length) {
+      _flushPendingRoomQueue(null);
+    }
+  };
+
+  window.reloadCommunityRoom = function() {
+    _setStageMode('loading');
+    _loadCommunityRoomMessages(false);
+  };
+
+  window.closeCommunityRoom = function() {
+    closeCommunityRoomLightbox();
+    closeCommunityRoomModal();
+    _roomState.activeEntryId = null;
+    if (typeof state !== 'undefined' && state && state.activeCommunityData) {
+      _updateDoorwayFromCommunity(state.activeCommunityData);
+    }
+    if (typeof switchScreenView === 'function') {
+      switchScreenView('campus-page');
+    }
+  };
+
+  window.openCommunityRoomInfo = function() {
+    _bindRoomDomHandlers();
+    _updateRoomHeaderAndColophon();
+    _renderRoomMembers();
+    if (typeof switchScreenView === 'function') {
+      switchScreenView('community-room-info');
+    }
+  };
+
+  window.closeCommunityRoomInfo = function() {
+    if (typeof switchScreenView === 'function') {
+      switchScreenView('community-room');
+    }
+  };
+
+  window.scrollCommunityRoomToLatest = function() {
+    var scrollEl = document.getElementById('roomJournalScroll');
+    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+  };
+
+  window.focusCommunityRoomComposer = function() {
+    var input = document.getElementById('roomComposerInput');
+    if (input) input.focus();
+  };
+
+  window._pollCommunityRoomTick = function() {
+    if (_roomState.communityId && !_roomState.isLoading) {
+      _loadCommunityRoomMessages(true);
+    }
+  };
+
+  window._resetCommunityRoomForLogout = function() {
+    _roomState.requestGen += 1;
+    _roomState.ownerUserId = '';
+    _roomState.communityId = '';
+    _roomState.communityParam = '';
+    _roomState.community = null;
+    _roomState.entries = [];
+    _roomState.members = [];
+    _roomState.pendingQueue = [];
+    _roomState.activeEntryId = null;
+    _roomState.lastRenderSignature = '';
+    _clearAllRoomQueueStorage();
+    clearCommunityRoomReply();
+    clearCommunityRoomAttachedImg();
+    closeCommunityRoomLightbox();
+    closeCommunityRoomModal();
+    var col = document.getElementById('roomJournalColumn');
+    if (col) col.innerHTML = '';
+    var mList = document.getElementById('roomMemberList');
+    if (mList) mList.innerHTML = '';
+    var doorway = document.getElementById('campusRoomDoorway');
+    if (doorway) doorway.style.display = 'none';
+  };
+
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', _bindRoomDomHandlers);
+    } else {
+      _bindRoomDomHandlers();
+    }
+  }
+})();
+
+// =====================================================================
 // IN-APP BROWSER BACK BUTTON & HISTORY COORDINATOR (FB/IG WEB STYLE)
 // =====================================================================
 (function initKandidBrowserHistoryNav() {
@@ -21607,6 +23114,8 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     'recently-deleted': true,
     'peer-profile': true,
     'campus-page': true,
+    'community-room': true,
+    'community-room-info': true,
     'memories-directory': true,
     'collective-memory': true,
     'live-pulse': true,
@@ -21631,6 +23140,8 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
 
   // Ordered highest visual z-index / topmost layer first.
   var OVERLAY_REGISTRY = [
+    { id: 'communityRoomModal', close: function() { safeCall('closeCommunityRoomModal'); } },
+    { id: 'communityRoomLightbox', close: function() { safeCall('closeCommunityRoomLightbox'); } },
     { id: 'chatPhotoViewer', close: function() { safeCall('closeChatPhotoViewer'); } },
     { id: 'storyShareModal', close: function() { safeCall('closeStoryShareModal'); } },
     { id: 'resetPasswordModal', close: function() { safeCall('closeResetPasswordModal'); } },
@@ -21768,7 +23279,7 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     if (typeof state !== 'undefined' && state) {
       if (screen === 'peer-profile' && state.activePeerUserId) {
         entry.peerUserId = String(state.activePeerUserId);
-      } else if (screen === 'campus-page') {
+      } else if (screen === 'campus-page' || screen === 'community-room' || screen === 'community-room-info') {
         entry.communityId = state.activeCommunityId ? String(state.activeCommunityId) : '';
         entry.communityName = state.activeCommunity ? String(state.activeCommunity) : '';
       } else if (screen === 'chat-conversation' && state.activeChatUser) {
@@ -21806,6 +23317,7 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     if (a.screen === 'feed' && _normalizeCircle(a.circle) !== _normalizeCircle(b.circle)) return false;
     if (a.screen === 'peer-profile' && (a.peerUserId || '') !== (b.peerUserId || '')) return false;
     if (a.screen === 'campus-page' && ((a.communityId || '') !== (b.communityId || '') || (a.communityName || '') !== (b.communityName || ''))) return false;
+    if ((a.screen === 'community-room' || a.screen === 'community-room-info') && ((a.communityId || '') !== (b.communityId || '') || (a.communityName || '') !== (b.communityName || ''))) return false;
     if (a.screen === 'chat-conversation' && (a.chatUserId || '') !== (b.chatUserId || '')) return false;
     return true;
   }
@@ -22015,6 +23527,20 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
       if (curScreen !== 'campus-page' || (entry.communityId && curCommId !== entry.communityId) || (!entry.communityId && curCommName !== entry.communityName)) {
         if (typeof window.openCampusPage === 'function') {
           window.openCampusPage(entry.communityId || entry.communityName);
+          return;
+        }
+      }
+    } else if (targetScreen === 'community-room') {
+      if (curScreen !== 'community-room') {
+        if (typeof window.openCommunityRoom === 'function') {
+          window.openCommunityRoom(entry.communityId || entry.communityName);
+          return;
+        }
+      }
+    } else if (targetScreen === 'community-room-info') {
+      if (curScreen !== 'community-room-info') {
+        if (typeof window.openCommunityRoomInfo === 'function') {
+          window.openCommunityRoomInfo();
           return;
         }
       }
