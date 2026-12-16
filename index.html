@@ -576,6 +576,27 @@
           <button type="button" onclick="openCampusOptions()" class="campus-hub-more-btn shrink-0 text-zinc-400 hover:text-white text-sm font-bold cursor-pointer" aria-label="Community options">•••</button>
       </header>
 
+      <header id="headerCommunityRoom" style="display:none;" aria-label="Community Room Header">
+          <button class="cr-hit-btn" type="button" aria-label="Back to Community Hub" onclick="closeCommunityRoom()">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <button class="room-header-trigger" type="button" onclick="openCommunityRoomInfo()" aria-label="Open Room Info">
+              <div class="room-header-title" id="roomHeaderTitle">Local Community</div>
+              <div class="room-header-meta" id="roomHeaderMeta">ROOM · 0 MEMBERS</div>
+          </button>
+          <button class="cr-hit-btn cr-info-btn" type="button" aria-label="Room Colophon" onclick="openCommunityRoomInfo()">
+              INFO
+          </button>
+      </header>
+
+      <header id="headerCommunityRoomInfo" style="display:none;" aria-label="Room Info Header">
+          <button class="cr-hit-btn" type="button" aria-label="Back to Community Room" onclick="closeCommunityRoomInfo()">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+          </button>
+          <div class="cr-info-title">Room Info</div>
+          <div style="width: 42px;"></div>
+      </header>
+
     </div>
 
     <!-- MAIN SCROLLABLE VIEWPORT -->
@@ -2670,6 +2691,150 @@
               </div>
       </section>
 
+      <!-- COMMUNITY ROOM (ANALOG FIELD-JOURNAL TIMELINE) -->
+      <section class="app-screen flex flex-col h-full" id="screen-community-room" style="display:none;" aria-label="Community Room">
+          <div class="offline-banner" id="roomOfflineBanner" role="status">
+              <span>OFFLINE · NEW NOTES WILL QUEUE</span>
+              <button class="offline-retry" type="button" onclick="retryCommunityRoomQueue()">RETRY</button>
+          </div>
+
+          <div class="room-stage">
+              <div class="journal-scroll" id="roomJournalScroll" aria-live="polite">
+                  <div class="journal-column" id="roomJournalColumn"></div>
+              </div>
+
+              <button class="jump-latest" id="roomJumpLatestBtn" type="button" onclick="scrollCommunityRoomToLatest()">↓ LATEST</button>
+
+              <div class="state-panel" id="roomEmptyPanel">
+                  <div class="state-kicker">EMPTY ROOM</div>
+                  <h2>No notes yet</h2>
+                  <p id="roomEmptyDesc">This room is quiet. Leave the first real note for your community.</p>
+                  <button class="state-cta" id="roomEmptyCtaBtn" type="button" onclick="focusCommunityRoomComposer()">Write first note</button>
+              </div>
+
+              <div class="loading-panel" id="roomLoadingPanel" aria-label="Loading entries">
+                  <div class="skel-stack">
+                      <div class="skel-row">
+                          <div class="skel-box"></div>
+                          <div class="skel-lines">
+                              <div class="skel-line" style="width: 120px;"></div>
+                              <div class="skel-line" style="width: 82%;"></div>
+                              <div class="skel-line" style="width: 54%;"></div>
+                          </div>
+                      </div>
+                      <div class="skel-row">
+                          <div class="skel-box"></div>
+                          <div class="skel-lines">
+                              <div class="skel-line" style="width: 100px;"></div>
+                              <div class="skel-line" style="width: 68%;"></div>
+                          </div>
+                      </div>
+                  </div>
+              </div>
+
+              <div class="state-panel" id="roomErrorPanel">
+                  <div class="state-kicker">ROOM ACCESS</div>
+                  <h2 id="roomErrorTitle">Unable to open room</h2>
+                  <p id="roomErrorDesc">Check your connection or membership and try again.</p>
+                  <button class="state-cta" type="button" onclick="reloadCommunityRoom()">Retry</button>
+              </div>
+          </div>
+
+          <div class="composer" id="communityRoomComposer">
+              <div class="composer-inner">
+                  <div class="room-closed-bar" id="roomClosedBar">CLOSED · THIS COMMUNITY ROOM IS ARCHIVED (READ-ONLY)</div>
+
+                  <div class="composer-strip" id="roomReplyStrip">
+                      <div class="reply-preview">
+                          <div class="reply-preview-name" id="roomReplyPreviewName">REPLYING TO</div>
+                          <div class="reply-preview-text" id="roomReplyPreviewText"></div>
+                      </div>
+                      <button class="strip-close" type="button" aria-label="Cancel reply" onclick="clearCommunityRoomReply()">×</button>
+                  </div>
+
+                  <div class="composer-strip" id="roomImgStrip">
+                      <div class="img-preview">
+                          <img class="img-preview-thumb" id="roomImgPreviewThumb" src="" alt="Attached frame" />
+                          <span class="cr-mono" style="font-size: 11px; color: #a1a1aa;" id="roomImgPreviewLabel">35MM FRAME READY</span>
+                      </div>
+                      <button class="strip-close" type="button" aria-label="Remove attachment" onclick="clearCommunityRoomAttachedImg()">×</button>
+                  </div>
+
+                  <div class="attach-tray" id="roomAttachTray">
+                      <span class="cr-mono" style="font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: #71717a;">ATTACH PLATE</span>
+                      <div class="tray-btns">
+                          <button class="tray-btn" type="button" onclick="triggerCommunityRoomPhotoPicker(false)">Photo Library</button>
+                          <button class="tray-btn" type="button" onclick="triggerCommunityRoomPhotoPicker(true)">Take Photo</button>
+                      </div>
+                      <input type="file" id="roomFileInput" accept="image/jpeg,image/png,image/gif,image/webp" style="display: none;" />
+                      <input type="file" id="roomCameraFileInput" accept="image/jpeg,image/png,image/gif,image/webp" capture="environment" style="display: none;" />
+                  </div>
+
+                  <div class="composer-row">
+                      <button class="attach-btn" id="roomAttachBtn" type="button" aria-label="Attach photo" onclick="toggleCommunityRoomAttachTray()">
+                          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              <rect x="3" y="3" width="18" height="18" rx="1"></rect>
+                              <circle cx="8.5" cy="8.5" r="1.4"></circle>
+                              <polyline points="21 15 16 10 5 21"></polyline>
+                          </svg>
+                      </button>
+
+                      <textarea
+                          id="roomComposerInput"
+                          class="composer-input"
+                          rows="1"
+                          maxlength="2000"
+                          placeholder="Add a note..."
+                          aria-label="Add a note"
+                      ></textarea>
+
+                      <button class="post-btn" id="roomPostBtn" type="button">POST</button>
+                  </div>
+              </div>
+          </div>
+      </section>
+
+      <!-- COMMUNITY ROOM INFO / COLOPHON -->
+      <aside class="app-screen flex flex-col h-full" id="screen-community-room-info" style="display:none;" aria-label="Room Colophon">
+          <div class="info-scroll">
+              <div class="info-scroll-inner">
+                  <div class="colophon-head">
+                      <div class="colophon-id">
+                          <div class="monogram lg" id="roomInfoMonogram">KD</div>
+                          <div>
+                              <div class="colophon-name" id="roomInfoName">Local Community</div>
+                              <div class="colophon-sub" id="roomInfoSub">Shared community space</div>
+                          </div>
+                      </div>
+                      <p class="colophon-desc" id="roomInfoDesc">A calm room for genuine conversation without engagement pressure.</p>
+                  </div>
+
+                  <div class="info-section">
+                      <div class="info-label">Notifications</div>
+                      <div class="notif-options" id="roomNotifOptions" role="radiogroup" aria-label="Room notification mode">
+                          <button class="notif-opt" data-room-mode="all" type="button">All</button>
+                          <button class="notif-opt active" data-room-mode="quiet" type="button">Quiet</button>
+                          <button class="notif-opt" data-room-mode="muted" type="button">Muted</button>
+                      </div>
+                  </div>
+
+                  <div class="info-section">
+                      <div class="info-label">Community Guidelines</div>
+                      <ol class="rules-list" id="roomRulesList">
+                          <li><span class="idx">01</span><span>Real notes, no performative noise.</span></li>
+                          <li><span class="idx">02</span><span>Respect everyone’s quiet and privacy.</span></li>
+                          <li><span class="idx">03</span><span>No spam, promotions, or screenshots out of context.</span></li>
+                      </ol>
+                  </div>
+
+                  <div class="info-section">
+                      <div class="info-label" id="roomMembersLabel">Members · 0</div>
+                      <div class="member-list" id="roomMemberList"></div>
+                  </div>
+              </div>
+          </div>
+      </aside>
+
       <!-- SCREEN 4: SHARED MOMENT -->
       <section class="app-screen bg-[#09090b] flex flex-col h-full" id="screen-chat-shared" style="display:none;">
           <div class="px-4 py-4 space-y-4 pb-24 flex-1 flex flex-col justify-end">
@@ -3062,6 +3227,18 @@
             </div>
             <div id="campusPageReturnContextHeadline" class="text-[11px] text-zinc-400" style="display:none;"></div>
         </div>
+
+        <!-- 1.75 CALM COMMUNITY ROOM DOORWAY -->
+        <button id="campusRoomDoorway" class="room-doorway" type="button" style="display:none;" onclick="openCommunityRoom()" aria-label="Open Community Room">
+            <div class="doorway-main">
+                <div class="doorway-kicker">
+                    <span>Community Room</span>
+                    <span class="doorway-members" id="campusRoomDoorwayMembers">· 0 members</span>
+                </div>
+                <div class="doorway-snippet" id="campusRoomDoorwaySnippet">Open community field-journal room</div>
+            </div>
+            <span class="doorway-arrow" aria-hidden="true">→</span>
+        </button>
 
         <!-- 2. Community Segmented Tab Bar (MOMENTS | LIVE PULSE | COLLECTIVE MEMORY) -->
         <div class="community-tab-bar" id="campusTabBar" role="tablist" aria-label="Community sections">
@@ -5455,6 +5632,21 @@
             <img id="chatPhotoViewerImg" src="" alt="Full-screen photo view" class="max-w-full max-h-full object-contain rounded-lg shadow-2xl transition-opacity duration-200 select-none hidden" onclick="event.stopPropagation()">
         </div>
     </div>
+
+    <!-- COMMUNITY ROOM CONTACT-SHEET LIGHTBOX -->
+    <div id="communityRoomLightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Community Room Photo Lightbox" style="display:none;" onclick="if(event.target === this) closeCommunityRoomLightbox()">
+        <button class="lightbox-close" type="button" onclick="closeCommunityRoomLightbox()">CLOSE ×</button>
+        <img id="roomLightboxImg" src="" alt="Full contact plate" />
+        <div class="lightbox-meta cr-mono" id="roomLightboxMeta"></div>
+    </div>
+
+    <!-- COMMUNITY ROOM MODERATION MODAL (DELETE / REPORT / BLOCK) -->
+    <div id="communityRoomModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Community Room Action" style="display:none;" onclick="if(event.target === this) closeCommunityRoomModal()">
+        <div class="modal-card" id="roomModalCard"></div>
+    </div>
+
+    <!-- COMMUNITY ROOM MINIMAL TOAST -->
+    <div id="communityRoomToast" role="status" aria-live="polite"></div>
 
   </div> <!-- End #appContainer -->
 
