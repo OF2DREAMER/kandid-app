@@ -1562,7 +1562,14 @@ function switchScreenView(screenName) {
   if (screenName === "chat-shared" && composerShared) composerShared.style.display = "flex";
 
   var vp = document.getElementById('mainViewport');
-  if (vp) vp.scrollTop = 0;
+  if (vp) {
+    vp.scrollTop = 0;
+    if (screenName === 'community-room' || screenName === 'community-room-info') {
+      vp.style.paddingBottom = '0px';
+    } else {
+      vp.style.paddingBottom = '';
+    }
+  }
   if (typeof window !== 'undefined' && window._kandidNav && typeof window._kandidNav.onScreenSwitch === 'function') {
     window._kandidNav.onScreenSwitch(screenName, prevScreen);
   }
@@ -21989,7 +21996,7 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
 
     var compInput = document.getElementById('roomComposerInput');
     if (compInput) {
-      compInput.placeholder = 'Add a note to ' + (c.name || 'this community') + '...';
+      compInput.placeholder = 'Add a note...';
     }
 
     // Colophon Info Panel

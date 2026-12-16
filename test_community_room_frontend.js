@@ -41,12 +41,14 @@ const doorwayIdx = html.indexOf('id="campusRoomDoorway"', campusStartIdx);
 const tabBarIdx = html.indexOf('id="campusTabBar"', campusStartIdx);
 check('Doorway placed at top of Community Hub directly before 3-tab bar', campusStartIdx > 0 && doorwayIdx > campusStartIdx && tabBarIdx > doorwayIdx && hubConnIdx > tabBarIdx);
 
-check('Prototype Field-Journal CSS tokens & 35mm plate rules present in style.css',
+  check('Prototype Field-Journal CSS tokens & 35mm plate rules present in style.css',
   css.includes('#campusRoomDoorway') &&
   css.includes('#screen-community-room .contact-plate-frame') &&
   css.includes('aspect-ratio: 3 / 2;') &&
   css.includes('border-left-color: #f59e0b;') &&
-  css.includes('#communityRoomComposer .post-btn.ready'));
+  css.includes('#communityRoomComposer .post-btn.ready') &&
+  css.includes('padding-bottom: 0;') &&
+  css.includes('.composer-input:placeholder-shown'));
 
 const composerIdx = html.indexOf('id="communityRoomComposer"');
 const composerEndIdx = html.indexOf('id="screen-community-room-info"', composerIdx);
@@ -546,6 +548,10 @@ vm.runInNewContext(bootstrapCode + '\n' + escCode + '\n' + joinCode + '\n' + rea
     Boolean(joinReq && joinReq.body && !('invite_code' in joinReq.body)) &&
     elements.get('campusRoomDoorway').style.display === 'flex' &&
     !elements.get('campusRoomDoorwayMembers').textContent.includes('MEMBERS ONLY'));
+
+  check('Composer sits flush at bottom without dock gap and uses single-line placeholder',
+    elements.get('roomComposerInput').placeholder === 'Add a note...' &&
+    js.includes("vp.style.paddingBottom = '0px';"));
 
   console.log('\nChecks:', passed + failed, '| Passed:', passed, '| Failed:', failed);
   process.exit(failed > 0 ? 1 : 0);

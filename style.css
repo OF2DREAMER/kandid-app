@@ -2011,6 +2011,11 @@ video,
 }
 
 /* Screen Containers */
+#appContainer:has(#screen-community-room.active) #mainViewport,
+#appContainer:has(#screen-community-room-info.active) #mainViewport {
+  padding-bottom: 0;
+}
+
 #screen-community-room,
 #screen-community-room-info {
   background-color: #000000;
@@ -2679,16 +2684,27 @@ video,
 
 #communityRoomComposer .composer-input {
   flex: 1;
+  min-width: 0;
   resize: none;
+  height: 42px;
   min-height: 42px;
   max-height: 120px;
   padding: 10px 6px;
   font-size: 14.5px;
-  line-height: 1.45;
+  line-height: 22px;
   color: #f4f4f5;
   background: transparent;
   border: none;
   outline: none;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+#communityRoomComposer .composer-input:placeholder-shown {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  height: 42px !important;
 }
 
 @media screen and (max-width: 640px) {
