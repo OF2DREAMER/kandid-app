@@ -4,26 +4,32 @@
 Covers:
 1. get_current_user() last_active DB write throttling within _LAST_ACTIVE_THROTTLE_SECONDS,
    stale/missing refresh, and explicit force_last_active=True on /api/auth/ping.
-2. Batched O(1) SQL queries on /api/chat/conversations and /api/chat/connections,
-   preserving blocked/banned exclusion, unread counts, moment campus previews,
-   is_online accuracy, and mixed-timestamp ordering for >=20 messages.
-3. Optional Accept-Encoding: gzip compression on JSON APIs, SPA shell (/), and static
-   JS/CSS bundles with distinct gzip ETags, Vary: Accept-Encoding, 304 conditional GET,
-   uncompressed fallback without gzip header, and keep-alive header isolation.
+2. Batched SQL queries (piecewise-linear O(N/200 + N/500) chunking) on
+   /api/chat/conversations and /api/chat/connections, preserving blocked/banned
+   exclusion, unread counts, moment campus previews, is_online accuracy, and
+   mixed-timestamp ordering for >=20 messages.
+3. Optional Accept-Encoding: gzip compression on eligible JSON APIs, SPA shell (/),
+   and static JS/CSS bundles with BREACH exclusions on sensitive auth/admin/account/
+   credential JSON responses, multi-header Accept-Encoding negotiation, distinct gzip
+   ETags, HEAD + 304 conditional GET, and keep-alive header isolation.
 """
 
+import glob
 import gzip
 import http.client
 import json
 import os
 import shutil
+import socket
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
+from urllib.parse import urlparse
 
 import release_identity
 import server
@@ -78,6 +84,150 @@ class _CountingCursorProxy:
 
     def __getattr__(self, name):
         return getattr(self._cursor, name)
+
+
+def _seed_large_chunking_fixture(db_conn, me_id="u_chk_me", me_tok="tok_chk_me"):
+    """Seed >=260 conversation partners (>200) and >=560 friendships (>500) with edge cases."""
+    now_naive = datetime.now()
+    db_conn.execute(
+        "INSERT INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, campus, last_active) "
+        "VALUES (?, ?, ?, ?, 'h', 's', 'user', 'active', 1, 1, 'North City', ?)",
+        (me_id, f"{me_id}@example.test", me_id, "Chunk Viewer", (now_naive - timedelta(seconds=5)).isoformat()),
+    )
+    db_conn.execute(
+        "INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, '2999-01-01T00:00:00Z')",
+        (f"sess_{me_id}", me_id, me_tok),
+    )
+
+    total_candidates = 560
+    blocked_out = {"u_chk_p0255", "u_chk_p0550"}
+    blocked_in = {"u_chk_p0256", "u_chk_p0551"}
+    banned_ids = {"u_chk_p0257", "u_chk_p0552"}
+    empty_chat_ids = {f"u_chk_p{i:04d}" for i in range(261, total_candidates + 1)}
+
+    for idx in range(1, total_candidates + 1):
+        uid = f"u_chk_p{idx:04d}"
+        is_banned = uid in banned_ids
+        role = "banned" if is_banned else "user"
+        status = "banned" if is_banned else "active"
+        la = (now_naive - timedelta(seconds=10)).isoformat() if idx % 2 == 1 else (
+            now_naive - timedelta(minutes=10)
+        ).isoformat()
+        db_conn.execute(
+            "INSERT INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, campus, last_active) "
+            "VALUES (?, ?, ?, ?, 'h', 's', ?, ?, 1, 1, 'North City', ?)",
+            (uid, f"{uid}@example.test", f"chk_p{idx}", f"Chunk Peer {idx}", role, status, la),
+        )
+        db_conn.execute(
+            "INSERT INTO friendships (id, user_id, friend_id, status) VALUES (?, ?, ?, 'accepted')",
+            (f"fr_chk_{idx}", me_id, uid),
+        )
+
+    for b_i, bid in enumerate(sorted(blocked_out), 1):
+        db_conn.execute(
+            "INSERT INTO blocks (id, user_id, blocked_user_id) VALUES (?, ?, ?)",
+            (f"blk_chk_out_{b_i}", me_id, bid),
+        )
+    for b_i, bid in enumerate(sorted(blocked_in), 1):
+        db_conn.execute(
+            "INSERT INTO blocks (id, user_id, blocked_user_id) VALUES (?, ?, ?)",
+            (f"blk_chk_in_{b_i}", bid, me_id),
+        )
+
+    db_conn.execute(
+        "INSERT INTO posts (id, user_id, author_name, author_handle, main_img, pip_img, caption, campus, circle) "
+        "VALUES ('post_chk_1', 'u_chk_p0002', 'Chunk Peer 2', 'chk_p2', '/uploads/a.jpg', '/uploads/b.jpg', 'Quad sunset', 'Central Lawn', 'campus')"
+    )
+
+    base = datetime(2033, 4, 1, 10, 0, 0, tzinfo=timezone.utc)
+    for idx in range(1, 261):
+        pid = f"u_chk_p{idx:04d}"
+        if idx == 1:
+            for k in range(22):
+                db_conn.execute(
+                    "INSERT INTO messages (id, sender_id, receiver_id, content, created_at, message_type) VALUES (?, ?, ?, ?, ?, 'text')",
+                    (f"m_chk_1_{k}", pid, me_id, f"T msg {k}", f"2033-04-01T09:00:{k:02d}.000000Z"),
+                )
+            db_conn.execute(
+                "INSERT INTO messages (id, sender_id, receiver_id, content, created_at, message_type) VALUES (?, ?, ?, ?, ?, 'text')",
+                ("m_chk_1_space", pid, me_id, "Newest space msg", "2033-04-01 09:05:00.141077+00"),
+            )
+        elif idx == 2:
+            ts = (base + timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            db_conn.execute(
+                "INSERT INTO messages (id, sender_id, receiver_id, content, created_at, message_type, moment_id) VALUES (?, ?, ?, '', ?, 'moment', 'post_chk_1')",
+                ("m_chk_2_moment", pid, me_id, ts),
+            )
+        elif idx == 3:
+            ts = (base + timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            db_conn.execute(
+                "INSERT INTO messages (id, sender_id, receiver_id, content, created_at, message_type) VALUES (?, ?, ?, '', ?, 'photo')",
+                ("m_chk_3_photo", pid, me_id, ts),
+            )
+        else:
+            ts1 = (base + timedelta(seconds=idx * 10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ts2 = (base + timedelta(seconds=idx * 10 + 1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            db_conn.execute(
+                "INSERT INTO messages (id, sender_id, receiver_id, content, created_at, read_at, message_type) VALUES (?, ?, ?, ?, ?, ?, 'text')",
+                (f"m_chk_{idx}_a", pid, me_id, f"Read {idx}", ts1, ts1),
+            )
+            db_conn.execute(
+                "INSERT INTO messages (id, sender_id, receiver_id, content, created_at, message_type) VALUES (?, ?, ?, ?, ?, 'text')",
+                (f"m_chk_{idx}_b", pid, me_id, f"Unread {idx}", ts2),
+            )
+    db_conn.commit()
+    return {
+        "total_candidates": total_candidates,
+        "excluded_convo": blocked_out | blocked_in | banned_ids,
+        "excluded_conn": blocked_out | blocked_in | banned_ids,
+        "empty_chat_ids": empty_chat_ids,
+    }
+
+
+class _AuditSensitivityProbeHandler(server.KandidHandler):
+    """Test subclass probing direct send_json behavior on credential-bearing payloads."""
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path in (
+            "/api/custom/edge-session-result",
+            "/api/feed/../me",
+            "/api/me/",
+            "/api/admin/auth/2fa-setup",
+            "/api/internal/health",
+        ):
+            return self.send_json(
+                200,
+                {
+                    "success": True,
+                    "token": "tok_sensitive_" + ("a" * 32),
+                    "secret": "totp_secret_" + ("b" * 24),
+                    "cloudinary_api_secret": "cloud_sec_" + ("c" * 24),
+                    "backup_codes": [f"BC-{i:04d}-XY" for i in range(8)],
+                    "padding": "z" * 1200,
+                },
+            )
+        return super().do_GET()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path in (
+            "/api/register",
+            "/api/onboarding/complete",
+            "/api/auth/verify-reset-otp",
+            "/api/admin/auth/backup-codes/generate",
+        ):
+            return self.send_json(
+                200,
+                {
+                    "success": True,
+                    "token": "tok_probe_" + ("t" * 32),
+                    "reset_token": "prt_probe_" + ("r" * 32),
+                    "codes": [f"CODE-{i:04d}" for i in range(8)],
+                    "note": "padding_" + ("p" * 1200),
+                },
+            )
+        return super().do_POST()
 
 
 class Step1BackendOptimizationsTest(unittest.TestCase):
@@ -293,11 +443,11 @@ class Step1BackendOptimizationsTest(unittest.TestCase):
         self.assertFalse(by_id["u_perf_p2"]["is_online"])
         self.assertEqual(by_id["u_perf_p3"]["last_message"]["preview"], "Sent a photo")
 
-        # Total SQL statements across auth + full inbox load must stay O(1), far below N*5!
+        # SQL statement count stays batched / constant for N <= 200 (far below N*5).
         self.assertLessEqual(
             len(recorded_sql),
             10,
-            f"Expected batched O(1) SQL statements for 12 partners, ran {len(recorded_sql)}: {recorded_sql}",
+            f"Expected batched SQL statements for 12 partners, ran {len(recorded_sql)}: {recorded_sql}",
         )
 
     def test_03_chat_connections_uses_constant_batched_queries(self):
@@ -322,7 +472,7 @@ class Step1BackendOptimizationsTest(unittest.TestCase):
         self.assertLessEqual(
             len(recorded_sql),
             6,
-            f"Expected batched O(1) SQL queries for connections, ran {len(recorded_sql)}: {recorded_sql}",
+            f"Expected batched SQL queries for connections, ran {len(recorded_sql)}: {recorded_sql}",
         )
 
     # ---------------- 3. Gzip compression, ETag, Vary & keep-alive ----------------
@@ -410,6 +560,438 @@ class Step1BackendOptimizationsTest(unittest.TestCase):
             self.assertIsNone(r2.getheader("Vary"))
         finally:
             conn.close()
+
+    # ---------------- 4. Security exclusions, multi-header Accept-Encoding, HEAD & large chunking ----------------
+    def test_05_sensitive_responses_excluded_from_gzip(self):
+        pw_hash, salt = server.hash_password("CorrectPass123!")
+        conn = server.get_db()
+        try:
+            long_bio = "श्याम वर्मा " * 15
+            conn.execute(
+                "INSERT OR REPLACE INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, campus, bio, avatar_url, cover_url, location_city, vibe) "
+                "VALUES ('u_sec_login', 'seclogin@example.test', 'seclogin', 'Security User', ?, ?, 'user', 'active', 1, 1, 'North City Community Campus', ?, ?, ?, 'Supaul, Bihar', 'Authentic Creator Vibe')",
+                (
+                    pw_hash,
+                    salt,
+                    long_bio,
+                    "https://res.cloudinary.com/demo/image/upload/v1/kandid/avatars/" + ("a" * 80) + ".jpg",
+                    "https://res.cloudinary.com/demo/image/upload/v1/kandid/covers/" + ("c" * 80) + ".jpg",
+                ),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO sessions (id, user_id, token, expires_at) VALUES ('sess_sec_1', 'u_sec_login', 'tok_sec_login_1', '2999-01-01T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO posts (id, user_id, author_name, author_handle, main_img, pip_img, caption, campus, circle, created_at) "
+                "VALUES ('post_sec_today', 'u_sec_login', 'Security User', 'seclogin', '/uploads/main.jpg', '/uploads/pip.jpg', ?, 'North City', 'campus', ?)",
+                ("Today caption " + ("x" * 180), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO users (id, email, handle, name, password_hash, salt, role, account_status, email_verified, is_onboarded, admin_totp_enabled) "
+                "VALUES ('u_sec_admin', 'secadmin@example.test', 'secadmin', 'Sec Admin', 'h', 's', 'admin', 'active', 1, 1, 1)"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO admin_sessions (id, admin_id, admin_handle, token, expires_at, sudo_expires_at) "
+                "VALUES ('asess_1', 'u_sec_admin', 'secadmin', 'adm_tok_sec_1', '2999-01-01T00:00:00Z', '2999-01-01T00:00:00Z')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        probe_httpd = ThreadingHTTPServer(("127.0.0.1", 0), _AuditSensitivityProbeHandler)
+        probe_port = probe_httpd.server_address[1]
+        probe_thread = threading.Thread(target=probe_httpd.serve_forever, daemon=True)
+        probe_thread.start()
+        try:
+            def call_probe(method, path, body_obj=None, hdrs=None):
+                payload = None if body_obj is None else json.dumps(body_obj).encode("utf-8")
+                req_hdrs = {"Origin": "https://kindid.in", "Accept-Encoding": "gzip, deflate, br"}
+                if hdrs:
+                    req_hdrs.update(hdrs)
+                if payload is not None:
+                    req_hdrs["Content-Type"] = "application/json"
+                c = http.client.HTTPConnection("127.0.0.1", probe_port, timeout=10)
+                try:
+                    c.request(method, path, body=payload, headers=req_hdrs)
+                    r = c.getresponse()
+                    b = r.read()
+                    return r.status, dict((k.lower(), v) for k, v in r.getheaders()), b
+                finally:
+                    c.close()
+
+            # Direct test against real /api/admin/auth/2fa-setup endpoint too (on main test server)
+            st_real_2fa, rh_real_2fa, rb_real_2fa = self._raw_http(
+                "GET",
+                "/api/admin/auth/2fa-setup",
+                headers={"Authorization": "Bearer adm_tok_sec_1", "Origin": "https://kindid.in", "Accept-Encoding": "gzip"},
+            )
+            self.assertEqual(st_real_2fa, 200)
+            self.assertIsNone(rh_real_2fa.get("content-encoding"))
+            self.assertIn("secret", json.loads(rb_real_2fa.decode("utf-8")))
+
+            sensitive_cases = [
+                ("POST", "/api/auth/login", {"identifier": "seclogin", "password": "CorrectPass123!"}, None),
+                ("POST", "/api/login", {"identifier": "seclogin", "password": "CorrectPass123!"}, None),
+                ("GET", "/api/auth/me", None, {"Authorization": "Bearer tok_sec_login_1"}),
+                ("GET", "/api/me", None, {"Authorization": "Bearer tok_sec_login_1"}),
+                ("GET", "/api/me/", None, {"Authorization": "Bearer tok_sec_login_1"}),
+                ("GET", "/api/feed/../me", None, {"Authorization": "Bearer tok_sec_login_1"}),
+                ("GET", "/api/admin/users?limit=25", None, {"Authorization": "Bearer adm_tok_sec_1"}),
+                ("GET", "/api/admin/auth/2fa-setup", None, {"Authorization": "Bearer adm_tok_sec_1"}),
+                ("GET", "/api/internal/health", None, {"Authorization": "Bearer adm_tok_sec_1"}),
+                ("POST", "/api/register", {}, None),
+                ("POST", "/api/onboarding/complete", {}, None),
+                ("POST", "/api/auth/verify-reset-otp", {}, None),
+                ("POST", "/api/admin/auth/backup-codes/generate", {}, None),
+                ("GET", "/api/custom/edge-session-result", None, None),
+            ]
+            for method, path, body_obj, hdrs in sensitive_cases:
+                with self.subTest(method=method, path=path):
+                    st, rh, rb = call_probe(method, path, body_obj, hdrs)
+                    self.assertEqual(st, 200, (path, rb[:200]))
+                    self.assertGreaterEqual(len(rb), 1024, f"{path} unexpectedly < 1024B ({len(rb)}B)")
+                    self.assertIsNone(rh.get("content-encoding"), f"{path} MUST NOT be gzipped!")
+                    self.assertNotIn("accept-encoding", (rh.get("vary") or "").lower())
+                    self.assertEqual(int(rh.get("content-length", -1)), len(rb))
+                    self.assertIn("no-store", rh.get("cache-control", ""))
+                    self.assertNotIn("public", rh.get("cache-control", ""))
+                    parsed_json = json.loads(rb.decode("utf-8"))
+                    self.assertTrue(parsed_json.get("success") or "user" in parsed_json or "status" in parsed_json)
+        finally:
+            probe_httpd.shutdown()
+            probe_httpd.server_close()
+
+    def test_06_eligible_json_multi_header_accept_encoding_and_head_304(self):
+        conn = server.get_db()
+        try:
+            for i in range(6):
+                conn.execute(
+                    "INSERT OR REPLACE INTO posts (id, user_id, author_name, author_handle, main_img, pip_img, caption, campus, circle, is_private, created_at) "
+                    "VALUES (?, 'u_perf_main', 'Perf Main', 'perfmain', '/uploads/m.jpg', '/uploads/p.jpg', ?, 'North City', 'campus', 0, ?)",
+                    (f"post_elig_{i}", f"Eligible caption #{i} " + ("k" * 160), f"2033-01-01T00:0{i}:00Z"),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        for path in ("/api/chat/conversations", "/api/feed?circle=all"):
+            st, hdrs, raw_gz = self._raw_http(
+                "GET",
+                path,
+                headers={"Authorization": f"Bearer {self.main_tok}", "Origin": "https://kindid.in", "Accept-Encoding": "gzip"},
+            )
+            self.assertEqual(st, 200, path)
+            self.assertEqual(hdrs.get("content-encoding"), "gzip", path)
+            self.assertEqual(hdrs.get("vary"), "Origin, Accept-Encoding", path)
+            self.assertIn("no-store", hdrs.get("cache-control", ""), path)
+            self.assertNotIn("public", hdrs.get("cache-control", ""), path)
+            parsed = json.loads(gzip.decompress(raw_gz).decode("utf-8"))
+            self.assertTrue(parsed.get("success"))
+
+        def send_multi_ae(ae_list):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                c.putrequest("GET", "/api/chat/conversations")
+                c.putheader("Authorization", f"Bearer {self.main_tok}")
+                c.putheader("Origin", "https://kindid.in")
+                for ae_val in ae_list:
+                    c.putheader("Accept-Encoding", ae_val)
+                c.endheaders()
+                r = c.getresponse()
+                b = r.read()
+                return r.status, dict((k.lower(), v) for k, v in r.getheaders()), b
+            finally:
+                c.close()
+
+        st_m, h_m, b_m = send_multi_ae(["br", "gzip"])
+        self.assertEqual(st_m, 200)
+        self.assertEqual(h_m.get("content-encoding"), "gzip")
+        self.assertEqual(h_m.get("vary"), "Origin, Accept-Encoding")
+        self.assertEqual(len(json.loads(gzip.decompress(b_m).decode("utf-8"))["conversations"]), 9)
+
+        for ae_val, expect_gz in (("gzip", True), ("gzip;q=0.5", True), ("GZIP;Q=0.5", True), ("gzip;q=0", False), ("br", False)):
+            st_s, h_s, b_s = send_multi_ae([ae_val])
+            self.assertEqual(st_s, 200, ae_val)
+            if expect_gz:
+                self.assertEqual(h_s.get("content-encoding"), "gzip", ae_val)
+                self.assertEqual(len(json.loads(gzip.decompress(b_s).decode("utf-8"))["conversations"]), 9)
+            else:
+                self.assertIsNone(h_s.get("content-encoding"), ae_val)
+                self.assertEqual(len(json.loads(b_s.decode("utf-8"))["conversations"]), 9)
+
+        js_ver = release_identity.get_asset_version(os.path.join(ROOT, "app_core.js"))
+        css_ver = release_identity.get_asset_version(os.path.join(ROOT, "style.css"))
+        for asset_path in ("/", f"/app_core.js?v={js_ver}", f"/style.css?v={css_ver}"):
+            st_g, h_g, b_g = self._raw_http("GET", asset_path, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(st_g, 200, asset_path)
+            self.assertEqual(h_g.get("content-encoding"), "gzip", asset_path)
+            gz_etag = h_g.get("etag", "")
+            self.assertTrue(gz_etag.endswith('-gzip"'), (asset_path, gz_etag))
+
+            st_h, h_h, b_h = self._raw_http("HEAD", asset_path, headers={"Accept-Encoding": "gzip"})
+            self.assertEqual(st_h, 200, asset_path)
+            self.assertEqual(b_h, b"", f"HEAD {asset_path} must send no body")
+            self.assertEqual(h_h.get("content-encoding"), "gzip", asset_path)
+            self.assertEqual(int(h_h.get("content-length", -1)), len(b_g), asset_path)
+            self.assertEqual(h_h.get("etag"), gz_etag, asset_path)
+            self.assertIn("Accept-Encoding", h_h.get("vary", ""), asset_path)
+
+            for cond_method in ("GET", "HEAD"):
+                st_304, h_304, b_304 = self._raw_http(
+                    cond_method, asset_path, headers={"Accept-Encoding": "gzip", "If-None-Match": gz_etag}
+                )
+                self.assertEqual(st_304, 304, (cond_method, asset_path))
+                self.assertEqual(b_304, b"", (cond_method, asset_path))
+                self.assertEqual(h_304.get("etag"), gz_etag, (cond_method, asset_path))
+                self.assertIn("Accept-Encoding", h_304.get("vary", ""), (cond_method, asset_path))
+
+    def test_07_large_chunking_parity_sqlite(self):
+        chunk_db = os.path.join(self._tmpdir, "chunk_sqlite.db")
+        orig_db = server.DB_FILE
+        server.DB_FILE = chunk_db
+        try:
+            server.init_db()
+            c = sqlite3.connect(chunk_db)
+            c.row_factory = sqlite3.Row
+            meta = _seed_large_chunking_fixture(c, me_id="u_chk_me", me_tok="tok_chk_me")
+            c.close()
+
+            recorded_sql = []
+            orig_get_db = server.get_db
+
+            def counting_get_db():
+                return _CountingConnectionProxy(orig_get_db(), recorded_sql)
+
+            with patch.object(server, "get_db", side_effect=counting_get_db):
+                st_c, _hc, raw_c = self._raw_http(
+                    "GET", "/api/chat/conversations", headers={"Authorization": "Bearer tok_chk_me", "Accept-Encoding": "gzip"}
+                )
+            self.assertEqual(st_c, 200)
+            convos = json.loads(gzip.decompress(raw_c).decode("utf-8"))["conversations"]
+            expected_convos = 260 - len(meta["excluded_convo"] & {f"u_chk_p{i:04d}" for i in range(1, 261)})
+            self.assertEqual(len(convos), expected_convos)
+            by_id = {x["participant"]["id"]: x for x in convos}
+            for ex_id in meta["excluded_convo"] | meta["empty_chat_ids"]:
+                self.assertNotIn(ex_id, by_id)
+            self.assertEqual(by_id["u_chk_p0001"]["last_message"]["id"], "m_chk_1_space")
+            self.assertEqual(by_id["u_chk_p0001"]["unread_count"], 23)
+            self.assertTrue(by_id["u_chk_p0001"]["is_online"])
+            self.assertEqual(by_id["u_chk_p0002"]["last_message"]["preview"], "Shared a Moment · Central Lawn")
+            self.assertFalse(by_id["u_chk_p0002"]["is_online"])
+            self.assertEqual(by_id["u_chk_p0003"]["last_message"]["preview"], "Sent a photo")
+            self.assertEqual(by_id["u_chk_p0260"]["unread_count"], 1)
+            self.assertEqual(by_id["u_chk_p0260"]["last_message"]["preview"], "Unread 260")
+            # Piecewise-linear chunking: 2 chunks for 260 (>200), bounded cleanly
+            self.assertLessEqual(len(recorded_sql), 12, f"Unexpected query count: {len(recorded_sql)}")
+
+            recorded_sql.clear()
+            with patch.object(server, "get_db", side_effect=counting_get_db):
+                st_k, _hk, raw_k = self._raw_http(
+                    "GET", "/api/chat/connections", headers={"Authorization": "Bearer tok_chk_me", "Accept-Encoding": "gzip"}
+                )
+            self.assertEqual(st_k, 200)
+            conns = json.loads(gzip.decompress(raw_k).decode("utf-8"))["connections"]
+            self.assertEqual(len(conns), meta["total_candidates"] - len(meta["excluded_conn"]))
+            conn_ids = {x["id"] for x in conns}
+            for ex_id in meta["excluded_conn"]:
+                self.assertNotIn(ex_id, conn_ids)
+            self.assertIn("u_chk_p0560", conn_ids)
+            self.assertLessEqual(len(recorded_sql), 7, f"Unexpected connections query count: {len(recorded_sql)}")
+        finally:
+            server.DB_FILE = orig_db
+
+
+class Step1ChunkingPostgresRegressionTest(unittest.TestCase):
+    """Real PostgreSQL regression covering >200 partner and >500 candidate chunk boundaries."""
+
+    _tmp_base = None
+    _pgdata = None
+    _sock_dir = None
+    _pg_ctl = None
+    _pgserver_handle = None
+    _dsn = None
+    _orig_state = None
+    _httpd = None
+    _thread = None
+    _meta = None
+
+    @classmethod
+    def _reset_pg_pool(cls):
+        pool = getattr(server, "_PG_POOL", None)
+        if pool is not None:
+            try:
+                pool.close_all()
+            except Exception:
+                pass
+        server._PG_POOL = None
+        server._PG_POOL_DSN = None
+        if hasattr(server, "_release_checked_out_pooled_connections"):
+            try:
+                server._release_checked_out_pooled_connections()
+            except Exception:
+                pass
+
+    @classmethod
+    def _resolve_pg_binaries(cls):
+        initdb = shutil.which("initdb")
+        pg_ctl = shutil.which("pg_ctl")
+        if initdb and pg_ctl:
+            return initdb, pg_ctl
+        candidates = [
+            "/opt/homebrew/opt/postgresql@16/bin",
+            "/usr/local/opt/postgresql@16/bin",
+            "/opt/homebrew/bin",
+        ] + sorted(glob.glob("/usr/lib/postgresql/*/bin"))
+        for prefix in candidates:
+            ci = os.path.join(prefix, "initdb")
+            cp = os.path.join(prefix, "pg_ctl")
+            if os.path.isfile(ci) and os.path.isfile(cp):
+                return ci, cp
+        return None, None
+
+    @classmethod
+    def _stop_and_cleanup(cls):
+        if cls._httpd is not None:
+            try:
+                cls._httpd.shutdown()
+                cls._httpd.server_close()
+            except Exception:
+                pass
+            cls._httpd = None
+        cls._reset_pg_pool()
+        if cls._orig_state is not None:
+            server.DATABASE_URL, server.ENVIRONMENT, server.SESSION_SECRET, server.DB_FILE = cls._orig_state
+            cls._orig_state = None
+        if cls._pgserver_handle is not None:
+            try:
+                cls._pgserver_handle.cleanup()
+            except Exception:
+                pass
+            cls._pgserver_handle = None
+        if cls._pg_ctl and cls._pgdata and os.path.isdir(cls._pgdata):
+            try:
+                subprocess.run(
+                    [cls._pg_ctl, "-D", cls._pgdata, "-m", "immediate", "stop"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    check=False,
+                )
+            except Exception:
+                pass
+        if cls._tmp_base:
+            shutil.rmtree(cls._tmp_base, ignore_errors=True)
+            cls._tmp_base = None
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import psycopg2  # noqa: F401
+        except Exception as exc:
+            raise unittest.SkipTest(f"psycopg2 unavailable: {exc}")
+
+        cls._orig_state = (
+            server.DATABASE_URL,
+            server.ENVIRONMENT,
+            server.SESSION_SECRET,
+            server.DB_FILE,
+        )
+        cls.addClassCleanup(cls._stop_and_cleanup)
+
+        cls._tmp_base = tempfile.mkdtemp(prefix="kandid_step1_pg_")
+        initdb_bin, pg_ctl_bin = cls._resolve_pg_binaries()
+        if initdb_bin and pg_ctl_bin:
+            cls._pg_ctl = pg_ctl_bin
+            cls._pgdata = os.path.join(cls._tmp_base, "pgdata")
+            cls._sock_dir = os.path.join(cls._tmp_base, "sock")
+            log_file = os.path.join(cls._tmp_base, "postgres.log")
+            os.makedirs(cls._sock_dir, exist_ok=True)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            subprocess.run(
+                [initdb_bin, "-D", cls._pgdata, "-U", "postgres", "-A", "trust", "--encoding=UTF8", "--no-locale"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            subprocess.run(
+                [pg_ctl_bin, "-D", cls._pgdata, "-l", log_file, "-o", f"-k {cls._sock_dir} -h '' -p {port} -F", "-w", "start"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            cls._dsn = f"postgresql://postgres:@/postgres?host={cls._sock_dir}&port={port}"
+        else:
+            try:
+                import pgserver
+                cls._pgdata = os.path.join(cls._tmp_base, "pgserver_data")
+                cls._pgserver_handle = pgserver.get_server(cls._pgdata, cleanup_mode="delete")
+                info = cls._pgserver_handle.get_postmaster_info()
+                cls._dsn = f"postgresql://postgres:@/postgres?host={info.socket_dir}&port={info.port}"
+            except Exception as exc:
+                raise unittest.SkipTest(f"Local PostgreSQL binaries and pgserver unavailable: {exc}")
+
+        cls._reset_pg_pool()
+        server.DATABASE_URL = cls._dsn
+        server.ENVIRONMENT = "production"
+        server.SESSION_SECRET = server.SESSION_SECRET or "step1-pg-chunk-secret-0123456789abcdef"
+        server.init_db()
+
+        conn = server.get_db()
+        try:
+            cls._meta = _seed_large_chunking_fixture(conn, me_id="u_chk_me", me_tok="tok_chk_pg")
+        finally:
+            conn.close()
+
+        cls._httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.KandidHandler)
+        cls._port = cls._httpd.server_address[1]
+        cls._thread = threading.Thread(target=cls._httpd.serve_forever, daemon=True)
+        cls._thread.start()
+
+    def setUp(self):
+        self._reset_pg_pool()
+        server.DATABASE_URL = self._dsn
+        server.ENVIRONMENT = "production"
+
+    def test_postgres_chunked_helpers_and_endpoints_over_200_and_500(self):
+        conn = server.get_db()
+        try:
+            cur = conn.cursor()
+            cand_ids = [f"u_chk_p{i:04d}" for i in range(1, self._meta["total_candidates"] + 1)]
+            users_map = server._fetch_unblocked_active_users(cur, "u_chk_me", cand_ids)
+            self.assertEqual(len(users_map), self._meta["total_candidates"] - len(self._meta["excluded_conn"]))
+            batch_latest = server._select_latest_conversation_messages_batch(cur, "u_chk_me", cand_ids[:260])
+            self.assertEqual(len(batch_latest), 260)
+            self.assertEqual(batch_latest["u_chk_p0001"]["id"], "m_chk_1_space")
+        finally:
+            conn.close()
+
+        hc = http.client.HTTPConnection("127.0.0.1", self._port, timeout=15)
+        try:
+            hc.request("GET", "/api/chat/conversations", headers={"Authorization": "Bearer tok_chk_pg", "Accept-Encoding": "gzip"})
+            r1 = hc.getresponse()
+            b1 = r1.read()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(r1.getheader("Content-Encoding"), "gzip")
+            convos = json.loads(gzip.decompress(b1).decode("utf-8"))["conversations"]
+            expected_convos = 260 - len(self._meta["excluded_convo"] & {f"u_chk_p{i:04d}" for i in range(1, 261)})
+            self.assertEqual(len(convos), expected_convos)
+            by_id = {x["participant"]["id"]: x for x in convos}
+            self.assertEqual(by_id["u_chk_p0001"]["last_message"]["id"], "m_chk_1_space")
+            self.assertEqual(by_id["u_chk_p0002"]["last_message"]["preview"], "Shared a Moment · Central Lawn")
+            self.assertEqual(by_id["u_chk_p0260"]["unread_count"], 1)
+
+            hc.request("GET", "/api/chat/connections", headers={"Authorization": "Bearer tok_chk_pg", "Accept-Encoding": "gzip"})
+            r2 = hc.getresponse()
+            b2 = r2.read()
+            self.assertEqual(r2.status, 200)
+            conns = json.loads(gzip.decompress(b2).decode("utf-8"))["connections"]
+            self.assertEqual(len(conns), self._meta["total_candidates"] - len(self._meta["excluded_conn"]))
+        finally:
+            hc.close()
 
 
 if __name__ == "__main__":

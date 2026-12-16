@@ -9763,29 +9763,122 @@ class KandidHandler(SimpleHTTPRequestHandler):
     _STATIC_GZIP_EXTS = (".js", ".css", ".html", ".htm", ".json", ".svg", ".xml", ".txt")
     _STATIC_GZIP_MAX_RAW_BYTES = 5 * 1024 * 1024
 
+    # Sensitive/credential-bearing JSON responses are excluded from HTTP gzip
+    # compression to prevent BREACH compression-oracle side-channel exposure.
+    _GZIP_EXCLUDED_PATH_PREFIXES = (
+        "/api/auth",
+        "/api/admin",
+        "/api/internal",
+        "/api/onboarding",
+    )
+    _GZIP_EXCLUDED_EXACT_PATHS = frozenset({
+        "/api/login",
+        "/api/logout",
+        "/api/register",
+        "/api/me",
+        "/api/ping",
+        "/api/user/change-password",
+        "/api/user/delete-account",
+        "/api/user/update",
+        "/api/user/privacy",
+        "/api/user/blocked",
+    })
+    _GZIP_SENSITIVE_JSON_KEYS = frozenset({
+        "token",
+        "reset_token",
+        "access_token",
+        "refresh_token",
+        "backup_codes",
+        "codes",
+        "secret",
+        "otpauth_url",
+        "otp",
+        "dev_otp",
+        "session_id",
+        "admin_session_id",
+        "sudo_expires_at",
+        "sudo_active",
+        "sessions_revoked",
+        "totp_required",
+        "password_hash",
+        "salt",
+        "session_secret",
+        "otp_hash",
+        "admin_totp_secret",
+        "cloudinary_api_secret",
+    })
+
     @staticmethod
     def _client_accepts_gzip(headers):
         """True when Accept-Encoding allows gzip with a positive q-value."""
-        raw = headers.get("Accept-Encoding") if headers else ""
-        if not raw or not isinstance(raw, str):
+        if not headers:
             return False
-        for item in raw.split(","):
-            parts = [p.strip().lower() for p in item.split(";") if p.strip()]
-            if not parts:
+        get_all = getattr(headers, "get_all", None)
+        if callable(get_all):
+            raw_values = get_all("Accept-Encoding") or []
+        else:
+            single = headers.get("Accept-Encoding")
+            raw_values = [single] if single else []
+        for raw in raw_values:
+            if not raw or not isinstance(raw, str):
                 continue
-            if parts[0] not in ("gzip", "x-gzip"):
-                continue
-            q_val = 1.0
-            for param in parts[1:]:
-                if param.startswith("q="):
-                    try:
-                        q_val = float(param[2:].strip())
-                    except ValueError:
-                        q_val = 0.0
-                    break
-            if q_val > 0.0:
+            for item in raw.split(","):
+                parts = [p.strip().lower() for p in item.split(";") if p.strip()]
+                if not parts:
+                    continue
+                if parts[0] not in ("gzip", "x-gzip"):
+                    continue
+                q_val = 1.0
+                for param in parts[1:]:
+                    if param.startswith("q="):
+                        try:
+                            q_val = float(param[2:].strip())
+                        except ValueError:
+                            q_val = 0.0
+                        break
+                if q_val > 0.0:
+                    return True
+        return False
+
+    @classmethod
+    def _is_gzip_excluded_json_route(cls, raw_target):
+        """True when the request path maps to an excluded auth/admin/account route."""
+        import posixpath
+        raw_path = urlsplit(raw_target or "").path or ""
+        decoded = urllib.parse.unquote(raw_path).lower()
+        collapsed = re.sub(r"/+", "/", decoded).rstrip("/") or "/"
+        norm = posixpath.normpath(collapsed)
+        for candidate in (collapsed, norm):
+            if candidate in cls._GZIP_EXCLUDED_EXACT_PATHS:
+                return True
+            for prefix in cls._GZIP_EXCLUDED_PATH_PREFIXES:
+                if candidate == prefix or candidate.startswith(prefix + "/"):
+                    return True
+        return False
+
+    @classmethod
+    def _payload_has_sensitive_keys(cls, obj, _depth=0):
+        """True if dict or shallow nested dicts carry credential/secret keys."""
+        if _depth > 3 or not isinstance(obj, dict):
+            return False
+        for key, val in obj.items():
+            if str(key).lower() in cls._GZIP_SENSITIVE_JSON_KEYS:
+                return True
+            if isinstance(val, dict) and cls._payload_has_sensitive_keys(val, _depth + 1):
                 return True
         return False
+
+    def _should_compress_json_response(self, status, data):
+        """Allow gzip only on non-error, non-sensitive JSON responses when client accepts gzip."""
+        if status >= 400:
+            return False
+        if not self._client_accepts_gzip(self.headers):
+            return False
+        if self._is_gzip_excluded_json_route(getattr(self, "path", "")):
+            return False
+        if self._payload_has_sensitive_keys(data):
+            return False
+        return True
 
     @staticmethod
     def _gzip_compress_if_smaller(raw_bytes, min_bytes=1024, compresslevel=5):
@@ -9993,7 +10086,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
     def send_json(self, status: int, data: dict, headers: dict = None):
         body = json.dumps(data).encode("utf-8")
-        compressed = self._gzip_compress_if_smaller(body) if self._client_accepts_gzip(self.headers) else None
+        compressed = self._gzip_compress_if_smaller(body) if self._should_compress_json_response(status, data) else None
         if compressed is not None:
             body = compressed
             self._emit_vary_accept_encoding = True
