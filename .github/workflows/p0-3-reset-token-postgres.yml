@@ -54,7 +54,8 @@ jobs:
             "test_init_db_schema_lock" \
             "test_init_db_schema_postgres" \
             "test_nearby_geographic_feed" \
-            "test_feed_community_separation"
+            "test_feed_community_separation" \
+            "test_postgres_scalar_max_portability"
           do
             echo "=== SUITE: ${spec} ===" | tee -a unittest.log
             python -m unittest -v ${spec} 2>&1 | tee -a unittest.log
@@ -98,8 +99,8 @@ jobs:
             echo "::error::Test failures or errors recorded in unittest.log."
             exit 1
           fi
-          if [ "$(grep -c '^OK$' unittest.log)" -ne 6 ]; then
-            echo "::error::Expected 6 clean OK suite summaries, found $(grep -c '^OK$' unittest.log)"
+          if [ "$(grep -c '^OK$' unittest.log)" -ne 7 ]; then
+            echo "::error::Expected 7 clean OK suite summaries, found $(grep -c '^OK$' unittest.log)"
             grep -nE "^(=== SUITE:|Ran |OK|FAILED)" unittest.log || true
             exit 1
           fi
@@ -107,4 +108,4 @@ jobs:
             echo "::error::test_nearby_frontend_geo.js did not pass with 0 failures"
             exit 1
           fi
-          echo "All 7 suites (PostgreSQL + Community exclusion + Nearby JS engine) executed and passed; no tests were skipped."
+          echo "All 8 suites (PostgreSQL + Community exclusion + Nearby JS engine) executed and passed; no tests were skipped."

@@ -17300,7 +17300,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     return self.send_json(400, {"success": False, "error": "Community creators and owners cannot leave their own community", "code": "CREATOR_CANNOT_LEAVE"})
 
                 cursor.execute("DELETE FROM community_members WHERE community_id = ? AND user_id = ?", (comm_dict["id"], user["id"]))
-                cursor.execute("UPDATE communities SET members_count = MAX(1, members_count - 1) WHERE id = ?", (comm_dict["id"],))
+                cursor.execute("UPDATE communities SET members_count = CASE WHEN members_count IS NULL THEN NULL WHEN members_count > 1 THEN members_count - 1 ELSE 1 END WHERE id = ?", (comm_dict["id"],))
                 conn.commit()
                 conn.close()
                 return self.send_json(200, {"success": True, "is_joined": False, "joined": False})
@@ -17721,7 +17721,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             # Remove member
             cursor.execute("DELETE FROM community_members WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
-            cursor.execute("UPDATE communities SET members_count = MAX(0, (SELECT COUNT(*) FROM community_members WHERE community_id = ? AND status = 'active')) WHERE id = ?", (actual_cid, actual_cid))
+            cursor.execute("UPDATE communities SET members_count = (SELECT COUNT(*) FROM community_members WHERE community_id = ? AND status = 'active') WHERE id = ?", (actual_cid, actual_cid))
 
             # Audit log
             audit_id = "aud_" + secrets.token_hex(6)
@@ -21617,7 +21617,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     comm_ids = [r[0] for r in cursor.fetchall()]
                     cursor.execute("DELETE FROM community_members WHERE user_id = ?", (user_id,))
                     for cid in comm_ids:
-                        cursor.execute("UPDATE communities SET members_count = MAX(0, members_count - 1) WHERE id = ?", (cid,))
+                        cursor.execute("UPDATE communities SET members_count = CASE WHEN members_count IS NULL THEN NULL WHEN members_count > 0 THEN members_count - 1 ELSE 0 END WHERE id = ?", (cid,))
 
                     # 7. Searches, keys, identities, otps
                     cursor.execute("DELETE FROM recent_searches WHERE user_id = ?", (user_id,))
