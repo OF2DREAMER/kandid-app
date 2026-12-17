@@ -336,9 +336,10 @@ body {
 }
 
 #headerCampusPage #headerCampusTitle {
-  font-size: 14.5px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   color: #f4f4f5;
 }
 
@@ -384,17 +385,18 @@ body {
 
 #screen-campus-page .campus-hub-type {
   font-size: 10px;
-  font-weight: 400;
-  letter-spacing: 0.08em;
-  color: #71717a;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: #a1a1aa;
   text-transform: uppercase;
 }
 
 #screen-campus-page .campus-hub-title {
-  font-size: 16px;
-  font-weight: 600;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 16.5px;
+  font-weight: 700;
   line-height: 1.3;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   color: #f4f4f5;
   overflow-wrap: anywhere;
 }
@@ -402,15 +404,17 @@ body {
 #screen-campus-page .campus-hub-meta {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
+  font-weight: 500;
   line-height: 1.4;
-  color: #71717a;
+  color: #a1a1aa;
   overflow-wrap: anywhere;
 }
 
 #screen-campus-page .campus-hub-desc {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 13px;
   line-height: 1.55;
-  color: #a1a1aa;
+  color: #d4d4d8;
 }
 
 #screen-campus-page .campus-join-btn {
@@ -418,8 +422,8 @@ body {
   align-items: center;
   justify-content: center;
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
 }
@@ -432,7 +436,8 @@ body {
   background: #f59e0b;
   color: #000000;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   border: none;
   cursor: pointer;
 }
@@ -525,13 +530,13 @@ body {
   min-height: 42px;
   padding: 0 4px;
   border-radius: 0;
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 9.5px;
-  font-weight: 400;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 10px;
+  font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.07em;
+  letter-spacing: 0.04em;
   white-space: nowrap;
-  color: #71717a;
+  color: #a1a1aa;
   background: transparent;
   border: none;
   border-bottom: 1.5px solid transparent;
@@ -546,8 +551,8 @@ body {
 
 @media screen and (max-width: 374px) {
   #screen-campus-page .community-tab-btn {
-    font-size: 8px;
-    letter-spacing: 0.02em;
+    font-size: 9px;
+    letter-spacing: 0.025em;
     padding: 0 2px;
   }
 
@@ -596,16 +601,19 @@ body {
 #screen-campus-page .hub-kicker {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
   margin-bottom: 6px;
 }
 
 #screen-campus-page .campus-empty-card h3,
 #screen-campus-page .hub-card-heading {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 15px;
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   line-height: 1.35;
   color: #f4f4f5;
   margin-top: 6px;
@@ -680,8 +688,8 @@ body {
   color: #000000;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
   cursor: pointer;
   transition: background-color 0.15s ease, transform 0.12s ease;
@@ -697,20 +705,25 @@ body {
 
 #headerCampusPage .campus-hub-eyebrow {
   display: none;
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.16em;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
 }
 
 #screen-campus-page .campus-section-label {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  font-weight: 400;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
+}
+
+#screen-campus-page #campusShareMomentBtn {
+  font-weight: 700;
+  letter-spacing: 0.08em;
 }
 
 #screen-campus-page .campus-moments-toolbar {
@@ -1888,7 +1901,8 @@ video,
   white-space: nowrap;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
   color: #f59e0b;
   margin-bottom: 3px;
@@ -1900,12 +1914,15 @@ video,
 }
 
 #campusRoomDoorway .doorway-members {
-  color: #71717a;
+  color: #a1a1aa;
+  font-weight: 600;
 }
 
 #campusRoomDoorway .doorway-snippet {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 13px;
-  color: #a1a1aa;
+  font-weight: 500;
+  color: #d4d4d8;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1976,7 +1993,8 @@ video,
 #headerCommunityRoom .cr-info-btn {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  letter-spacing: 0.06em;
+  font-weight: 700;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
   font-variant-numeric: tabular-nums;
 }
@@ -1995,9 +2013,10 @@ video,
 }
 
 #headerCommunityRoom .room-header-title {
-  font-size: 14.5px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   color: #f4f4f5;
   white-space: nowrap;
   overflow: hidden;
@@ -2007,10 +2026,11 @@ video,
 #headerCommunityRoom .room-header-meta {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 9.5px;
-  letter-spacing: 0.05em;
+  font-weight: 600;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   font-variant-numeric: tabular-nums;
-  color: #71717a;
+  color: #a1a1aa;
   margin-top: 2px;
   white-space: nowrap;
   overflow: hidden;
@@ -2022,7 +2042,8 @@ video,
   text-align: center;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
   color: #f4f4f5;
 }
@@ -2047,7 +2068,7 @@ video,
   justify-content: center;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  font-weight: 500;
+  font-weight: 700;
   color: #f4f4f5;
   flex-shrink: 0;
   letter-spacing: -0.02em;
@@ -2163,9 +2184,10 @@ video,
 #screen-community-room .chapter-rule span {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
+  font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
 }
 
 /* Single-Axis Field-Journal Entry */
@@ -2214,8 +2236,9 @@ video,
 }
 
 #screen-community-room .entry-author {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 13.5px;
-  font-weight: 600;
+  font-weight: 700;
   color: #f4f4f5;
   letter-spacing: -0.01em;
 }
@@ -2223,15 +2246,17 @@ video,
 #screen-community-room .entry-handle {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  color: #71717a;
+  font-weight: 500;
+  color: #a1a1aa;
 }
 
 #screen-community-room .entry-time {
   margin-left: auto;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  color: #71717a;
+  color: #a1a1aa;
 }
 
 #screen-community-room .entry-body {
@@ -2502,6 +2527,7 @@ video,
 #screen-community-room .state-kicker {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
+  font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: #f59e0b;
@@ -2509,8 +2535,10 @@ video,
 }
 
 #screen-community-room .state-panel h2 {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 17px;
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   color: #f4f4f5;
   margin-bottom: 6px;
 }
@@ -2529,7 +2557,8 @@ video,
   border: 1px solid rgba(255, 255, 255, 0.12);
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  letter-spacing: 0.06em;
+  font-weight: 700;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
   color: #f4f4f5;
   cursor: pointer;
@@ -2802,10 +2831,10 @@ video,
   background-color: #09090a;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
   flex-shrink: 0;
   transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
   cursor: pointer;
@@ -2871,22 +2900,25 @@ video,
 }
 
 #screen-community-room-info .colophon-name {
-  font-size: 16px;
-  font-weight: 600;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 16.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   color: #f4f4f5;
 }
 
 #screen-community-room-info .colophon-sub {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  color: #71717a;
+  font-weight: 500;
+  color: #a1a1aa;
   margin-top: 2px;
 }
 
 #screen-community-room-info .colophon-desc {
   font-size: 13.5px;
   line-height: 1.55;
-  color: #a1a1aa;
+  color: #d4d4d8;
 }
 
 #screen-community-room-info .info-section {
@@ -2896,9 +2928,10 @@ video,
 #screen-community-room-info .info-label {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.09em;
+  font-weight: 700;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
   margin-bottom: 10px;
 }
 
@@ -2912,9 +2945,10 @@ video,
   height: 36px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  letter-spacing: 0.04em;
+  font-weight: 600;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
   border-right: 1px solid rgba(255, 255, 255, 0.08);
   transition: background-color 0.14s ease, color 0.14s ease;
   cursor: pointer;
@@ -2972,7 +3006,7 @@ video,
 
 #screen-community-room-info .member-name {
   font-size: 13.5px;
-  font-weight: 500;
+  font-weight: 600;
   color: #f4f4f5;
   display: flex;
   align-items: center;
@@ -2982,7 +3016,8 @@ video,
 #screen-community-room-info .member-role-badge {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 9px;
-  letter-spacing: 0.05em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: #f59e0b;
   border: 1px solid rgba(245, 158, 11, 0.35);
@@ -2992,7 +3027,8 @@ video,
 #screen-community-room-info .member-handle {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  color: #71717a;
+  font-weight: 500;
+  color: #a1a1aa;
 }
 
 #screen-community-room-info .member-btn {
@@ -3001,7 +3037,8 @@ video,
   border: 1px solid rgba(255, 255, 255, 0.12);
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.05em;
+  font-weight: 600;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: #a1a1aa;
   cursor: pointer;
@@ -3090,8 +3127,10 @@ video,
 
 #communityRoomModal .modal-title,
 #studioConfirmModal .modal-title {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 15.5px;
-  font-weight: 600;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   color: #f4f4f5;
   margin-bottom: 6px;
 }
@@ -3206,8 +3245,8 @@ video,
   background: transparent;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
   color: #f4f4f5;
   display: inline-flex;
@@ -3227,7 +3266,7 @@ video,
   background-color: #f59e0b;
   border-color: #f59e0b;
   color: #000000;
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .hairline-btn.amber:hover {
@@ -3248,7 +3287,7 @@ video,
   height: 52px;
   font-size: 18px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 600;
+  font-weight: 700;
   border: 1px solid rgba(255, 255, 255, 0.18);
   background-color: #111113;
   color: #f4f4f5;
@@ -3321,8 +3360,8 @@ video,
 .studio-top-title {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
   color: #f4f4f5;
   white-space: nowrap;
@@ -3366,10 +3405,11 @@ video,
 }
 
 .studio-preview-name {
-  font-size: 16px;
-  font-weight: 600;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 16.5px;
+  font-weight: 700;
   color: #f4f4f5;
-  letter-spacing: -0.02em;
+  letter-spacing: -0.015em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3378,7 +3418,8 @@ video,
 .studio-preview-sub {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  color: #71717a;
+  font-weight: 500;
+  color: #a1a1aa;
   margin-top: 3px;
 }
 
@@ -3396,9 +3437,10 @@ video,
 .studio-field-label {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
-  color: #a1a1aa;
+  color: #d4d4d8;
   display: block;
 }
 
@@ -3415,6 +3457,7 @@ video,
   padding: 10px 12px;
   border: 1px solid rgba(255, 255, 255, 0.10);
   background-color: #09090b;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 14px;
   color: #f4f4f5;
   outline: none;
@@ -3451,8 +3494,9 @@ video,
   height: 36px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  letter-spacing: 0.04em;
-  color: #71717a;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: #a1a1aa;
   background: transparent;
   border-right: 1px solid rgba(255, 255, 255, 0.10);
   border-bottom: 1px solid rgba(255, 255, 255, 0.10);
@@ -3471,6 +3515,7 @@ video,
 .studio-seg-pill.active {
   background-color: rgba(245, 158, 11, 0.06);
   color: #f59e0b;
+  font-weight: 700;
 }
 
 .rule-editor-list {
@@ -3546,7 +3591,7 @@ video,
 
 .studio-toggle-title {
   font-size: 13.5px;
-  font-weight: 500;
+  font-weight: 600;
   color: #f4f4f5;
 }
 
@@ -3595,8 +3640,8 @@ video,
   color: #000000;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
   margin-top: 8px;
   cursor: pointer;
@@ -3615,9 +3660,10 @@ video,
 .studio-console-label {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.09em;
+  font-weight: 700;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
   margin-bottom: 10px;
 }
 
@@ -3709,7 +3755,7 @@ video,
 
 .roster-name {
   font-size: 13.5px;
-  font-weight: 500;
+  font-weight: 600;
   color: #f4f4f5;
   white-space: nowrap;
   overflow: hidden;
@@ -3719,7 +3765,8 @@ video,
 .roster-meta {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  color: #71717a;
+  font-weight: 500;
+  color: #a1a1aa;
 }
 
 .studio-report-item {
@@ -3788,9 +3835,10 @@ video,
 
 #headerCampusPage.is-owner-mode #headerCampusTitle {
   width: 100%;
-  font-size: 14.5px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
   line-height: 1.2;
 }
 
@@ -3804,7 +3852,7 @@ video,
   justify-content: center;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  font-weight: 500;
+  font-weight: 700;
   letter-spacing: -0.02em;
   color: #f4f4f5;
   flex-shrink: 0;
@@ -3816,10 +3864,10 @@ video,
   gap: 5px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 9.5px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.1em;
   line-height: 1.2;
-  color: #71717a;
+  color: #a1a1aa;
   margin-top: 2px;
 }
 
@@ -3961,7 +4009,9 @@ video,
 
 #headerCommunityRoom .room-header-meta {
   font-size: 9px;
-  letter-spacing: 0.03em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #a1a1aa;
 }
 
 #headerCommunityRoom .cr-header-actions {
@@ -4003,7 +4053,8 @@ video,
 .room-pinned-kicker {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 9.5px;
-  letter-spacing: 0.08em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
   text-transform: uppercase;
   color: #f59e0b;
   margin-bottom: 2px;
