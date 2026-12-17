@@ -212,7 +212,7 @@ const neededIds = [
   'roomEmptyPanel', 'roomEmptyDesc', 'roomEmptyCtaBtn', 'roomLoadingPanel', 'roomErrorPanel',
   'roomErrorTitle', 'roomErrorDesc', 'roomHeaderTitle', 'roomHeaderMeta',
   'communityRoomComposer', 'roomClosedBar', 'roomReplyStrip', 'roomReplyPreviewName',
-  'roomReplyPreviewText', 'roomImgStrip', 'roomImgPreviewThumb', 'roomImgPreviewLabel',
+  'roomReplyPreviewText', 'roomImgStrip', 'roomImgPreviewThumb', 'roomImgPreviewLabel', 'roomImgCaptionInput',
   'roomAttachTray', 'roomAttachBtn', 'roomFileInput', 'roomCameraFileInput',
   'roomComposerInput', 'roomPostBtn', 'roomInfoMonogram', 'roomInfoName', 'roomInfoSub',
   'roomInfoDesc', 'roomMembersLabel', 'roomNotifOptions', 'roomRulesList', 'roomMemberList',
@@ -287,6 +287,12 @@ const sandbox = {
   URL: {
     createObjectURL: () => 'blob:https://kindid.in/test-blob-' + (blobRevoked.length + 1),
     revokeObjectURL: (u) => { blobRevoked.push(u); }
+  },
+  FileReader: function MockFileReader() {
+    this.onload = null;
+    this.readAsDataURL = (f) => {
+      if (this.onload) this.onload({ target: { result: 'data:image/jpeg;base64,/9j/TEST' } });
+    };
   },
   document: fakeDocument,
   fetch: async (url) => {
@@ -552,6 +558,59 @@ vm.runInNewContext(bootstrapCode + '\n' + escCode + '\n' + joinCode + '\n' + rea
   check('Composer sits flush at bottom without dock gap and uses single-line placeholder',
     elements.get('roomComposerInput').placeholder === 'Add a note...' &&
     js.includes("vp.style.paddingBottom = '0px';"));
+
+  // Test 9: Photo attachment captures & sends media_caption and resets input
+  mockResponses['GET /api/community/room/messages'] = () => ({
+    success: true,
+    community: { id: 'comm_cap', name: 'Photo Room', is_closed: false, members_count: 2, viewer_role: 'member', notification_mode: 'quiet', guidelines: [] },
+    entries: [], members: []
+  });
+  mockResponses['POST /api/community/room/attachments'] = () => ({
+    success: true,
+    attachment: { url: '/api/community/room/attachments/cra_cap123' }
+  });
+  mockResponses['POST /api/community/room/messages'] = (url, opts) => {
+    const b = JSON.parse(opts.body);
+    return {
+      success: true,
+      entry: {
+        id: 'crm_cap_1', community_id: 'comm_cap', author_id: 'u_meera', author_name: 'Meera',
+        author_handle: '@meera', author_initials: 'MM', text: b.content, media_url: b.media_url,
+        media_caption: b.media_caption, created_at: new Date().toISOString(), is_self: true
+      }
+    };
+  };
+  await sandbox.openCommunityRoom('comm_cap');
+  apiCalls.length = 0;
+  elements.get('roomFileInput').files = [{ size: 128, name: 'sunset.jpg', type: 'image/jpeg' }];
+  elements.get('roomFileInput').dispatch('change', { target: elements.get('roomFileInput') });
+  elements.get('roomImgCaptionInput').value = '35mm roof plate';
+  elements.get('roomPostBtn').click();
+  await new Promise((r) => setTimeout(r, 15));
+  const capPostCall = apiCalls.find((c) => c.method === 'POST' && c.url === '/api/community/room/messages');
+  check('Attached 35mm plate sends media_caption and resets caption input after post',
+    Boolean(capPostCall && capPostCall.body.media_caption === '35mm roof plate') &&
+    elements.get('roomImgCaptionInput').value === '' &&
+    !elements.get('roomImgStrip').classList.contains('visible'));
+
+  // Test 10: Opening Room by name merges persisted pendingQueue once communityId resolves
+  sandbox.state.activeCommunityId = '';
+  sandbox.state.activeCommunity = '';
+  sandbox.state.activeCommunityData = null;
+  localStore['kandid_room_queue_v1:u_meera:comm_named_99'] = JSON.stringify([
+    { localId: 'loc_named_1', randomId: 'rnd_named_1', communityId: 'comm_named_99', text: 'Hydrated offline note', createdAt: new Date().toISOString() }
+  ]);
+  mockResponses['GET /api/community/room/messages'] = () => ({
+    success: true,
+    community: { id: 'comm_named_99', name: 'Named Community', is_closed: false, members_count: 2, viewer_role: 'member', notification_mode: 'quiet', guidelines: [] },
+    entries: [], members: []
+  });
+  mockResponses['POST /api/community/room/messages'] = () => ({ _network: true, success: false });
+  onlineFlag = false;
+  await sandbox.openCommunityRoom('Named Community');
+  check('Opening room by community name merges persisted offline queue once communityId resolves',
+    elements.get('roomJournalColumn').children.some((c) => (c.innerHTML || '').includes('Hydrated offline note')));
+  onlineFlag = true;
 
   console.log('\nChecks:', passed + failed, '| Passed:', passed, '| Failed:', failed);
   process.exit(failed > 0 ? 1 : 0);

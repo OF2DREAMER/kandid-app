@@ -364,6 +364,99 @@ class TestCommunityOwnerStudioBackend(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(cls_res.get("success"))
 
+    def test_05_security_idor_restore_transfer_and_detail_privacy(self):
+        # Create fresh space for security/contract regressions
+        code, crt = self._req("/api/community/create", method="POST", token=TOKEN_OWNER, body={
+            "name": "Field Journal Lab",
+            "type": "Local Club",
+            "city": "Koramangala",
+            "visibility": "public",
+        })
+        self.assertEqual(code, 201)
+        cid = crt["community"]["id"]
+
+        # Member joins
+        code, _ = self._req("/api/community/join", method="POST", token=TOKEN_MEMBER, body={"community_id": cid})
+        self.assertEqual(code, 200)
+
+        # GET /api/community/detail must not leak global user directory
+        code, det = self._req(f"/api/community/detail?id={cid}", token=TOKEN_MEMBER)
+        self.assertEqual(code, 200)
+        self.assertEqual(det.get("people"), [])
+
+        # GET /api/community/manage works cleanly with UTC cutoff (no SQLite datetime('now') syntax)
+        code, mgmt = self._req(f"/api/community/manage?community_id={cid}", token=TOKEN_OWNER)
+        self.assertEqual(code, 200)
+        self.assertIn("recent_moments_count", mgmt["community"])
+
+        # Report validation rejects missing target_id for user/moment
+        code, rep_bad = self._req("/api/community/report", method="POST", token=TOKEN_MEMBER, body={
+            "community_id": cid,
+            "target_type": "user",
+            "target_id": "u_missing_nobody",
+            "reason": "Spam",
+        })
+        self.assertEqual(code, 404)
+
+        # Member posts a captioned room note
+        code, att = self._req("/api/community/room/attachments", method="POST", token=TOKEN_MEMBER, body={
+            "community_id": cid,
+            "data": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        })
+        self.assertEqual(code, 201)
+        att_url = att["attachment"]["url"]
+        code, r_msg = self._req("/api/community/room/messages", method="POST", token=TOKEN_MEMBER, body={
+            "community_id": cid,
+            "content": "Morning coffee walk",
+            "media_url": att_url,
+            "media_caption": "Gate 2 morning light",
+        })
+        self.assertEqual(code, 201)
+        self.assertEqual(r_msg["entry"].get("media_caption"), "Gate 2 morning light")
+        msg_id = r_msg["entry"]["id"]
+
+        # Create report inside cid
+        code, rep_ok = self._req("/api/community/report", method="POST", token=TOKEN_OWNER, body={
+            "community_id": cid,
+            "target_type": "room_message",
+            "target_id": msg_id,
+            "reason": "Noise",
+        })
+        self.assertEqual(code, 201)
+        rep_id = rep_ok["report_id"]
+
+        # Name-based moderation/reports and moderation/audit normalize to actual_cid
+        code, rep_by_name = self._req("/api/community/moderation/reports?community_id=Field%20Journal%20Lab", token=TOKEN_OWNER)
+        self.assertEqual(code, 200)
+        self.assertEqual(rep_by_name.get("community_id"), cid)
+        self.assertTrue(any(r["id"] == rep_id for r in rep_by_name.get("reports", [])))
+
+        # Cross-community report_id IDOR on /moderation/action must be blocked with 403 REPORT_NOT_IN_COMMUNITY
+        code, idor_rep = self._req("/api/community/moderation/action", method="POST", token=TOKEN_OTHER_OWNER, body={
+            "community_id": "comm_st_other",
+            "report_id": rep_id,
+            "action": "dismiss",
+        })
+        self.assertEqual(code, 403)
+        self.assertEqual(idor_rep.get("code"), "REPORT_NOT_IN_COMMUNITY")
+
+        # Restore must reject arbitrary user with no prior removal or suspension
+        code, rest_arb = self._req("/api/community/members/restore", method="POST", token=TOKEN_OWNER, body={
+            "community_id": cid,
+            "target_user_id": "u_st_noncreator",
+        })
+        self.assertEqual(code, 400)
+        self.assertEqual(rest_arb.get("code"), "TARGET_NOT_REMOVED_OR_SUSPENDED")
+
+        # Transfer ownership accepts @handle cleanly
+        code, xfer = self._req("/api/community/transfer-ownership", method="POST", token=TOKEN_OWNER, body={
+            "community_id": cid,
+            "new_owner_user_id": "@st_member",
+            "confirmation": "TRANSFER",
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(xfer["new_owner"]["handle"], "st_member")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

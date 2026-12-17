@@ -2776,10 +2776,13 @@
                       <button class="strip-close" type="button" aria-label="Cancel reply" onclick="clearCommunityRoomReply()">×</button>
                   </div>
 
-                  <div class="composer-strip" id="roomImgStrip">
+                  <div class="composer-strip composer-strip-img" id="roomImgStrip">
                       <div class="img-preview">
                           <img class="img-preview-thumb" id="roomImgPreviewThumb" src="" alt="Attached frame" />
-                          <span class="cr-mono" style="font-size: 11px; color: #a1a1aa;" id="roomImgPreviewLabel">35MM FRAME READY</span>
+                          <div class="img-preview-meta">
+                              <span class="cr-mono" style="font-size: 10px; color: #a1a1aa;" id="roomImgPreviewLabel">35MM FRAME READY</span>
+                              <input id="roomImgCaptionInput" type="text" class="room-img-caption-input" maxlength="160" placeholder="Optional frame caption..." aria-label="Optional frame caption" />
+                          </div>
                       </div>
                       <button class="strip-close" type="button" aria-label="Remove attachment" onclick="clearCommunityRoomAttachedImg()">×</button>
                   </div>
@@ -3226,6 +3229,7 @@
             <button type="button" class="community-tab-btn active" id="campusTabBtnMoments" role="tab" aria-selected="true" aria-controls="campusPanelMoments" onclick="selectCampusTab('moments')">MOMENTS</button>
             <button type="button" class="community-tab-btn" id="campusTabBtnPulse" role="tab" aria-selected="false" aria-controls="campusPanelPulse" onclick="selectCampusTab('pulse')">LIVE PULSE</button>
             <button type="button" class="community-tab-btn" id="campusTabBtnMemories" role="tab" aria-selected="false" aria-controls="campusPanelMemories" onclick="selectCampusTab('memories')">COLLECTIVE MEMORY</button>
+            <div class="hub-tab-line" id="campusHubTabLine"></div>
         </div>
 
         <!-- 3. Tab Panels Stage -->
@@ -3243,8 +3247,9 @@
                     </div>
                 </div>
                 <!-- Subtle Calm Non-Member Notice (only when populated moments exist) -->
-                <div id="campusNonMemberNotice" class="campus-connection-strip text-center" style="display: none;">
-                    <p class="text-xs font-medium text-zinc-300">Join this community to share moments.</p>
+                <div id="campusNonMemberNotice" class="campus-connection-strip flex items-center justify-between gap-3" style="display: none;">
+                    <p class="text-xs font-medium text-zinc-300 text-left">Join this community to share moments.</p>
+                    <button type="button" id="campusNonMemberJoinInlineBtn" onclick="toggleJoinCommunity()" class="hairline-btn amber shrink-0" style="height:30px;">[ + JOIN ]</button>
                 </div>
                 <div class="space-y-4" id="campusPageMomentsContainer"></div>
             </div>
@@ -3577,24 +3582,34 @@
     </div>
 
     <!-- 10. CAMPUS OPTIONS MENU MODAL -->
-    <div id="campusOptionsMenuModal" class="fixed inset-0 z-[150] bg-black/75 backdrop-blur-md flex items-end" style="display:none;">
-        <div class="w-full rounded-t-[30px] bg-[#0d0d0f] border-t border-white/[.08] p-5 pb-8 space-y-2 animate-in slide-in-from-bottom duration-200">
-            <div class="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-4"></div>
-            <h3 class="text-sm font-bold text-white mb-2" id="campusOptionsModalHeading">Community Options</h3>
-            <button onclick="closeCampusOptions(); openCreateCommunityModal();" class="w-full text-left py-2.5 text-xs text-amber-400 hover:text-amber-300 font-bold font-mono-tag cursor-pointer border-b border-zinc-900 flex items-center justify-between">
+    <div id="campusOptionsMenuModal" class="absolute inset-0 z-[150] bg-black/80 backdrop-blur-md flex items-end" style="display:none;" onclick="if(event.target === this) closeCampusOptions()">
+        <div class="w-full bg-[#09090b] border-t border-white/15 p-5 pb-7 space-y-2 animate-in slide-in-from-bottom duration-200">
+            <div class="flex items-start justify-between gap-3 pb-2 border-b border-white/10">
+                <div class="min-w-0">
+                    <h3 class="text-sm font-semibold text-white truncate" id="campusOptionsModalHeading">Community Options</h3>
+                    <p class="font-mono-tag text-[10px] text-zinc-500 mt-0.5 truncate" id="campusOptionsModalMeta">COMMUNITY HUB</p>
+                </div>
+                <button type="button" onclick="closeCampusOptions()" class="hairline-btn shrink-0" style="height:26px;">CLOSE</button>
+            </div>
+            <div id="campusOptionsAboutBox" class="p-2.5 bg-black border border-white/10 text-xs text-zinc-300 leading-relaxed" style="display:none;"></div>
+            <button type="button" id="campusOptionsMembershipBtn" onclick="closeCampusOptions(); toggleJoinCommunity();" class="w-full text-left py-2.5 text-xs text-amber-400 hover:text-amber-300 font-semibold font-mono-tag cursor-pointer border-b border-white/10 flex items-center justify-between" style="display:none;">
+                <span id="campusOptionsMembershipLabel">[ + JOIN COMMUNITY ]</span>
+                <span>→</span>
+            </button>
+            <button type="button" onclick="closeCampusOptions(); openCreateCommunityModal();" class="w-full text-left py-2.5 text-xs text-amber-400 hover:text-amber-300 font-bold font-mono-tag cursor-pointer border-b border-white/10 flex items-center justify-between">
                 <span>+ CREATE COMMUNITY</span>
                 <span>›</span>
             </button>
-            <button onclick="closeCampusOptions(); selectSubTab('campus');" class="w-full text-left py-2.5 text-xs text-zinc-300 hover:text-white cursor-pointer border-b border-zinc-900">Switch Community</button>
-            <button onclick="showToast('Community verified with authentic local proximity.'); closeCampusOptions();" class="w-full text-left py-2.5 text-xs text-zinc-300 hover:text-white cursor-pointer border-b border-zinc-900">About This Community</button>
-            <button onclick="closeCampusOptions()" class="w-full py-3 mt-2 rounded-2xl bg-zinc-900 text-xs font-bold text-white cursor-pointer hover:bg-zinc-800">Cancel</button>
+            <button type="button" onclick="closeCampusOptions(); selectSubTab('campus');" class="w-full text-left py-2.5 text-xs text-zinc-300 hover:text-white cursor-pointer border-b border-white/10">Switch Community</button>
+            <button type="button" onclick="toggleCampusOptionsAbout()" class="w-full text-left py-2.5 text-xs text-zinc-300 hover:text-white cursor-pointer border-b border-white/10">About This Community</button>
+            <button type="button" onclick="closeCampusOptions()" class="w-full py-2.5 mt-2 border border-white/10 bg-black text-xs font-mono-tag uppercase tracking-wider text-zinc-300 cursor-pointer hover:bg-zinc-900">Close</button>
         </div>
     </div>
 
     <!-- ===================================================================
          SCREEN 01 — CREATE COMMUNITY STUDIO ("New Community")
          =================================================================== -->
-    <div id="createCommunityModal" class="fixed inset-0 z-[160] studio-overlay" style="display:none;" role="dialog" aria-modal="true" aria-label="Create Community">
+    <div id="createCommunityModal" class="absolute inset-0 z-[160] studio-overlay" style="display:none;" role="dialog" aria-modal="true" aria-label="Create Community">
         <div class="studio-shell">
             <header class="studio-top-bar">
                 <button type="button" class="cr-hit-btn" onclick="closeCreateCommunityModal()" aria-label="Back">
@@ -3684,7 +3699,7 @@
     </div>
 
     <!-- Phase 18: Professional Creator Activation Modal -->
-    <div id="creatorOnboardingModal" class="fixed inset-0 bg-black/85 apple-blur z-[170] flex items-center justify-center p-4" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="creatorOnboardingTitle">
+    <div id="creatorOnboardingModal" class="absolute inset-0 bg-black/85 apple-blur z-[170] flex items-center justify-center p-4" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="creatorOnboardingTitle">
         <div class="bg-zinc-950 border border-white/10 rounded-3xl w-full max-w-sm overflow-hidden shadow-2xl p-6 space-y-5 text-left">
             <div class="flex items-center justify-between">
                 <span class="text-[9px] font-mono-tag text-amber-400 uppercase tracking-widest font-extrabold bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">KINDID PROFESSIONAL</span>
@@ -3731,7 +3746,7 @@
     </div>
 
     <!-- Phase 18: Creator Dashboard Modal (Settings -> Community & Creation) -->
-    <div id="creatorDashboardModal" class="fixed inset-0 bg-black/90 apple-blur z-[170] flex items-center justify-center p-4" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="creatorDashboardTitle">
+    <div id="creatorDashboardModal" class="absolute inset-0 bg-black/90 apple-blur z-[170] flex items-center justify-center p-4" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="creatorDashboardTitle">
         <div class="bg-[#09090b] border border-white/10 rounded-3xl w-full max-w-md max-h-[90vh] overflow-y-auto shadow-2xl p-6 space-y-5 text-left custom-scrollbar">
             <!-- Header -->
             <div class="flex items-center justify-between border-b border-zinc-900 pb-3">
@@ -3781,19 +3796,26 @@
     <!-- ===================================================================
          SCREEN 04 — STEWARDSHIP CONSOLE ("Stewardship Console")
          =================================================================== -->
-    <div id="creatorOperationsModal" class="fixed inset-0 z-[160] studio-overlay" style="display:none;" role="dialog" aria-modal="true" aria-label="Stewardship Console">
+    <div id="creatorOperationsModal" class="absolute inset-0 z-[160] studio-overlay" style="display:none;" role="dialog" aria-modal="true" aria-label="Stewardship Console">
         <div class="studio-shell">
             <header class="studio-top-bar">
                 <button type="button" class="cr-hit-btn" onclick="closeCreatorOperationsModal()" aria-label="Back to Hub">
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
                 </button>
                 <span class="studio-top-title" id="opsModalTitle">Stewardship Console</span>
-                <button type="button" class="hairline-btn" onclick="closeCreatorOperationsModal(); openCreateCommunityModal();">+ NEW</button>
+                <button type="button" class="hairline-btn shrink-0" style="white-space:nowrap;" onclick="closeCreatorOperationsModal(); openCreateCommunityModal();">+ NEW</button>
             </header>
 
             <div class="studio-scroll">
                 <div class="studio-console-inner">
                     <span id="opsModalSubhead" class="sr-only">STEWARDSHIP CONSOLE</span>
+
+                    <div id="opsSwitchSpaceBar" style="display:none; margin-bottom:14px;">
+                        <button type="button" id="opsSwitchSpaceToggleBtn" class="hairline-btn" style="width:100%; justify-content:space-between; padding:0 10px; height:32px;" onclick="toggleOpsManagedSpacesList()">
+                            <span>MANAGED SPACES</span>
+                            <span id="opsSwitchSpaceCountLabel" style="color:#a1a1aa;">SWITCH</span>
+                        </button>
+                    </div>
 
                     <!-- Managed Spaces Strip -->
                     <div class="studio-console-section" id="opsAllCommunitiesSection">
@@ -3979,7 +4001,7 @@
     <!-- ===================================================================
          COMMUNITY SAFETY & REPORT MODAL (PHASE 9: REPORTING LAYER)
          =================================================================== -->
-    <div id="communityReportModal" class="fixed inset-0 bg-black/85 apple-blur z-[180] flex items-end justify-center pb-6" style="display:none;">
+    <div id="communityReportModal" class="absolute inset-0 bg-black/85 apple-blur z-[180] flex items-end justify-center pb-6" style="display:none;">
         <div class="w-full max-w-sm bg-zinc-950 border border-zinc-800 rounded-3xl p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto no-scroll text-left">
             <div class="flex justify-between items-center border-b border-zinc-900 pb-3">
                 <div class="space-y-0.5">
@@ -5596,7 +5618,7 @@
     </div>
 
     <!-- PUBLISH COLLECTIVE MEMORY MODAL (Curator/Owner Chapter Publishing — Analog Field-Journal) -->
-    <div id="publishCollectiveMemoryModal" class="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-4" style="display:none;">
+    <div id="publishCollectiveMemoryModal" class="absolute inset-0 z-[9990] bg-black/80 backdrop-blur-md flex items-center justify-center p-4" style="display:none;">
         <div class="w-full max-w-sm bg-[#09090b] border border-white/18 p-5 space-y-4 shadow-2xl text-zinc-200 max-h-[90vh] flex flex-col">
             <div class="flex items-start justify-between pb-3 border-b border-white/10 shrink-0">
                 <div>
@@ -5705,6 +5727,11 @@
         <button class="lightbox-close" type="button" onclick="closeCommunityRoomLightbox()">CLOSE ×</button>
         <img id="roomLightboxImg" src="" alt="Full contact plate" />
         <div class="lightbox-meta cr-mono" id="roomLightboxMeta"></div>
+    </div>
+
+    <!-- STUDIO / HUB CONFIRMATION MODAL (Hairline Action Confirm) -->
+    <div id="studioConfirmModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm Action" style="display:none; z-index:9998;" onclick="if(event.target === this) resolveStudioConfirm(false)">
+        <div class="modal-card" id="studioConfirmCard"></div>
     </div>
 
     <!-- COMMUNITY ROOM MODERATION MODAL (DELETE / REPORT / BLOCK) -->

@@ -171,6 +171,31 @@ body {
   opacity: 1;
 }
 
+#appContainer.is-community-surface .toast-banner {
+  top: auto;
+  bottom: 74px;
+  left: 50%;
+  right: auto;
+  margin-left: 0;
+  margin-right: 0;
+  transform: translateX(-50%) translateY(8px);
+  background: #111113;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 0;
+  padding: 7px 14px;
+  font-size: 11px;
+  font-weight: 400;
+  color: #f4f4f5;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.72);
+}
+
+#appContainer.is-community-surface .toast-banner.show {
+  transform: translateX(-50%) translateY(0);
+  opacity: 1;
+}
+
 .modal-fullscreen {
   position: absolute;
   inset: 0;
@@ -471,8 +496,9 @@ body {
 }
 
 #screen-campus-page .community-tab-bar {
-  display: flex;
-  align-items: stretch;
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   background: #000000;
   padding: 0;
   border-radius: 0;
@@ -481,8 +507,19 @@ body {
   gap: 0;
 }
 
+#screen-campus-page .hub-tab-line {
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  width: calc(100% / 3);
+  height: 1.5px;
+  background-color: #f4f4f5;
+  pointer-events: none;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 #screen-campus-page .community-tab-btn {
-  flex: 1 1 0%;
+  width: 100%;
   min-width: 0;
   height: 42px;
   min-height: 42px;
@@ -500,7 +537,7 @@ body {
   border-bottom: 1.5px solid transparent;
   margin-bottom: -1px;
   cursor: pointer;
-  transition: color 0.15s ease, border-color 0.15s ease;
+  transition: color 0.15s ease;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -538,7 +575,7 @@ body {
   background: transparent;
   color: #f4f4f5;
   box-shadow: none;
-  border-bottom-color: #f4f4f5;
+  border-bottom-color: transparent;
 }
 
 #screen-campus-page .community-tab-panel {
@@ -2603,19 +2640,48 @@ video,
   text-overflow: ellipsis;
 }
 
+#communityRoomComposer .composer-strip-img {
+  align-items: flex-start;
+  padding: 9px 14px;
+}
+
 #communityRoomComposer .img-preview {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   min-width: 0;
   flex: 1;
 }
 
 #communityRoomComposer .img-preview-thumb {
-  width: 40px;
-  height: 28px;
+  width: 44px;
+  height: 32px;
   object-fit: cover;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  flex-shrink: 0;
+}
+
+#communityRoomComposer .img-preview-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#communityRoomComposer .room-img-caption-input {
+  width: 100%;
+  background: #000000;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  padding: 5px 8px;
+  font-size: 12px;
+  color: #f4f4f5;
+  outline: none;
+  border-radius: 0;
+}
+
+#communityRoomComposer .room-img-caption-input:focus {
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 #communityRoomComposer .strip-close {
@@ -2949,7 +3015,7 @@ video,
 
 /* Full-Bleed Contact-Sheet Lightbox, Calm Modal & Minimal Toast */
 #communityRoomLightbox {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 10005;
   background-color: rgba(0, 0, 0, 0.96);
@@ -2995,8 +3061,9 @@ video,
   text-align: center;
 }
 
-#communityRoomModal {
-  position: fixed;
+#communityRoomModal,
+#studioConfirmModal {
+  position: absolute;
   inset: 0;
   z-index: 10010;
   background-color: rgba(0, 0, 0, 0.74);
@@ -3007,11 +3074,13 @@ video,
   padding: 20px;
 }
 
-#communityRoomModal.open {
+#communityRoomModal.open,
+#studioConfirmModal.open {
   display: flex;
 }
 
-#communityRoomModal .modal-card {
+#communityRoomModal .modal-card,
+#studioConfirmModal .modal-card {
   width: 100%;
   max-width: 340px;
   background-color: #09090a;
@@ -3019,14 +3088,16 @@ video,
   padding: 18px;
 }
 
-#communityRoomModal .modal-title {
+#communityRoomModal .modal-title,
+#studioConfirmModal .modal-title {
   font-size: 15.5px;
   font-weight: 600;
   color: #f4f4f5;
   margin-bottom: 6px;
 }
 
-#communityRoomModal .modal-desc {
+#communityRoomModal .modal-desc,
+#studioConfirmModal .modal-desc {
   font-size: 13px;
   line-height: 1.5;
   color: #a1a1aa;
@@ -3056,13 +3127,15 @@ video,
   color: #f4f4f5;
 }
 
-#communityRoomModal .modal-actions {
+#communityRoomModal .modal-actions,
+#studioConfirmModal .modal-actions {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
 
-#communityRoomModal .modal-btn {
+#communityRoomModal .modal-btn,
+#studioConfirmModal .modal-btn {
   height: 38px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
@@ -3072,23 +3145,26 @@ video,
   cursor: pointer;
 }
 
-#communityRoomModal .modal-btn.cancel {
+#communityRoomModal .modal-btn.cancel,
+#studioConfirmModal .modal-btn.cancel {
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: #f4f4f5;
 }
 
-#communityRoomModal .modal-btn.confirm-danger {
+#communityRoomModal .modal-btn.confirm-danger,
+#studioConfirmModal .modal-btn.confirm-danger {
   background-color: #ef4444;
   color: #ffffff;
 }
 
-#communityRoomModal .modal-btn.confirm-amber {
+#communityRoomModal .modal-btn.confirm-amber,
+#studioConfirmModal .modal-btn.confirm-amber {
   background-color: #f59e0b;
   color: #000000;
 }
 
 #communityRoomToast {
-  position: fixed;
+  position: absolute;
   bottom: 72px;
   left: 50%;
   transform: translateX(-50%) translateY(8px);
@@ -3184,20 +3260,20 @@ video,
 
 /* Studio Fullscreen Overlay Shell (Create Community & Stewardship Console) */
 .studio-overlay {
-  background-color: #050506;
+  background-color: rgba(5, 5, 6, 0.96);
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
   overflow: hidden;
 }
 
 .studio-shell {
   width: 100%;
-  max-width: 520px;
+  max-width: 100%;
   height: 100%;
   background-color: #000000;
-  border-left: 1px solid rgba(255, 255, 255, 0.08);
-  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  border-left: none;
+  border-right: none;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -3405,9 +3481,9 @@ video,
 
 .rule-editor-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 9px 10px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
 
@@ -3421,16 +3497,23 @@ video,
   color: #71717a;
   width: 18px;
   flex-shrink: 0;
+  padding-top: 2px;
 }
 
-.rule-editor-row input {
+.rule-editor-row input,
+.rule-editor-row textarea {
   flex: 1;
   min-width: 0;
   font-size: 13px;
+  line-height: 1.4;
   color: #e4e4e7;
   background: transparent;
   border: none;
   outline: none;
+  resize: none;
+  overflow: hidden;
+  padding: 0;
+  font-family: inherit;
 }
 
 .rule-del {
@@ -3712,15 +3795,15 @@ video,
 }
 
 .hub-owner-badge-monogram {
-  width: 26px;
-  height: 26px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  width: 32px;
+  height: 32px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
   background-color: #111113;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
   letter-spacing: -0.02em;
   color: #f4f4f5;
@@ -3754,11 +3837,26 @@ video,
   height: 30px;
   padding: 0 11px;
   font-size: 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-#screen-campus-page.is-owner-hub #campusPageJoinBtn,
-#screen-campus-page.is-owner-hub #campusHubFooterMeta {
+#screen-campus-page #campusPageJoinBtn,
+#screen-campus-page #campusHubFooterMeta,
+#screen-campus-page #campusPagePeopleSection {
   display: none !important;
+}
+
+.area-chip-del {
+  color: #71717a;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.area-chip-del:hover {
+  color: #ef4444;
 }
 
 .doorway-report-flag {

@@ -13130,10 +13130,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 """, (comm_id, comm_id))
 
             pulse_posts = [dict(r) for r in cursor.fetchall()]
+            pulse_reactions_by_post = _batch_load_moment_reactions(cursor, [p.get("id") for p in pulse_posts])
             for p in pulse_posts:
                 _strip_private_location(p)
-                cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
-                p["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
+                p["realmojis"] = pulse_reactions_by_post.get(p["id"], {})
                 p["timeAgo"] = format_time_ago(p.get("created_at", ""))
                 loc = p.get("location_city") or p.get("campus") or "Quad"
                 aname = loc.replace("Near ", "").strip() or "Quad"
@@ -13254,13 +13254,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 pending_join_requests = cursor.fetchone()[0]
 
                 # Fetch recent moments count (last 7 days, non-removed)
+                cutoff_7d = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
                 cursor.execute("""
                     SELECT COUNT(*) FROM posts
                     WHERE (primary_community_id = ? OR context_community_id = ? OR campus = ?)
-                      AND moderation_status != 'removed'
+                      AND (moderation_status IS NULL OR moderation_status != 'removed')
                       AND is_private = 0
-                      AND created_at >= datetime('now', '-7 days')
-                """, (actual_cid, actual_cid, cd.get("name", "")))
+                      AND created_at >= ?
+                """, (actual_cid, actual_cid, cd.get("name", ""), cutoff_7d))
                 recent_moments = cursor.fetchone()[0]
 
                 rules_list = _get_community_room_guidelines(cd)
@@ -13461,8 +13462,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
+            cursor.execute("SELECT id, name FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
+            c_norm_rep = cursor.fetchone()
+            actual_cid = c_norm_rep["id"] if c_norm_rep else comm_id
+            comm_norm_name = (c_norm_rep["name"] if c_norm_rep else comm_id) or actual_cid
+
             # Server-authoritative role check
-            role = get_user_community_role(comm_id, user["id"], cursor)
+            role = get_user_community_role(actual_cid, user["id"], cursor)
             if role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
                 conn.close()
                 return self.send_json(403, {"error": "Forbidden: Only community owners, admins, and moderators can access moderation reports."})
@@ -13474,7 +13480,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     LEFT JOIN users u ON r.reporter_id = u.id
                     WHERE r.community_id = ? AND LOWER(r.status) = ?
                     ORDER BY r.created_at DESC
-                """, (comm_id, status_filter))
+                """, (actual_cid, status_filter))
             else:
                 cursor.execute("""
                     SELECT r.*, u.handle as reporter_handle, u.name as reporter_name 
@@ -13482,7 +13488,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     LEFT JOIN users u ON r.reporter_id = u.id
                     WHERE r.community_id = ?
                     ORDER BY r.created_at DESC
-                """, (comm_id,))
+                """, (actual_cid,))
 
             reports = [dict(r) for r in cursor.fetchall()]
             for rep in reports:
@@ -13498,7 +13504,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         LEFT JOIN users u ON m.user_id = u.id
                         WHERE m.id = ? AND m.community_id = ?
                         LIMIT 1
-                    """, (t_id, comm_id))
+                    """, (t_id, actual_cid))
                     mrow = cursor.fetchone()
                     if mrow:
                         md = dict(mrow)
@@ -13514,7 +13520,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         FROM posts
                         WHERE id = ? AND (primary_community_id = ? OR context_community_id = ? OR LOWER(campus) = LOWER(?))
                         LIMIT 1
-                    """, (t_id, comm_id, comm_id, comm_id))
+                    """, (t_id, actual_cid, actual_cid, comm_norm_name))
                     prow = cursor.fetchone()
                     if prow:
                         pd = dict(prow)
@@ -13533,7 +13539,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             return self.send_json(200, {
                 "success": True,
-                "community_id": comm_id,
+                "community_id": actual_cid,
                 "reports_count": len(reports),
                 "reports": reports
             })
@@ -13550,7 +13556,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            role = get_user_community_role(comm_id, user["id"], cursor)
+            cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
+            c_norm_aud = cursor.fetchone()
+            actual_cid = c_norm_aud["id"] if c_norm_aud else comm_id
+
+            role = get_user_community_role(actual_cid, user["id"], cursor)
             if role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
                 conn.close()
                 return self.send_json(403, {"error": "Forbidden: Only community owners, admins, and moderators can view moderation audit trail."})
@@ -13561,11 +13571,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 LEFT JOIN users u ON a.moderator_id = u.id
                 WHERE a.community_id = ?
                 ORDER BY a.created_at DESC LIMIT 50
-            """, (comm_id,))
+            """, (actual_cid,))
             logs = [dict(r) for r in cursor.fetchall()]
             conn.close()
 
-            return self.send_json(200, {"success": True, "community_id": comm_id, "audit_log": logs})
+            return self.send_json(200, {"success": True, "community_id": actual_cid, "audit_log": logs})
 
         if path == "/api/community/members":
             user = get_current_user(self.headers)
@@ -13965,10 +13975,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 )
                 featured_moment_ids = {r[0] for r in cursor.fetchall() if r[0]}
 
+            detail_reactions_by_post = _batch_load_moment_reactions(cursor, [p.get("id") for p in pulse_posts])
             for p in pulse_posts:
                 _strip_private_location(p)
-                cursor.execute("SELECT emoji, COUNT(*) as cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (p["id"],))
-                p["realmojis"] = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
+                p["realmojis"] = detail_reactions_by_post.get(p["id"], {})
                 p["timeAgo"] = format_time_ago(p.get("created_at", ""))
                 loc = p.get("location_city") or p.get("campus") or "Quad"
                 p["area"] = loc.replace("Near ", "").strip() or "Quad"
@@ -14041,25 +14051,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             cursor.execute("SELECT * FROM collective_memories WHERE campus = ? OR community_name = ? OR community_id = ? ORDER BY created_at DESC LIMIT 12", (target_campus, comm_name, comm_id))
             mem_rows = cursor.fetchall()
             collective_memories = [dict(r) for r in mem_rows]
-            # 7. People Around Campus (No follower counts)
-            cursor.execute("""
-                SELECT id, name, handle, avatar_url, avatar_letter, campus FROM users
-                WHERE (campus = ? OR campus = 'North City University' OR role != 'banned')
-                LIMIT 6
-            """, (target_campus,))
-            user_rows = [dict(r) for r in cursor.fetchall()]
+            # 7. People Around Campus (Privacy-safe: global user directory disabled for Prototype parity)
             people = []
-            curr_uid = user["id"] if user else ""
-            for u in user_rows:
-                status_conn = "Connected" if u["id"] != curr_uid else "You"
-                people.append({
-                    "id": u["id"],
-                    "name": u["name"],
-                    "handle": u["handle"],
-                    "avatar_url": u["avatar_url"],
-                    "avatar_letter": u.get("avatar_letter") or u["name"][:2].upper(),
-                    "connection_status": status_conn
-                })
 
             # 8. Your Campus Personal Archive Stats
             user_id = user["id"] if user else ""
@@ -18477,7 +18470,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            # Validate target exists
+            # Validate community & target exist
+            cursor.execute("SELECT id, name FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
+            comm_norm_row = cursor.fetchone()
+            if comm_norm_row:
+                comm_id = comm_norm_row["id"]
+                comm_norm_name = comm_norm_row["name"] or comm_id
+            else:
+                comm_norm_name = comm_id
+
             if target_type == "community":
                 cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ?", (target_id, target_id.lower()))
                 crow = cursor.fetchone()
@@ -18485,6 +18486,32 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(404, {"error": "Community not found"})
                 target_id = crow[0]
+                if not comm_norm_row:
+                    comm_id = target_id
+            elif target_type == "moment":
+                if not comm_norm_row:
+                    conn.close()
+                    return self.send_json(404, {"error": "Community not found"})
+                cursor.execute(
+                    """
+                    SELECT id FROM posts
+                    WHERE id = ?
+                      AND (primary_community_id = ? OR context_community_id = ? OR LOWER(campus) = LOWER(?))
+                    LIMIT 1
+                    """,
+                    (target_id, comm_id, comm_id, comm_norm_name),
+                )
+                if not cursor.fetchone():
+                    conn.close()
+                    return self.send_json(404, {"error": "Moment not found in this community"})
+            elif target_type == "user":
+                if not comm_norm_row:
+                    conn.close()
+                    return self.send_json(404, {"error": "Community not found"})
+                cursor.execute("SELECT id FROM users WHERE id = ? LIMIT 1", (target_id,))
+                if not cursor.fetchone():
+                    conn.close()
+                    return self.send_json(404, {"error": "Target user not found"})
             elif target_type == "room_message":
                 code_status, err_payload, comm, _role, _closed = _resolve_community_room_access(cursor, comm_id, user)
                 if err_payload:
@@ -18859,9 +18886,30 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(404, {"error": "Target user not eligible for restoration", "success": False})
 
-            cursor.execute("DELETE FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
-            cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
+            cursor.execute("SELECT 1 FROM community_suspensions WHERE community_id = ? AND user_id = ? LIMIT 1", (actual_cid, target_user_id))
+            has_susp = bool(cursor.fetchone())
+            cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ? LIMIT 1", (actual_cid, target_user_id))
             cm_row = cursor.fetchone()
+            has_non_active_cm = bool(cm_row and (cm_row["status"] or "").lower() in ("suspended", "removed"))
+            cursor.execute(
+                """
+                SELECT 1 FROM moderation_audit_log
+                WHERE community_id = ? AND target_type = 'user' AND target_id = ?
+                  AND action IN ('remove_member', 'suspend')
+                LIMIT 1
+                """,
+                (actual_cid, target_user_id),
+            )
+            has_prior_removal = bool(cursor.fetchone())
+            if not (has_susp or has_non_active_cm or has_prior_removal):
+                conn.close()
+                return self.send_json(400, {
+                    "error": "Target user has no prior removal or suspension in this community.",
+                    "code": "TARGET_NOT_REMOVED_OR_SUSPENDED",
+                    "success": False,
+                })
+
+            cursor.execute("DELETE FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
             if cm_row:
                 restored_role = cm_row["role"] if (cm_row["role"] in ("member", "moderator", "admin", "owner", "creator")) else "member"
                 cursor.execute(
@@ -19365,26 +19413,31 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(403, {"error": "Forbidden: Only the community owner can transfer ownership.", "code": "OWNER_REQUIRED", "success": False})
 
-            if new_owner_id == user["id"]:
-                conn.close()
-                return self.send_json(400, {"error": "You are already the owner of this community.", "code": "CANNOT_TRANSFER_TO_SELF", "success": False})
-
-            # Target user eligibility checks
-            cursor.execute("SELECT id, handle, account_status, role FROM users WHERE id = ?", (new_owner_id,))
+            # Target user eligibility checks (accept user id or @handle)
+            clean_target_handle = new_owner_id.lstrip("@")
+            cursor.execute(
+                "SELECT id, handle, account_status, role FROM users WHERE id = ? OR LOWER(handle) = LOWER(?) LIMIT 1",
+                (new_owner_id, clean_target_handle),
+            )
             target_u = cursor.fetchone()
             if not target_u or target_u["account_status"] != "active" or target_u["role"] == "banned":
                 conn.close()
                 return self.send_json(400, {"error": "Target user does not exist or has an inactive/banned account.", "code": "TARGET_USER_INELIGIBLE", "success": False})
 
+            resolved_new_owner_id = target_u["id"]
+            if resolved_new_owner_id == user["id"]:
+                conn.close()
+                return self.send_json(400, {"error": "You are already the owner of this community.", "code": "CANNOT_TRANSFER_TO_SELF", "success": False})
+
             # Target user must be an active member of this community
-            cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (actual_cid, new_owner_id))
+            cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (actual_cid, resolved_new_owner_id))
             target_mem = cursor.fetchone()
             if not target_mem or target_mem["status"] != "active":
                 conn.close()
                 return self.send_json(400, {"error": "Target user must be an active member of this community before receiving ownership.", "code": "TARGET_NOT_ACTIVE_MEMBER", "success": False})
 
             # Target user must not be suspended in this community
-            cursor.execute("SELECT 1 FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, new_owner_id))
+            cursor.execute("SELECT 1 FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, resolved_new_owner_id))
             if cursor.fetchone():
                 conn.close()
                 return self.send_json(400, {"error": "Target user is currently suspended in this community.", "code": "TARGET_USER_SUSPENDED", "success": False})
@@ -19489,25 +19542,46 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            # If report_id provided, look up community_id and target if missing
+            # If report_id provided, look up community_id and enforce community ownership matching
             if report_id:
                 cursor.execute("SELECT * FROM community_reports WHERE id = ?", (report_id,))
                 rep = cursor.fetchone()
-                if rep:
-                    rep_dict = dict(rep)
-                    if not comm_id:
-                        comm_id = rep_dict.get("community_id", "")
-                    if not target_type:
-                        target_type = rep_dict.get("target_type", "")
-                    if not target_id:
-                        target_id = rep_dict.get("target_id", "")
+                if not rep:
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Report not found", "code": "REPORT_NOT_FOUND"})
+                rep_dict = dict(rep)
+                rep_raw_cid = str(rep_dict.get("community_id") or "").strip()
+                cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (rep_raw_cid, rep_raw_cid.lower(), rep_raw_cid))
+                rep_c_row = cursor.fetchone()
+                rep_actual_cid = rep_c_row["id"] if rep_c_row else rep_raw_cid
+                if comm_id:
+                    cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
+                    req_c_row = cursor.fetchone()
+                    req_actual_cid = req_c_row["id"] if req_c_row else comm_id
+                    if req_actual_cid != rep_actual_cid:
+                        conn.close()
+                        return self.send_json(403, {
+                            "success": False,
+                            "error": "Forbidden: Report does not belong to this community.",
+                            "code": "REPORT_NOT_IN_COMMUNITY",
+                        })
+                comm_id = rep_actual_cid
+                if not target_type:
+                    target_type = (rep_dict.get("target_type") or "").strip().lower()
+                if not target_id:
+                    target_id = (rep_dict.get("target_id") or "").strip()
 
             if not comm_id:
                 conn.close()
                 return self.send_json(400, {"error": "community_id is required"})
 
+            cursor.execute("SELECT id, name FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
+            c_mod_row = cursor.fetchone()
+            actual_cid = c_mod_row["id"] if c_mod_row else comm_id
+            mod_comm_name = (c_mod_row["name"] if c_mod_row else comm_id) or actual_cid
+
             # Check moderation authority
-            role = get_user_community_role(comm_id, user["id"], cursor)
+            role = get_user_community_role(actual_cid, user["id"], cursor)
             is_authorized = (role in ("owner", "admin", "moderator")) or (user.get("role") == "admin")
 
             if not is_authorized:
@@ -19518,9 +19592,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             room_enqueued_att_ids = []
 
             def _remove_room_message_target(msg_target_id):
-                cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
-                c_res = cursor.fetchone()
-                resolved_cid = c_res["id"] if c_res else comm_id
+                resolved_cid = actual_cid
                 cursor.execute(
                     "SELECT id, attachment_id, media_url FROM community_room_messages WHERE id = ? AND community_id = ? LIMIT 1",
                     (msg_target_id, resolved_cid),
@@ -19566,15 +19638,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     cursor.execute("""
                         UPDATE community_reports
                         SET status = 'dismissed', action_taken = 'dismissed', reviewed_by = ?, reviewed_at = ?
-                        WHERE id = ?
-                    """, (user["id"], now_iso, report_id))
+                        WHERE id = ? AND community_id = ?
+                    """, (user["id"], now_iso, report_id, actual_cid))
             elif action == "review":
                 if report_id:
                     cursor.execute("""
                         UPDATE community_reports
                         SET status = 'reviewed', reviewed_by = ?, reviewed_at = ?
-                        WHERE id = ?
-                    """, (user["id"], now_iso, report_id))
+                        WHERE id = ? AND community_id = ?
+                    """, (user["id"], now_iso, report_id, actual_cid))
             elif action == "hide":
                 if target_type == "moment" and target_id:
                     # P2 fix: moderation actions on moments must only affect posts
@@ -19589,7 +19661,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             OR LOWER(campus) = LOWER(?)
                           )
                         LIMIT 1
-                    """, (target_id, comm_id, comm_id, comm_id))
+                    """, (target_id, actual_cid, actual_cid, mod_comm_name))
                     if not cursor.fetchone():
                         conn.close()
                         return self.send_json(403, {
@@ -19608,7 +19680,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
                         })
                 if report_id:
-                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'hidden', reviewed_by = ?, reviewed_at = ? WHERE id = ?", (user["id"], now_iso, report_id))
+                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'hidden', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND community_id = ?", (user["id"], now_iso, report_id, actual_cid))
             elif action == "remove":
                 if target_type == "moment" and target_id:
                     cursor.execute("""
@@ -19620,7 +19692,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             OR LOWER(campus) = LOWER(?)
                           )
                         LIMIT 1
-                    """, (target_id, comm_id, comm_id, comm_id))
+                    """, (target_id, actual_cid, actual_cid, mod_comm_name))
                     if not cursor.fetchone():
                         conn.close()
                         return self.send_json(403, {
@@ -19639,7 +19711,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
                         })
                 if report_id:
-                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ? WHERE id = ?", (user["id"], now_iso, report_id))
+                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND community_id = ?", (user["id"], now_iso, report_id, actual_cid))
             elif action == "suspend":
                 if target_type == "user" and target_id:
                     if target_id == user["id"]:
@@ -19649,7 +19721,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             "error": "You cannot suspend yourself.",
                             "code": "CANNOT_SUSPEND_SELF"
                         })
-                    cursor.execute("SELECT creator_id FROM communities WHERE id = ?", (comm_id,))
+                    cursor.execute("SELECT id FROM users WHERE id = ? LIMIT 1", (target_id,))
+                    if not cursor.fetchone():
+                        conn.close()
+                        return self.send_json(404, {
+                            "success": False,
+                            "error": "Target user not found.",
+                            "code": "TARGET_USER_NOT_FOUND",
+                        })
+                    cursor.execute("SELECT creator_id FROM communities WHERE id = ?", (actual_cid,))
                     _c_check = cursor.fetchone()
                     if _c_check and _c_check["creator_id"] == target_id:
                         conn.close()
@@ -19658,7 +19738,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             "error": "Community creator cannot be suspended.",
                             "code": "CANNOT_SUSPEND_OWNER"
                         })
-                    target_role = get_user_community_role(comm_id, target_id, cursor)
+                    target_role = get_user_community_role(actual_cid, target_id, cursor)
                     if target_role in ("owner", "admin"):
                         conn.close()
                         return self.send_json(400, {
@@ -19677,14 +19757,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         UPDATE community_members
                         SET status = 'suspended'
                         WHERE community_id = ? AND user_id = ?
-                    """, (comm_id, target_id))
+                    """, (actual_cid, target_id))
                     susp_id = "susp_" + secrets.token_hex(6)
+                    cursor.execute("DELETE FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, target_id))
                     cursor.execute("""
-                        INSERT OR REPLACE INTO community_suspensions (id, community_id, user_id, reason)
+                        INSERT INTO community_suspensions (id, community_id, user_id, reason)
                         VALUES (?, ?, ?, ?)
-                    """, (susp_id, comm_id, target_id, body.get("reason") or ""))
+                    """, (susp_id, actual_cid, target_id, body.get("reason") or ""))
                 if report_id:
-                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'suspended', reviewed_by = ?, reviewed_at = ? WHERE id = ?", (user["id"], now_iso, report_id))
+                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'suspended', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND community_id = ?", (user["id"], now_iso, report_id, actual_cid))
             elif action == "restore":
                 if target_type == "moment" and target_id:
                     cursor.execute("""
@@ -19696,7 +19777,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             OR LOWER(campus) = LOWER(?)
                           )
                         LIMIT 1
-                    """, (target_id, comm_id, comm_id, comm_id))
+                    """, (target_id, actual_cid, actual_cid, mod_comm_name))
                     if not cursor.fetchone():
                         conn.close()
                         return self.send_json(403, {
@@ -19710,19 +19791,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         UPDATE community_members
                         SET status = 'active'
                         WHERE community_id = ? AND user_id = ?
-                    """, (comm_id, target_id))
+                    """, (actual_cid, target_id))
                     cursor.execute("""
                         DELETE FROM community_suspensions
                         WHERE community_id = ? AND user_id = ?
-                    """, (comm_id, target_id))
+                    """, (actual_cid, target_id))
                 if report_id:
-                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'restored', reviewed_by = ?, reviewed_at = ? WHERE id = ?", (user["id"], now_iso, report_id))
+                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'restored', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND community_id = ?", (user["id"], now_iso, report_id, actual_cid))
 
             audit_id = "aud_" + secrets.token_hex(6)
             cursor.execute("""
                 INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (audit_id, comm_id, user["id"], target_type or "report", target_id or (report_id or ""), action, reason, f"Action: {action} applied by {user.get('handle', 'user')}"))
+            """, (audit_id, actual_cid, user["id"], target_type or "report", target_id or (report_id or ""), action, reason, f"Action: {action} applied by {user.get('handle', 'user')}"))
             
             conn.commit()
             conn.close()
