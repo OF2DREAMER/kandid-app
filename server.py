@@ -33,6 +33,7 @@ import errno
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 
 import unicodedata
 
@@ -802,6 +803,110 @@ def get_user_community_role(community_id, user_id, cursor):
             return role
         return "member"
     return None
+
+
+def _resolve_moment_capture_community(cursor, target_comm_key, user, is_perspective_capture):
+    """Resolve community eligibility, safety blocks, suspensions, mutes, and role in one SQL round trip."""
+    uid = user["id"]
+    key_lower = target_comm_key.lower()
+    cursor.execute(
+        """
+        SELECT c.*,
+               CASE
+                   WHEN c.creator_id IS NOT NULL AND c.creator_id != '' AND c.creator_id != ?
+                    AND EXISTS (
+                        SELECT 1 FROM blocks b
+                        WHERE (b.user_id = ? AND b.blocked_user_id = c.creator_id)
+                           OR (b.user_id = c.creator_id AND b.blocked_user_id = ?)
+                    )
+                   THEN 1 ELSE 0
+               END AS is_creator_blocked,
+               CASE
+                   WHEN EXISTS (
+                       SELECT 1 FROM community_suspensions cs
+                       WHERE cs.user_id = ?
+                         AND (cs.community_id = c.id OR LOWER(cs.community_id) = LOWER(c.name))
+                   )
+                   THEN 1 ELSE 0
+               END AS is_suspended,
+               CASE
+                   WHEN EXISTS (
+                       SELECT 1 FROM community_mutes cmute
+                       WHERE cmute.user_id = ?
+                         AND cmute.target_type = 'community'
+                         AND cmute.target_id = c.id
+                   )
+                   THEN 1 ELSE 0
+               END AS is_muted,
+               cm.status AS member_status,
+               cm.role AS member_role
+        FROM communities c
+        LEFT JOIN community_members cm
+          ON cm.community_id = c.id AND cm.user_id = ?
+        WHERE c.id = ? OR LOWER(c.name) = ? OR c.name = ?
+        ORDER BY CASE WHEN c.id = ? THEN 0 WHEN c.name = ? THEN 1 ELSE 2 END
+        LIMIT 1
+        """,
+        (uid, uid, uid, uid, uid, uid, target_comm_key, key_lower, target_comm_key, target_comm_key, target_comm_key),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None, (404, {
+            "success": False,
+            "error": "Target community not found.",
+            "code": "COMMUNITY_NOT_FOUND",
+        })
+
+    row_d = dict(row)
+    if int(row_d.get("is_creator_blocked") or 0):
+        return None, (403, {
+            "success": False,
+            "error": "Interaction restricted by safety controls.",
+            "code": "COMMUNITY_SAFETY_RESTRICTION",
+        })
+    if int(row_d.get("is_suspended") or 0):
+        return None, (403, {
+            "success": False,
+            "error": "You are suspended from participating in this community.",
+            "code": "COMMUNITY_SUSPENDED",
+        })
+    if int(row_d.get("is_muted") or 0):
+        return None, (403, {
+            "success": False,
+            "error": "Community is muted.",
+            "code": "COMMUNITY_MUTED",
+        })
+
+    mem_status = row_d.get("member_status")
+    if mem_status is not None and str(mem_status).strip().lower() != "active":
+        return None, (403, {
+            "success": False,
+            "error": "Your membership in this space is currently restricted.",
+            "code": "COMMUNITY_RESTRICTED",
+        })
+
+    if row_d.get("creator_id") and row_d["creator_id"] == uid:
+        user_role = "owner"
+    elif row_d.get("member_role") is not None:
+        norm_role = (row_d.get("member_role") or "member").strip().lower()
+        user_role = norm_role if norm_role in ("owner", "admin", "creator", "moderator", "member") else "member"
+    else:
+        user_role = None
+
+    is_public_comm = (row_d.get("visibility") != "private")
+    is_platform_admin = user.get("role") in ("admin", "founder")
+    if (
+        not is_platform_admin
+        and not (is_perspective_capture and is_public_comm)
+        and user_role not in ("owner", "admin", "creator", "moderator", "member")
+    ):
+        return None, (403, {
+            "success": False,
+            "error": "Active community membership required to contribute moments to this space.",
+            "code": "COMMUNITY_MEMBERSHIP_REQUIRED",
+        })
+
+    return row_d["id"], None
 
 
 DEFAULT_COMMUNITY_ROOM_GUIDELINES = [
@@ -4995,12 +5100,13 @@ def get_db():
     conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
-def award_xp(conn, user_id, amount, reason):
+def award_xp(conn, user_id, amount, reason, commit=True):
     cursor = conn.cursor()
     xp_id = "xp_" + secrets.token_hex(6)
     cursor.execute("INSERT INTO xp_history (id, user_id, amount, reason) VALUES (?, ?, ?, ?)", (xp_id, user_id, amount, reason))
-    cursor.execute("UPDATE users SET xp = xp + ? WHERE id = ?", (amount, user_id))
-    conn.commit()
+    cursor.execute("UPDATE users SET xp = COALESCE(xp, 0) + ? WHERE id = ?", (amount, user_id))
+    if commit:
+        conn.commit()
 
 def _ensure_column(cursor, is_pg, existing_cols, table, col, col_def, catch=Exception):
     """Add a missing column cleanly on PostgreSQL while preserving SQLite's original catch semantics."""
@@ -6472,7 +6578,7 @@ VIRAL_GRAPH_CLUSTER_COOLDOWN_SECONDS = 30           # Minimum cooldown between c
 VIRAL_GRAPH_NOTIFICATION_DEDUPE_SECONDS = 3600      # 1 hour notification dedupe window
 VIRAL_GRAPH_MAX_PERSPECTIVES_PER_CLUSTER_USER = 1   # Max 1 perspective post per user per cluster
 
-def record_viral_graph_event(conn, event_type: str, actor_user_id: str, target_user_id: str = "", moment_id: str = "", cluster_id: str = "", community_id: str = "", drop_id: str = "", invite_id: str = "", metadata_dict: dict = None):
+def record_viral_graph_event(conn, event_type: str, actor_user_id: str, target_user_id: str = "", moment_id: str = "", cluster_id: str = "", community_id: str = "", drop_id: str = "", invite_id: str = "", metadata_dict: dict = None, commit=True):
     try:
         cursor = conn.cursor()
         evt_id = f"vge_{uuid.uuid4().hex[:12]}"
@@ -6481,11 +6587,12 @@ def record_viral_graph_event(conn, event_type: str, actor_user_id: str, target_u
             INSERT INTO viral_graph_events (id, event_type, actor_user_id, target_user_id, moment_id, cluster_id, community_id, drop_id, invite_id, metadata_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (evt_id, event_type, actor_user_id, target_user_id, moment_id, cluster_id, community_id, drop_id, invite_id, meta_str, datetime.now().isoformat()))
-        conn.commit()
+        if commit:
+            conn.commit()
     except Exception as e:
         print(f"Error logging viral graph event: {e}")
 
-def send_calm_cluster_notification(conn, recipient_user_id: str, sender_handle: str, notif_type: str, cluster_id: str, moment_id: str = ""):
+def send_calm_cluster_notification(conn, recipient_user_id: str, sender_handle: str, notif_type: str, cluster_id: str, moment_id: str = "", commit=True):
     if not recipient_user_id:
         return
     try:
@@ -6512,7 +6619,8 @@ def send_calm_cluster_notification(conn, recipient_user_id: str, sender_handle: 
             INSERT INTO notifications (id, user_id, title, body, type, is_read, target_id, created_at)
             VALUES (?, ?, ?, ?, ?, 0, ?, ?)
         """, (notif_id, recipient_user_id, title, body, notif_type, cluster_id, now_iso))
-        conn.commit()
+        if commit:
+            conn.commit()
     except Exception as e:
         print(f"Error sending calm cluster notification: {e}")
 
@@ -21320,118 +21428,32 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             primary_comm = ""
             if target_comm_key:
-                conn_check = get_db()
-                cursor_check = conn_check.cursor()
-                cursor_check.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?",
-                                     (target_comm_key, target_comm_key.lower(), target_comm_key))
-                comm_row = cursor_check.fetchone()
-                if not comm_row:
-                    conn_check.close()
-                    return self.send_json(404, {
-                        "success": False,
-                        "error": "Target community not found.",
-                        "code": "COMMUNITY_NOT_FOUND"
-                    })
-                target_comm = dict(comm_row)
-
-                # 1. Safety Block Check between user and community creator
-                if target_comm.get("creator_id") and target_comm["creator_id"] != user["id"]:
-                    cursor_check.execute("SELECT 1 FROM blocks WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)",
-                                         (user["id"], target_comm["creator_id"], target_comm["creator_id"], user["id"]))
-                    if cursor_check.fetchone():
-                        conn_check.close()
-                        return self.send_json(403, {
-                            "success": False,
-                            "error": "Interaction restricted by safety controls.",
-                            "code": "COMMUNITY_SAFETY_RESTRICTION"
-                        })
-
-                # 2. Community Suspension & Mute Check
-                cursor_check.execute("SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ?",
-                                     (user["id"], target_comm["id"]))
-                if cursor_check.fetchone():
-                    conn_check.close()
-                    return self.send_json(403, {
-                        "success": False,
-                        "error": "You are suspended from participating in this community.",
-                        "code": "COMMUNITY_SUSPENDED"
-                    })
-
-                cursor_check.execute("SELECT 1 FROM community_mutes WHERE user_id = ? AND target_type = 'community' AND target_id = ?",
-                                     (user["id"], target_comm["id"]))
-                if cursor_check.fetchone():
-                    conn_check.close()
-                    return self.send_json(403, {
-                        "success": False,
-                        "error": "Community is muted.",
-                        "code": "COMMUNITY_MUTED"
-                    })
-
-                # 3. Community Membership Restriction Check
-                cursor_check.execute("SELECT status, role FROM community_members WHERE community_id = ? AND user_id = ?",
-                                     (target_comm["id"], user["id"]))
-                mem_row = cursor_check.fetchone()
-                if mem_row and mem_row["status"] != "active":
-                    conn_check.close()
-                    return self.send_json(403, {
-                        "success": False,
-                        "error": "Your membership in this space is currently restricted.",
-                        "code": "COMMUNITY_RESTRICTED"
-                    })
-
-                # 4. Authoritative Role & Membership Check
                 is_perspective_capture = bool((body.get("cluster_id") or "").strip())
-                is_public_comm = (target_comm.get("visibility") != "private")
-                user_role = get_user_community_role(target_comm["id"], user["id"], cursor_check)
-                is_platform_admin = user.get("role") in ("admin", "founder")
-
-                if not is_platform_admin and not (is_perspective_capture and is_public_comm) and user_role not in ("owner", "admin", "creator", "member"):
+                conn_check = get_db()
+                try:
+                    resolved_comm_id, comm_err = _resolve_moment_capture_community(
+                        conn_check.cursor(), target_comm_key, user, is_perspective_capture
+                    )
+                finally:
                     conn_check.close()
-                    return self.send_json(403, {
-                        "success": False,
-                        "error": "Active community membership required to contribute moments to this space.",
-                        "code": "COMMUNITY_MEMBERSHIP_REQUIRED"
-                    })
-
-
-                primary_comm = target_comm["id"]
-                conn_check.close()
+                if comm_err:
+                    return self.send_json(comm_err[0], comm_err[1])
+                primary_comm = resolved_comm_id
 
             caption = str(body.get("caption") or "").strip()
             circle = body.get("circle", "campus")
             region = body.get("region", "all")
             raw_main = body.get("mainImg") or body.get("main_img") or ""
             raw_pip = body.get("pipImg") or body.get("pip_img") or ""
-            
+
             if not raw_main or not raw_pip:
                 return self.send_json(400, {"success": False, "error": "Both primary and selfie camera images are required"})
 
-            main_img = save_base64_image(raw_main, "main")
-            pip_img = save_base64_image(raw_pip, "pip")
+            raw_audio = body.get("audioData") or body.get("audio_data") or ""
+            raw_motion = body.get("motionData") or body.get("motion_data") or ""
 
-            if not main_img or not pip_img:
-                return self.send_json(400, {"success": False, "error": "Invalid, corrupt, or unsupported image content"})
-            
-            # Strict Production Media Integrity Check (only if Cloudinary CDN is configured)
-            cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
-            if is_production_env() and cloudinary_is_setup:
-                if raw_main and not main_img:
-                    return self.send_json(502, {"success": False, "error": "Failed to upload main capture to cloud storage. Moment was not created."})
-                if raw_pip and not pip_img:
-                    return self.send_json(502, {"success": False, "error": "Failed to upload selfie capture to cloud storage. Moment was not created."})
-
-            # Privacy-safe IP Geolocation via Cloudflare edge headers
-            cf_city = (self.headers.get("CF-IPCity") or "").strip()
-            cf_region = (self.headers.get("CF-Region") or self.headers.get("CF-Region-Code") or "").strip()
-            xfwd = self.headers.get("X-Forwarded-For", "")
-            client_ip = xfwd.split(",")[0].strip() if xfwd else getattr(self, "client_address", [""])[0]
-
-            location_city = body.get("location_city") or body.get("locationCity") or cf_city or user.get("campus", "Central Campus")
-            region = body.get("region") or cf_region or ""
-            # Nearby coordinates are validated before anything is written. A
-            # malformed or out-of-range pair is rejected outright rather than
-            # stored and later trusted. Absent coordinates are allowed: the
-            # post simply stays out of distance-based Nearby.
+            # Fast pre-upload validation (coordinates, cluster_id format, dangerous media URLs)
+            # so invalid inputs fail before spending time on external media uploads.
             raw_location_coords = body.get("locationCoords")
             if raw_location_coords is None:
                 raw_location_coords = body.get("location_coords", "")
@@ -21445,6 +21467,82 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 )
             except nearby_geo.InvalidLocation:
                 return self.send_json(400, {"success": False, "error": "Invalid location coordinates"})
+
+            cluster_id = (body.get("cluster_id") or "").strip()
+            # B2-SEC-15 (final blocker): cluster_id is interpolated into an
+            # inline openMomentClusterModal(...) handler string client-side,
+            # so only a strict identifier format may ever be persisted.
+            if cluster_id and not re.match(r"^[A-Za-z0-9_-]+$", cluster_id):
+                return self.send_json(400, {"error": "Invalid cluster id", "success": False})
+
+            for _b16_raw in (raw_main, raw_pip):
+                _b16_s = str(_b16_raw or "").strip()
+                _b16_low = _b16_s.lower()
+                if not _b16_s:
+                    continue
+                if _b16_low.startswith("//"):
+                    return self.send_json(400, {"error": "Invalid media URL", "success": False})
+                if _b16_low.startswith(("javascript:", "vbscript:", "data:")) and not _b16_low.startswith("data:image/"):
+                    return self.send_json(400, {"error": "Invalid media URL", "success": False})
+            _b16_a = str(raw_audio or "").strip()
+            _b16_a_low = _b16_a.lower()
+            if _b16_a:
+                if _b16_a_low.startswith("//"):
+                    return self.send_json(400, {"error": "Invalid media URL", "success": False})
+                if _b16_a_low.startswith(("javascript:", "vbscript:", "data:")) and not _b16_a_low.startswith(("data:audio", "data:video/webm")):
+                    return self.send_json(400, {"error": "Invalid media URL", "success": False})
+
+            # Execute main/pip/audio/motion media persistence concurrently so
+            # Cloudinary uploads do not stall sequentially past client timeouts.
+            data_uri_count = sum(
+                1 for v in (raw_main, raw_pip, raw_audio, raw_motion)
+                if isinstance(v, str) and v.strip().startswith("data:")
+            )
+            if data_uri_count > 1:
+                workers = 2 + (1 if raw_audio else 0) + (1 if raw_motion else 0)
+                with ThreadPoolExecutor(max_workers=workers) as upload_pool:
+                    f_main = upload_pool.submit(save_base64_image, raw_main, "main")
+                    f_pip = upload_pool.submit(save_base64_image, raw_pip, "pip")
+                    f_audio = upload_pool.submit(save_base64_audio, raw_audio, "ambient") if raw_audio else None
+                    f_motion = upload_pool.submit(save_base64_video, raw_motion, "motion") if raw_motion else None
+                    main_img = f_main.result()
+                    pip_img = f_pip.result()
+                    audio_url = f_audio.result() if f_audio else ""
+                    motion_url = f_motion.result() if f_motion else ""
+            else:
+                main_img = save_base64_image(raw_main, "main")
+                pip_img = save_base64_image(raw_pip, "pip")
+                audio_url = save_base64_audio(raw_audio, "ambient") if raw_audio else ""
+                motion_url = save_base64_video(raw_motion, "motion") if raw_motion else ""
+
+            if not main_img or not pip_img:
+                return self.send_json(400, {"success": False, "error": "Invalid, corrupt, or unsupported image content"})
+
+            # Strict Production Media Integrity Check (only if Cloudinary CDN is configured)
+            cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
+            if is_production_env() and cloudinary_is_setup:
+                if raw_main and not main_img:
+                    return self.send_json(502, {"success": False, "error": "Failed to upload main capture to cloud storage. Moment was not created."})
+                if raw_pip and not pip_img:
+                    return self.send_json(502, {"success": False, "error": "Failed to upload selfie capture to cloud storage. Moment was not created."})
+                if raw_audio and not audio_url:
+                    return self.send_json(502, {"success": False, "error": "Failed to upload ambient audio to cloud storage. Moment was not created."})
+
+            try:
+                main_img = validate_post_media_url(main_img, "main_img")
+                pip_img = validate_post_media_url(pip_img, "pip_img")
+                audio_url = validate_post_media_url(audio_url, "audio_url")
+            except ValueError:
+                return self.send_json(400, {"error": "Invalid media URL", "success": False})
+
+            # Privacy-safe IP Geolocation via Cloudflare edge headers
+            cf_city = (self.headers.get("CF-IPCity") or "").strip()
+            cf_region = (self.headers.get("CF-Region") or self.headers.get("CF-Region-Code") or "").strip()
+            xfwd = self.headers.get("X-Forwarded-For", "")
+            client_ip = xfwd.split(",")[0].strip() if xfwd else getattr(self, "client_address", [""])[0]
+
+            location_city = body.get("location_city") or body.get("locationCity") or cf_city or user.get("campus", "Central Campus")
+            region = body.get("region") or cf_region or ""
             location_coords = ""
             location_lat = None
             location_lon = None
@@ -21458,12 +21556,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
             shutter = body.get("shutter", "1/250s")
             event_id = body.get("event_id", "")
             context_loc = body.get("context_location") or body.get("locationCity") or ""
-            cluster_id = (body.get("cluster_id") or "").strip()
-            # B2-SEC-15 (final blocker): cluster_id is interpolated into an
-            # inline openMomentClusterModal(...) handler string client-side,
-            # so only a strict identifier format may ever be persisted.
-            if cluster_id and not re.match(r"^[A-Za-z0-9_-]+$", cluster_id):
-                return self.send_json(400, {"error": "Invalid cluster id", "success": False})
 
             # A capture has exactly one authoritative destination. Never persist a
             # client-supplied second community context: legacy context IDs grant
@@ -21471,68 +21563,47 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # community the user did not select or join.
             context_comm = ""
 
-            raw_audio = body.get("audioData") or body.get("audio_data") or ""
-            audio_url = save_base64_audio(raw_audio, "ambient") if raw_audio else ""
-            if is_production_env() and cloudinary_is_setup and raw_audio and not audio_url:
-                return self.send_json(502, {"success": False, "error": "Failed to upload ambient audio to cloud storage. Moment was not created."})
-
-            # B2-SEC-16: validate persisted media URLs BEFORE the post row
-            # is written. save_base64_image() passes http(s):// and /uploads/
-            # strings through verbatim, so a hostile request could otherwise
-            # persist arbitrary markup into posts.main_img / posts.pip_img.
-            # Dangerous raw schemes (javascript:, vbscript:, and data: types
-            # other than data:image/...) are rejected outright instead of
-            # being silently discarded into an empty-but-successful capture;
-            # the normal base64 capture flow (data:image/...) is preserved.
-            for _b16_raw in (raw_main, raw_pip):
-                _b16_s = str(_b16_raw or "").strip()
-                _b16_low = _b16_s.lower()
-                if not _b16_s:
-                    continue
-                if _b16_low.startswith("//"):
-                    # Scheme-relative URLs are never legitimate media input.
-                    return self.send_json(400, {"error": "Invalid media URL", "success": False})
-                if _b16_low.startswith(("javascript:", "vbscript:", "data:")) and not _b16_low.startswith("data:image/"):
-                    return self.send_json(400, {"error": "Invalid media URL", "success": False})
-            for _b16_raw_audio in (raw_audio,):
-                # B2-SEC-15: same raw-scheme guard for ambient audio.
-                # save_base64_audio() silently discards hostile values into an
-                # empty-but-successful capture, so they are rejected outright;
-                # legitimate data:audio / data:video/webm capture is preserved.
-                _b16_a = str(_b16_raw_audio or "").strip()
-                _b16_a_low = _b16_a.lower()
-                if not _b16_a:
-                    continue
-                if _b16_a_low.startswith("//"):
-                    return self.send_json(400, {"error": "Invalid media URL", "success": False})
-                if _b16_a_low.startswith(("javascript:", "vbscript:", "data:")) and not _b16_a_low.startswith(("data:audio", "data:video/webm")):
-                    return self.send_json(400, {"error": "Invalid media URL", "success": False})
-            try:
-                main_img = validate_post_media_url(main_img, "main_img")
-                pip_img = validate_post_media_url(pip_img, "pip_img")
-                # B2-SEC-15: audio_url flows into an inline playFeedAudio(...)
-                # handler string client-side, so it gets the same treatment.
-                audio_url = validate_post_media_url(audio_url, "audio_url")
-            except ValueError:
-                return self.send_json(400, {"error": "Invalid media URL", "success": False})
-
             post_id = "post_" + secrets.token_hex(6)
             conn = get_db()
-            if user and user.get("id"):
-                try:
-                    conn.execute("""
-                        UPDATE users 
-                        SET last_ip = ?, 
-                            last_city = CASE WHEN ? != '' THEN ? ELSE last_city END, 
-                            last_region = CASE WHEN ? != '' THEN ? ELSE last_region END 
-                        WHERE id = ?
-                    """, (client_ip, cf_city, cf_city, cf_region, cf_region, user["id"]))
-                except Exception:
-                    pass
+            is_pg_write = _is_postgres_connection(conn)
+            needs_geo_telemetry = (
+                user and user.get("id") and (
+                    (client_ip and client_ip != (user.get("last_ip") or ""))
+                    or (cf_city and cf_city != (user.get("last_city") or ""))
+                    or (cf_region and cf_region != (user.get("last_region") or ""))
+                )
+            )
+            if needs_geo_telemetry:
+                geo_sql = (
+                    "UPDATE users SET last_ip = ?, "
+                    "last_city = CASE WHEN ? != '' THEN ? ELSE last_city END, "
+                    "last_region = CASE WHEN ? != '' THEN ? ELSE last_region END "
+                    "WHERE id = ?"
+                )
+                geo_params = (client_ip, cf_city, cf_city, cf_region, cf_region, user["id"])
+                if is_pg_write:
+                    try:
+                        conn.execute("SAVEPOINT upd_last_ip")
+                        conn.execute(geo_sql, geo_params)
+                        conn.execute("RELEASE SAVEPOINT upd_last_ip")
+                    except Exception:
+                        try:
+                            conn.execute("ROLLBACK TO SAVEPOINT upd_last_ip")
+                            conn.execute("RELEASE SAVEPOINT upd_last_ip")
+                        except Exception:
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                else:
+                    try:
+                        conn.execute(geo_sql, geo_params)
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
             audio_duration = body.get("audioDuration") or body.get("audio_duration") or "3.0s"
-            
-            raw_motion = body.get("motionData") or body.get("motion_data") or ""
-            motion_url = save_base64_video(raw_motion, "motion") if raw_motion else ""
             
             # B2-SEC-15: resolve the cluster BEFORE the post row is written.
             # A well-formed but unknown/stale id degrades to '' (the post is
@@ -21608,35 +21679,50 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     """, (clsm_id, cluster_id, user["id"], post_id, datetime.now().isoformat()))
 
                     # Record PERSPECTIVE_ADDED
-                    record_viral_graph_event(conn, "PERSPECTIVE_ADDED", user["id"], moment_id=post_id, cluster_id=cluster_id, community_id=target_cluster.get("community_id", ""), drop_id=target_cluster.get("drop_id", ""))
+                    record_viral_graph_event(conn, "PERSPECTIVE_ADDED", user["id"], moment_id=post_id, cluster_id=cluster_id, community_id=target_cluster.get("community_id", ""), drop_id=target_cluster.get("drop_id", ""), commit=False)
 
                     # Calm notifications to other participants in this cluster
                     cursor_cls.execute("SELECT DISTINCT user_id FROM moment_cluster_members WHERE cluster_id = ? AND user_id != ?", (cluster_id, user["id"]))
                     for p_row in cursor_cls.fetchall():
-                        send_calm_cluster_notification(conn, p_row[0], user.get("handle", "Someone"), "cluster_perspective", cluster_id, post_id)
+                        send_calm_cluster_notification(conn, p_row[0], user.get("handle", "Someone"), "cluster_perspective", cluster_id, post_id, commit=False)
 
             # Progress Updates
             today = datetime.now(timezone.utc).strftime('%Y-%m-%d')
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
+            is_daily_mission = bool(body.get("is_daily_mission", False))
+            daily_flag = 1 if is_daily_mission else 0
+            cursor.execute("SELECT moment_captured, daily_mission FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
             quest = cursor.fetchone()
-            
-            is_daily_mission = body.get("is_daily_mission", False)
-            
+
             if not quest:
-                cursor.execute("INSERT INTO quest_progress (user_id, quest_date, moment_captured, daily_mission) VALUES (?, ?, ?, ?)", 
-                               (user["id"], today, 1, 1 if is_daily_mission else 0))
-                award_xp(conn, user["id"], 50, "Kindid Moment captured")
-                if is_daily_mission:
-                    award_xp(conn, user["id"], 100, "Daily Mission completed")
-            else:
-                if quest["moment_captured"] == 0:
-                    cursor.execute("UPDATE quest_progress SET moment_captured = 1 WHERE user_id = ? AND quest_date = ?", (user["id"], today))
-                    award_xp(conn, user["id"], 50, "Kindid Moment captured")
-                if is_daily_mission and quest["daily_mission"] == 0:
-                    cursor.execute("UPDATE quest_progress SET daily_mission = 1 WHERE user_id = ? AND quest_date = ?", (user["id"], today))
-                    award_xp(conn, user["id"], 100, "Daily Mission completed")
-            
+                cursor.execute(
+                    "INSERT INTO quest_progress (user_id, quest_date, moment_captured, daily_mission) VALUES (?, ?, 1, ?) ON CONFLICT (user_id, quest_date) DO NOTHING",
+                    (user["id"], today, daily_flag),
+                )
+                if cursor.rowcount == 1:
+                    award_xp(conn, user["id"], 50, "Kindid Moment captured", commit=False)
+                    if is_daily_mission:
+                        award_xp(conn, user["id"], 100, "Daily Mission completed", commit=False)
+                else:
+                    cursor.execute("SELECT moment_captured, daily_mission FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
+                    quest = cursor.fetchone()
+
+            if quest:
+                if (quest["moment_captured"] or 0) == 0:
+                    cursor.execute(
+                        "UPDATE quest_progress SET moment_captured = 1 WHERE user_id = ? AND quest_date = ? AND moment_captured = 0",
+                        (user["id"], today),
+                    )
+                    if cursor.rowcount == 1:
+                        award_xp(conn, user["id"], 50, "Kindid Moment captured", commit=False)
+                if is_daily_mission and (quest["daily_mission"] or 0) == 0:
+                    cursor.execute(
+                        "UPDATE quest_progress SET daily_mission = 1 WHERE user_id = ? AND quest_date = ? AND daily_mission = 0",
+                        (user["id"], today),
+                    )
+                    if cursor.rowcount == 1:
+                        award_xp(conn, user["id"], 100, "Daily Mission completed", commit=False)
+
             conn.commit()
 
             cursor.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
