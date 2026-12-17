@@ -488,8 +488,9 @@ body {
   border-radius: 0;
   background: #111113;
   border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #71717a;
+  color: #a1a1aa;
   font-size: 10px;
+  letter-spacing: 0.06em;
   cursor: not-allowed;
 }
 
@@ -632,10 +633,11 @@ body {
 }
 
 #screen-campus-page .hub-pulse-heading {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 13px;
   line-height: 1.55;
   color: #e4e4e7;
-  font-weight: 400;
+  font-weight: 500;
 }
 
 #screen-campus-page .hub-kicker-row {
@@ -2108,6 +2110,7 @@ video,
   border-bottom: 1px solid rgba(245, 158, 11, 0.42);
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
+  font-weight: 600;
   color: #f59e0b;
   flex-shrink: 0;
 }
@@ -2119,6 +2122,7 @@ video,
 #screen-community-room .offline-retry {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
+  font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: #f4f4f5;
@@ -2271,6 +2275,7 @@ video,
 
 #screen-community-room .entry-prose {
   flex: 1;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 14.5px;
   line-height: 1.58;
   color: #e4e4e7;
@@ -2324,7 +2329,7 @@ video,
 
 #screen-community-room .entry-quote-text {
   font-size: 12.5px;
-  color: #71717a;
+  color: #a1a1aa;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2371,9 +2376,10 @@ video,
 #screen-community-room .contact-plate-error {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
+  font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
 }
 
 #screen-community-room .contact-plate-strip {
@@ -2384,9 +2390,10 @@ video,
   padding: 6px 2px 2px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 9.5px;
+  font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
 }
 
 #screen-community-room .contact-plate-cap {
@@ -2459,6 +2466,7 @@ video,
   padding: 0 11px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
+  font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: #a1a1aa;
@@ -2493,6 +2501,7 @@ video,
   backdrop-filter: blur(10px);
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
+  font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: #f4f4f5;
@@ -2752,7 +2761,8 @@ video,
   border: 1px solid rgba(255, 255, 255, 0.12);
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.05em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: #f4f4f5;
   cursor: pointer;
@@ -2852,9 +2862,10 @@ video,
   text-align: center;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  letter-spacing: 0.06em;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: #71717a;
+  color: #a1a1aa;
   background-color: #09090a;
 }
 
@@ -2981,7 +2992,8 @@ video,
 #screen-community-room-info .rules-list .idx {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  color: #71717a;
+  font-weight: 600;
+  color: #a1a1aa;
 }
 
 #screen-community-room-info .member-list {
@@ -3073,6 +3085,7 @@ video,
   right: 14px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
+  font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: #a1a1aa;
@@ -3178,8 +3191,8 @@ video,
   height: 38px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
   cursor: pointer;
 }
@@ -3702,9 +3715,10 @@ video,
   padding: 9px 12px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.07em;
+  font-weight: 700;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: #a1a1aa;
+  color: #d4d4d8;
   cursor: pointer;
   list-style: none;
 }
@@ -3730,7 +3744,8 @@ video,
 .studio-empty-mono {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
-  color: #71717a;
+  font-weight: 500;
+  color: #a1a1aa;
 }
 
 .roster-row {
@@ -3913,7 +3928,8 @@ video,
   gap: 5px;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 9.5px;
-  letter-spacing: 0.06em;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
   color: #f59e0b;
 }
@@ -3943,6 +3959,7 @@ video,
   background-color: #000000;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
+  font-weight: 600;
   color: #e4e4e7;
   display: inline-flex;
   align-items: center;
@@ -4084,7 +4101,8 @@ video,
   background-color: rgba(245, 158, 11, 0.06);
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.06em;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   color: #f59e0b;
   flex-shrink: 0;
 }
@@ -4099,8 +4117,9 @@ video,
   text-align: center;
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10.5px;
-  letter-spacing: 0.06em;
-  color: #71717a;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  color: #a1a1aa;
 }
 
 #communityRoomComposer.is-paused .composer-strip,
@@ -4120,6 +4139,7 @@ video,
 #screen-community-room .steward-tag {
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 9px;
+  font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: #f59e0b;
@@ -4138,6 +4158,12 @@ video,
   background-color: rgba(245, 158, 11, 0.05);
   font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
-  letter-spacing: 0.06em;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   color: #f59e0b;
+}
+
+#publishCollectiveMemoryModal h3 {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-weight: 700;
 }
