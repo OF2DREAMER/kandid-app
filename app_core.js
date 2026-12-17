@@ -9705,13 +9705,54 @@ function handleNativeFileCapture(event) {
   }
 
   var reader = new FileReader();
-  reader.onload = function(e) {
+  reader.onload = async function(e) {
     var dataUrl = e.target.result;
     stopHardwareCameraStreams();
 
+    // Bound large gallery uploads to feed dimensions (1080x1440) when Canvas/Image are available.
+    if (typeof Image === 'function' && typeof document !== 'undefined' && typeof document.createElement === 'function' && typeof dataUrl === 'string' && dataUrl.indexOf('data:image/') === 0) {
+      try {
+        dataUrl = await new Promise(function(resolve) {
+          var img = new Image();
+          img.onload = async function() {
+            try {
+              var natW = img.naturalWidth || img.width || 0;
+              var natH = img.naturalHeight || img.height || 0;
+              if (natW <= 0 || natH <= 0) { resolve(e.target.result); return; }
+              var size = (typeof kandidBoundCaptureSize === 'function')
+                ? kandidBoundCaptureSize(natW, natH, 1080, 1440)
+                : { width: natW, height: natH };
+              var canvas = document.createElement('canvas');
+              var ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+              if (!ctx) { resolve(e.target.result); return; }
+              canvas.width = size.width;
+              canvas.height = size.height;
+              ctx.drawImage(img, 0, 0, size.width, size.height);
+              var resized = (typeof kandidSerializeCanvasJpeg === 'function')
+                ? await kandidSerializeCanvasJpeg(canvas, 0.88)
+                : canvas.toDataURL('image/jpeg', 0.88);
+              resolve(resized || e.target.result);
+            } catch (err) {
+              resolve(e.target.result);
+            }
+          };
+          img.onerror = function() { resolve(e.target.result); };
+          img.src = e.target.result;
+        });
+      } catch (err) {}
+    }
+
+    var avatarCandidate = (state.currentUser && typeof state.currentUser.avatar_url === 'string') ? state.currentUser.avatar_url.trim() : '';
+    var isAllowedAvatarPip = Boolean(
+      avatarCandidate && (
+        (avatarCandidate.indexOf('/uploads/') === 0 && avatarCandidate.indexOf('..') === -1) ||
+        /^https:\/\/(?:[a-z0-9-]+\.)*res\.cloudinary\.com\//i.test(avatarCandidate)
+      )
+    );
+
     state.capturedMomentData = {
       mainImg: dataUrl,
-      pipImg: (state.currentUser && state.currentUser.avatar_url) ? state.currentUser.avatar_url : dataUrl,
+      pipImg: isAllowedAvatarPip ? avatarCandidate : dataUrl,
       audioData: '',
       iso: 'ISO 200',
       aperture: 'f/1.8',
@@ -10052,7 +10093,7 @@ async function setupReviewContextUI() {
     return;
   }
 
-  var targetCommId = (state.cameraContext && state.cameraContext.communityId) || state.activeCommunityId || '';
+  var targetCommId = (state.cameraContext && state.cameraContext.communityId) || (reviewCtx && reviewCtx.communityId) || state.activeCommunityId || '';
   state.reviewJoinedCommunities = [];
   state.reviewDestinationMode = 'personal';
   state.activeCommunityId = '';
@@ -10319,6 +10360,11 @@ async function publishCapturedMoment() {
   var caption = captionInput ? captionInput.value.trim() : '';
 
   var origText = pubBtn ? pubBtn.innerHTML : '';
+  if (pubBtn) {
+    pubBtn.disabled = true;
+    pubBtn.innerHTML = '<span class="inline-block animate-pulse">🚀</span> PUBLISHING...';
+    pubBtn.classList.add('opacity-70', 'cursor-not-allowed');
+  }
   var data = null;
   var payload;
   var isPerspective = false;
@@ -10404,16 +10450,12 @@ async function publishCapturedMoment() {
       };
     }
 
-    if (pubBtn) {
-      pubBtn.disabled = true;
-      pubBtn.innerHTML = '<span class="inline-block animate-pulse">🚀</span> PUBLISHING...';
-      pubBtn.classList.add('opacity-70', 'cursor-not-allowed');
-    }
-
     var hasFreshFix = (typeof _getFreshPublishGeoFix === 'function')
       ? Boolean(_getFreshPublishGeoFix())
       : Boolean(state.currentGeoCoords);
-    if (!hasFreshFix) {
+    // Community posts are scoped to their destination and excluded from Nearby, so
+    // skip the up-to-8.5s blocking geolocation wait when no fix is already cached.
+    if (!hasFreshFix && !payload.primary_community_id) {
       // Wait for any active camera-open GPS request (or run one bounded attempt)
       // so a capture made straight after opening the camera still carries a fix.
       // A denial or timeout is safe: the moment publishes normally without
@@ -10422,13 +10464,14 @@ async function publishCapturedMoment() {
     }
     Object.assign(payload, _publishGeoFields());
     geoUnavailable = !payload.locationCoords;
-    if (geoUnavailable) {
+    if (geoUnavailable && !payload.primary_community_id) {
       console.warn('[KandidGeo] Publishing moment without Nearby coordinates (status=' + String(state.currentGeoStatus || 'unavailable') + ')');
     }
 
     data = await apiRequest('/api/moments/capture', {
       method: 'POST',
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      _timeout: 45000
     });
   } finally {
     state._publishMomentInFlight = false;
@@ -10472,24 +10515,29 @@ async function publishCapturedMoment() {
       closeMomentReview();
     }
 
-    // Refresh feeds and profile if session remains unchanged
-    if (
-      (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === mutEpoch) &&
-      (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === mutToken)
-    ) {
-      await loadFeedMoments('foryou');
-      if (
-        (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === mutEpoch) &&
-        (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === mutToken)
-      ) {
-        await loadCampusScreen();
+    // Refresh feeds and profile concurrently if session remains unchanged
+    var isPublishSessionValid = function() {
+      return (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === mutEpoch) &&
+        (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === mutToken);
+    };
+    if (isPublishSessionValid()) {
+      var refreshTasks = [];
+      if (typeof loadFeedMoments === 'function') {
+        refreshTasks.push(Promise.resolve().then(function() {
+          return isPublishSessionValid() ? loadFeedMoments('foryou') : undefined;
+        }).catch(function() {}));
       }
-      if (
-        (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === mutEpoch) &&
-        (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === mutToken)
-      ) {
-        await loadYouScreen();
+      if (typeof loadCampusScreen === 'function') {
+        refreshTasks.push(Promise.resolve().then(function() {
+          return isPublishSessionValid() ? loadCampusScreen() : undefined;
+        }).catch(function() {}));
       }
+      if (typeof loadYouScreen === 'function') {
+        refreshTasks.push(Promise.resolve().then(function() {
+          return isPublishSessionValid() ? loadYouScreen() : undefined;
+        }).catch(function() {}));
+      }
+      await Promise.all(refreshTasks);
     }
   } else {
     if (window.KandidObservability) {
