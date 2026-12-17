@@ -283,6 +283,35 @@ class TestCommunityPublishSQLAndParallelUploads(unittest.TestCase):
         self.assertEqual(len(qp_rows), 1)
         self.assertEqual(qp_rows[0]["moment_captured"], 1)
 
+    def test_04_defer_helper_commits_batches_without_breaking_standalone_calls(self):
+        class _SpyConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self.commits = 0
+
+            def cursor(self):
+                return self._inner.cursor()
+
+            def commit(self):
+                self.commits += 1
+                self._inner.commit()
+
+            def close(self):
+                self._inner.close()
+
+        conn = server.get_db()
+        spy = _SpyConn(conn)
+        try:
+            with server._defer_helper_commits(spy):
+                server.award_xp(spy, "u_owner", 10, "Batched 1")
+                server.award_xp(spy, "u_owner", 15, "Batched 2")
+                self.assertEqual(spy.commits, 0, "award_xp must defer commit inside _defer_helper_commits")
+            # Outside context manager (and even after cleanup), standalone commit works
+            server.award_xp(spy, "u_owner", 5, "Standalone")
+            self.assertEqual(spy.commits, 1)
+        finally:
+            conn.close()
+
 
 def _local_pg_available():
     try:

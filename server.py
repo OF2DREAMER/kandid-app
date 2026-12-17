@@ -33,6 +33,7 @@ import errno
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 import unicodedata
@@ -5100,11 +5101,32 @@ def get_db():
     conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
-def award_xp(conn, user_id, amount, reason, commit=True):
+_DEFER_HELPER_COMMIT_TLS = threading.local()
+
+@contextmanager
+def _defer_helper_commits(conn):
+    deferred = getattr(_DEFER_HELPER_COMMIT_TLS, "conn_ids", None)
+    if deferred is None:
+        deferred = set()
+        _DEFER_HELPER_COMMIT_TLS.conn_ids = deferred
+    cid = id(conn)
+    already = cid in deferred
+    if not already:
+        deferred.add(cid)
+    try:
+        yield
+    finally:
+        if not already:
+            deferred.discard(cid)
+
+def award_xp(conn, user_id, amount, reason, commit=None):
     cursor = conn.cursor()
     xp_id = "xp_" + secrets.token_hex(6)
     cursor.execute("INSERT INTO xp_history (id, user_id, amount, reason) VALUES (?, ?, ?, ?)", (xp_id, user_id, amount, reason))
     cursor.execute("UPDATE users SET xp = COALESCE(xp, 0) + ? WHERE id = ?", (amount, user_id))
+    if commit is None:
+        deferred = getattr(_DEFER_HELPER_COMMIT_TLS, "conn_ids", None)
+        commit = not (deferred and id(conn) in deferred)
     if commit:
         conn.commit()
 
@@ -21694,34 +21716,35 @@ class KandidHandler(SimpleHTTPRequestHandler):
             cursor.execute("SELECT moment_captured, daily_mission FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
             quest = cursor.fetchone()
 
-            if not quest:
-                cursor.execute(
-                    "INSERT INTO quest_progress (user_id, quest_date, moment_captured, daily_mission) VALUES (?, ?, 1, ?) ON CONFLICT (user_id, quest_date) DO NOTHING",
-                    (user["id"], today, daily_flag),
-                )
-                if cursor.rowcount == 1:
-                    award_xp(conn, user["id"], 50, "Kindid Moment captured", commit=False)
-                    if is_daily_mission:
-                        award_xp(conn, user["id"], 100, "Daily Mission completed", commit=False)
-                else:
-                    cursor.execute("SELECT moment_captured, daily_mission FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
-                    quest = cursor.fetchone()
+            with _defer_helper_commits(conn):
+                if not quest:
+                    cursor.execute(
+                        "INSERT INTO quest_progress (user_id, quest_date, moment_captured, daily_mission) VALUES (?, ?, 1, ?) ON CONFLICT (user_id, quest_date) DO NOTHING",
+                        (user["id"], today, daily_flag),
+                    )
+                    if cursor.rowcount == 1:
+                        award_xp(conn, user["id"], 50, "Kindid Moment captured")
+                        if is_daily_mission:
+                            award_xp(conn, user["id"], 100, "Daily Mission completed")
+                    else:
+                        cursor.execute("SELECT moment_captured, daily_mission FROM quest_progress WHERE user_id = ? AND quest_date = ?", (user["id"], today))
+                        quest = cursor.fetchone()
 
-            if quest:
-                if (quest["moment_captured"] or 0) == 0:
-                    cursor.execute(
-                        "UPDATE quest_progress SET moment_captured = 1 WHERE user_id = ? AND quest_date = ? AND moment_captured = 0",
-                        (user["id"], today),
-                    )
-                    if cursor.rowcount == 1:
-                        award_xp(conn, user["id"], 50, "Kindid Moment captured", commit=False)
-                if is_daily_mission and (quest["daily_mission"] or 0) == 0:
-                    cursor.execute(
-                        "UPDATE quest_progress SET daily_mission = 1 WHERE user_id = ? AND quest_date = ? AND daily_mission = 0",
-                        (user["id"], today),
-                    )
-                    if cursor.rowcount == 1:
-                        award_xp(conn, user["id"], 100, "Daily Mission completed", commit=False)
+                if quest:
+                    if (quest["moment_captured"] or 0) == 0:
+                        cursor.execute(
+                            "UPDATE quest_progress SET moment_captured = 1 WHERE user_id = ? AND quest_date = ? AND moment_captured = 0",
+                            (user["id"], today),
+                        )
+                        if cursor.rowcount == 1:
+                            award_xp(conn, user["id"], 50, "Kindid Moment captured")
+                    if is_daily_mission and (quest["daily_mission"] or 0) == 0:
+                        cursor.execute(
+                            "UPDATE quest_progress SET daily_mission = 1 WHERE user_id = ? AND quest_date = ? AND daily_mission = 0",
+                            (user["id"], today),
+                        )
+                        if cursor.rowcount == 1:
+                            award_xp(conn, user["id"], 100, "Daily Mission completed")
 
             conn.commit()
 
