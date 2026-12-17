@@ -1554,6 +1554,17 @@ function switchScreenView(screenName) {
       unifiedDock.style.display = "flex";
     }
   }
+  var appContainerEl = document.getElementById("appContainer");
+  if (appContainerEl && appContainerEl.classList && typeof appContainerEl.classList.toggle === "function") {
+    var isCommSurf = (
+      screenName === "campus-page" ||
+      screenName === "community-room" ||
+      screenName === "community-room-info" ||
+      screenName === "collective-memory" ||
+      screenName === "live-pulse"
+    );
+    appContainerEl.classList.toggle("is-community-surface", isCommSurf);
+  }
 
   if (composerMain) composerMain.style.display = "none";
   if (composerShared) composerShared.style.display = "none";
@@ -2528,6 +2539,12 @@ function selectCampusTab(tabName) {
   if (panelMoments) panelMoments.style.display = (activeTab === 'moments') ? 'block' : 'none';
   if (panelPulse) panelPulse.style.display = (activeTab === 'pulse') ? 'block' : 'none';
   if (panelMemories) panelMemories.style.display = (activeTab === 'memories') ? 'block' : 'none';
+
+  var tabLine = document.getElementById('campusHubTabLine');
+  if (tabLine && tabLine.style) {
+    var lineIdx = activeTab === 'pulse' ? 1 : (activeTab === 'memories' ? 2 : 0);
+    tabLine.style.transform = 'translateX(' + (lineIdx * 100) + '%)';
+  }
 }
 window.selectCampusTab = selectCampusTab;
 
@@ -2731,7 +2748,7 @@ async function openCampusPage(campusName, initialTab) {
 
   // Reset restricted/tab visibility while loading
   if (restrictedEl) restrictedEl.style.display = 'none';
-  if (tabBarEl) tabBarEl.style.display = 'flex';
+  if (tabBarEl) tabBarEl.style.display = 'grid';
 
   if (titleEl) titleEl.textContent = targetParamStr;
   if (nameEl) nameEl.textContent = targetParamStr;
@@ -2741,7 +2758,7 @@ async function openCampusPage(campusName, initialTab) {
 
   if (data && data.success) {
     if (restrictedEl) restrictedEl.style.display = 'none';
-    if (tabBarEl) tabBarEl.style.display = 'flex';
+    if (tabBarEl) tabBarEl.style.display = 'grid';
     selectCampusTab(state.activeCampusTab || initialTab || 'moments');
 
     if (data.campus) {
@@ -2877,7 +2894,7 @@ async function openCampusPage(campusName, initialTab) {
 
       if (nonMemberNotice) {
         var isPublic = (c.visibility || 'public').toLowerCase() === 'public';
-        nonMemberNotice.style.display = (!isEligibleMember && isPublic && hasPopulatedMoments) ? 'block' : 'none';
+        nonMemberNotice.style.display = (!isEligibleMember && isPublic && hasPopulatedMoments) ? 'flex' : 'none';
       }
     }
 
@@ -3006,16 +3023,40 @@ async function openCampusPage(campusName, initialTab) {
 
     if (areasListEl) {
       _setElClassFlag(areasListEl, 'area-chips', Array.isArray(data.areas) && data.areas.length > 0);
+      var activeHubMod = Boolean(
+        data.campus && (
+          data.campus.user_role === 'owner' ||
+          data.campus.user_role === 'creator' ||
+          data.campus.user_role === 'moderator' ||
+          data.campus.user_role === 'admin' ||
+          (data.campus.creator_id && state.currentUser && String(data.campus.creator_id) === String(state.currentUser.id))
+        )
+      );
       if (Array.isArray(data.areas) && data.areas.length > 0) {
         areasListEl.innerHTML = '';
         data.areas.forEach(function(a) {
-          var aRow = document.createElement('button');
-          aRow.type = 'button';
+          var aRow = document.createElement('div');
           aRow.className = 'area-chip';
-          aRow.onclick = function() { openPlacePage(a.name); };
-          aRow.innerHTML =
+          var nameBtn = document.createElement('button');
+          nameBtn.type = 'button';
+          nameBtn.style.cssText = 'background:transparent;border:none;color:inherit;font:inherit;cursor:pointer;padding:0;display:inline-flex;align-items:center;gap:5px;';
+          nameBtn.onclick = function() { openPlacePage(a.name); };
+          nameBtn.innerHTML =
             '<span>' + escapeHtml(a.name) + '</span>' +
             (a.momentsCount > 0 ? '<span style="color:#71717a;">· ' + a.momentsCount + '</span>' : '');
+          aRow.appendChild(nameBtn);
+          if (activeHubMod && a.tagged) {
+            var delChip = document.createElement('button');
+            delChip.type = 'button';
+            delChip.className = 'area-chip-del';
+            delChip.setAttribute('aria-label', 'Remove ' + a.name);
+            delChip.textContent = '×';
+            delChip.onclick = function(ev) {
+              if (ev && ev.stopPropagation) ev.stopPropagation();
+              removeHubTaggedArea(a.name);
+            };
+            aRow.appendChild(delChip);
+          }
           areasListEl.appendChild(aRow);
         });
       } else {
@@ -3100,7 +3141,11 @@ async function openCampusPage(campusName, initialTab) {
           '</div>';
         }).join('');
       } else {
-        memoriesGridEl.innerHTML = '<p class="col-span-2 hub-card-muted">No collective memories published yet.</p>';
+        _setElClassFlag(memoriesGridEl, 'grid', false);
+        _setElClassFlag(memoriesGridEl, 'grid-cols-2', false);
+        _setElClassFlag(memoriesGridEl, 'gap-3', false);
+        _setElClassFlag(memoriesGridEl, 'memory-rail', false);
+        memoriesGridEl.innerHTML = '<p class="hub-card-muted">No collective memories published yet.</p>';
       }
     }
 
@@ -3222,13 +3267,20 @@ function _renderStudioRulesEditor(listId, rulesArr, onMutate) {
     var idxSpan = document.createElement('span');
     idxSpan.className = 'rule-idx';
     idxSpan.textContent = String(idx + 1).padStart(2, '0');
-    var inp = document.createElement('input');
-    inp.type = 'text';
+    var inp = document.createElement('textarea');
+    inp.rows = 1;
     inp.maxLength = 160;
     inp.value = String(ruleText || '');
     inp.placeholder = 'Guiding rule...';
+    function _autoSizeRule() {
+      if (inp.style && inp.scrollHeight) {
+        inp.style.height = 'auto';
+        inp.style.height = inp.scrollHeight + 'px';
+      }
+    }
     inp.addEventListener('input', function() {
       rulesArr[idx] = inp.value;
+      _autoSizeRule();
       if (typeof onMutate === 'function') onMutate();
     });
     var delBtn = document.createElement('button');
@@ -3245,6 +3297,44 @@ function _renderStudioRulesEditor(listId, rulesArr, onMutate) {
     row.appendChild(inp);
     row.appendChild(delBtn);
     listEl.appendChild(row);
+    _autoSizeRule();
+  });
+}
+
+var _studioConfirmResolver = null;
+function resolveStudioConfirm(ok) {
+  var modal = document.getElementById('studioConfirmModal');
+  if (modal && modal.classList) modal.classList.remove('open');
+  if (modal) modal.style.display = 'none';
+  var fn = _studioConfirmResolver;
+  _studioConfirmResolver = null;
+  if (typeof fn === 'function') fn(Boolean(ok));
+}
+window.resolveStudioConfirm = resolveStudioConfirm;
+
+function _studioConfirmDialog(opts) {
+  opts = opts || {};
+  var modal = document.getElementById('studioConfirmModal');
+  var card = document.getElementById('studioConfirmCard');
+  if (!modal || !card || !card.classList) {
+    if (typeof confirm === 'function') return Promise.resolve(confirm(opts.desc || opts.title || 'Confirm?'));
+    return Promise.resolve(true);
+  }
+  if (_studioConfirmResolver) {
+    resolveStudioConfirm(false);
+  }
+  var btnCls = opts.danger ? 'confirm-danger' : 'confirm-amber';
+  card.innerHTML =
+    '<div class="modal-title">' + escapeHtml(opts.title || 'Confirm action') + '</div>' +
+    '<div class="modal-desc">' + escapeHtml(opts.desc || '') + '</div>' +
+    '<div class="modal-actions">' +
+      '<button type="button" class="modal-btn cancel" onclick="resolveStudioConfirm(false)">CANCEL</button>' +
+      '<button type="button" class="modal-btn ' + btnCls + '" onclick="resolveStudioConfirm(true)">' + escapeHtml(opts.confirmLabel || 'CONFIRM') + '</button>' +
+    '</div>';
+  modal.style.display = 'flex';
+  if (modal.classList) modal.classList.add('open');
+  return new Promise(function(resolve) {
+    _studioConfirmResolver = resolve;
   });
 }
 
@@ -3259,6 +3349,24 @@ function toggleHubTagAreaInput() {
   }
 }
 window.toggleHubTagAreaInput = toggleHubTagAreaInput;
+
+async function removeHubTaggedArea(areaName) {
+  var commId = state.activeCommunityId || '';
+  if (!commId || !areaName) return;
+  var res = await apiRequest('/api/community/areas', {
+    method: 'POST',
+    body: JSON.stringify({ community_id: commId, name: areaName, action: 'remove' })
+  });
+  if (res && res.success) {
+    showToast('REMOVED ' + String(areaName).toUpperCase());
+    if (typeof openCampusPage === 'function') {
+      await openCampusPage(commId, 'pulse');
+    }
+  } else {
+    showToast((res && res.error) ? res.error : 'Failed to remove tagged area');
+  }
+}
+window.removeHubTaggedArea = removeHubTaggedArea;
 
 async function saveHubTaggedArea() {
   var commId = state.activeCommunityId || '';
@@ -3295,7 +3403,13 @@ window.saveHubTaggedArea = saveHubTaggedArea;
 
 async function archiveHubMomentByOwner(commId, momentId) {
   if (!commId || !momentId) return;
-  if (typeof confirm === 'function' && !confirm('Archive this moment from the public community feed?')) return;
+  var ok = await _studioConfirmDialog({
+    title: 'Archive Moment',
+    desc: 'Archive this moment from the public community feed?',
+    confirmLabel: 'ARCHIVE',
+    danger: false
+  });
+  if (!ok) return;
   var res = await apiRequest('/api/community/moderation/action', {
     method: 'POST',
     body: JSON.stringify({
@@ -3339,9 +3453,21 @@ function _syncOpsStewardSwitches(comm) {
   if (visInput) visInput.value = isPriv ? 'private' : 'public';
 }
 
+function toggleOpsManagedSpacesList() {
+  var sec = document.getElementById('opsAllCommunitiesSection');
+  var lbl = document.getElementById('opsSwitchSpaceCountLabel');
+  if (!sec) return;
+  var show = (sec.style.display === 'none' || !sec.style.display);
+  sec.style.display = show ? 'block' : 'none';
+  if (lbl) lbl.textContent = show ? 'HIDE' : 'SWITCH';
+}
+window.toggleOpsManagedSpacesList = toggleOpsManagedSpacesList;
+
 async function openCreatorOperationsModal(commId, focusSection) {
   var modal = document.getElementById('creatorOperationsModal');
   if (modal) modal.style.display = 'flex';
+  var appCont = document.getElementById('appContainer');
+  if (appCont && appCont.classList) appCont.classList.add('is-community-surface');
 
   var targetId = commId || state.activeCommunityId || '';
   state.opsActiveCommunityId = targetId;
@@ -3352,14 +3478,20 @@ async function openCreatorOperationsModal(commId, focusSection) {
   var titleEl = document.getElementById('opsModalTitle');
   var subheadEl = document.getElementById('opsModalSubhead');
   var commsListEl = document.getElementById('opsCommunitiesList');
+  var allSpacesSec = document.getElementById('opsAllCommunitiesSection');
+  var switchSpaceBar = document.getElementById('opsSwitchSpaceBar');
+  var switchSpaceLbl = document.getElementById('opsSwitchSpaceCountLabel');
   var archiveBox = document.getElementById('opsArchiveConfirmBox');
   if (archiveBox && archiveBox.classList) archiveBox.classList.remove('visible');
   var closeInp = document.getElementById('opsCloseConfirm');
   if (closeInp) closeInp.value = '';
+  if (titleEl) titleEl.textContent = 'Stewardship Console';
+  if (allSpacesSec) allSpacesSec.style.display = targetId ? 'none' : 'block';
+  if (switchSpaceBar) switchSpaceBar.style.display = 'none';
+  if (switchSpaceLbl) switchSpaceLbl.textContent = 'SWITCH';
 
   if (targetId) {
     if (subheadEl) subheadEl.textContent = 'STEWARDSHIP CONSOLE';
-    if (titleEl) titleEl.textContent = 'Stewardship Console';
     if (scopedContainer) scopedContainer.style.display = 'block';
 
     var scopedRes = await apiRequest('/api/community/manage?community_id=' + encodeURIComponent(targetId));
@@ -3367,7 +3499,7 @@ async function openCreatorOperationsModal(commId, focusSection) {
       var comm = scopedRes.community;
       state.opsActiveCommunityId = comm.id || targetId;
       state.opsActiveCommunityName = comm.name || '';
-      if (titleEl) titleEl.textContent = (comm.name || 'Space') + ' · Stewardship';
+      if (subheadEl) subheadEl.textContent = String(comm.name || 'STEWARDSHIP CONSOLE').toUpperCase();
 
       var nameEl = document.getElementById('opsSettingName');
       var cityEl = document.getElementById('opsSettingCity');
@@ -3405,13 +3537,15 @@ async function openCreatorOperationsModal(commId, focusSection) {
       scopedCard.innerHTML = '<div class="studio-empty-mono" style="color:#ef4444;">' + (scopedRes ? escapeHtml(scopedRes.error || 'Failed to load community details') : 'Failed to load community details') + '</div>';
     }
   } else {
-    if (titleEl) titleEl.textContent = 'Stewardship Console';
     if (scopedContainer) scopedContainer.style.display = 'none';
   }
 
   var res = await apiRequest('/api/community/manage');
   if (res && res.success && res.operations && commsListEl) {
     var spaces = res.operations.communities || [];
+    if (targetId && switchSpaceBar) {
+      switchSpaceBar.style.display = spaces.length > 1 ? 'block' : 'none';
+    }
     if (spaces.length > 0) {
       commsListEl.innerHTML = spaces.map(function(c) {
         var isCurrent = String(c.id || '') === String(state.opsActiveCommunityId || '');
@@ -3437,6 +3571,11 @@ window.openCommunityOwnerModal = openCreatorOperationsModal;
 function closeCreatorOperationsModal() {
   var modal = document.getElementById('creatorOperationsModal');
   if (modal) modal.style.display = 'none';
+  var appCont = document.getElementById('appContainer');
+  if (appCont && appCont.classList && typeof state !== 'undefined' && state && state.activeScreen) {
+    var s = state.activeScreen;
+    appCont.classList.toggle('is-community-surface', s === 'campus-page' || s === 'community-room' || s === 'community-room-info' || s === 'collective-memory' || s === 'live-pulse');
+  }
 }
 window.closeCreatorOperationsModal = closeCreatorOperationsModal;
 
@@ -3809,7 +3948,13 @@ window.toggleCommunityMemberRole = toggleCommunityMemberRole;
 async function removeCommunityMember(userId, handle) {
   var commId = state.opsActiveCommunityId || state.activeCommunityId;
   if (!commId || !userId) return;
-  if (typeof confirm === 'function' && !confirm('Remove @' + handle + ' from this community?')) return;
+  var ok = await _studioConfirmDialog({
+    title: 'Remove Member',
+    desc: 'Remove @' + handle + ' from this community?',
+    confirmLabel: 'REMOVE',
+    danger: true
+  });
+  if (!ok) return;
   var res = await apiRequest('/api/community/members/remove', {
     method: 'POST',
     body: JSON.stringify({ community_id: commId, target_user_id: userId, reason: 'Removed by steward' })
@@ -3957,7 +4102,13 @@ window.submitCreateCommunityInvite = submitCreateCommunityInvite;
 async function submitRevokeCommunityInvite(inviteId, inviteCode) {
   var commId = state.opsActiveCommunityId || state.activeCommunityId;
   if (!commId || (!inviteId && !inviteCode)) return;
-  if (!confirm('Revoke this invite? It will immediately stop working.')) return;
+  var ok = await _studioConfirmDialog({
+    title: 'Revoke Invite Link',
+    desc: 'Revoke this invite? It will immediately stop working.',
+    confirmLabel: 'REVOKE',
+    danger: true
+  });
+  if (!ok) return;
 
   var res = await apiRequest('/api/community/invites/revoke', {
     method: 'POST',
@@ -5029,12 +5180,19 @@ function openCreateCommunityModal() {
   syncCreateStudioPreview();
   var modal = document.getElementById('createCommunityModal');
   if (modal) modal.style.display = 'flex';
+  var appCont = document.getElementById('appContainer');
+  if (appCont && appCont.classList) appCont.classList.add('is-community-surface');
 }
 window.openCreateCommunityModal = openCreateCommunityModal;
 
 function closeCreateCommunityModal() {
   var modal = document.getElementById('createCommunityModal');
   if (modal) modal.style.display = 'none';
+  var appCont = document.getElementById('appContainer');
+  if (appCont && appCont.classList && typeof state !== 'undefined' && state && state.activeScreen) {
+    var s = state.activeScreen;
+    appCont.classList.toggle('is-community-surface', s === 'campus-page' || s === 'community-room' || s === 'community-room-info' || s === 'collective-memory' || s === 'live-pulse');
+  }
 }
 window.closeCreateCommunityModal = closeCreateCommunityModal;
 
@@ -5129,9 +5287,46 @@ window.openPlacePage = openPlacePage;
 
 function openCampusOptions() {
   var modal = document.getElementById('campusOptionsMenuModal');
+  var c = state.activeCommunityData;
+  var headEl = document.getElementById('campusOptionsModalHeading');
+  var metaEl = document.getElementById('campusOptionsModalMeta');
+  var aboutEl = document.getElementById('campusOptionsAboutBox');
+  var memBtn = document.getElementById('campusOptionsMembershipBtn');
+  var memLbl = document.getElementById('campusOptionsMembershipLabel');
+  if (aboutEl) {
+    aboutEl.style.display = 'none';
+    if (c) {
+      aboutEl.textContent = String(c.description || 'Authentic moments and shared daily life.') +
+        (c.creator_handle ? ' · Created by @' + c.creator_handle : '');
+    }
+  }
+  if (c && headEl) headEl.textContent = c.name || state.activeCommunity || 'Community Options';
+  if (c && metaEl) metaEl.textContent = String(c.tag || c.type || 'COMMUNITY HUB').toUpperCase() + (c.location ? ' · ' + c.location : '');
+  if (memBtn && memLbl && c) {
+    var roleLower = String(c.user_role || '').toLowerCase();
+    var isOwnerOrMod = roleLower === 'owner' || roleLower === 'creator' || roleLower === 'moderator' ||
+      (c.creator_id && state.currentUser && String(c.creator_id) === String(state.currentUser.id));
+    if (isOwnerOrMod) {
+      memBtn.style.display = 'none';
+    } else {
+      memBtn.style.display = 'flex';
+      memLbl.textContent = c.is_joined ? '[ LEAVE COMMUNITY ]' : '[ + JOIN COMMUNITY ]';
+    }
+  }
   if (modal) modal.style.display = 'flex';
 }
 window.openCampusOptions = openCampusOptions;
+
+function toggleCampusOptionsAbout() {
+  var aboutEl = document.getElementById('campusOptionsAboutBox');
+  if (!aboutEl) {
+    showToast('Community verified with authentic local proximity.');
+    closeCampusOptions();
+    return;
+  }
+  aboutEl.style.display = (aboutEl.style.display === 'none' || !aboutEl.style.display) ? 'block' : 'none';
+}
+window.toggleCampusOptionsAbout = toggleCampusOptionsAbout;
 
 function closeCampusOptions() {
   var modal = document.getElementById('campusOptionsMenuModal');
@@ -22469,9 +22664,8 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     btn.dataset.canEnter = canEnter ? '1' : '0';
     btn.onclick = function() {
       if (!canEnter) {
-        var joinBtn = document.getElementById('campusPageJoinBtn');
-        if (joinBtn && typeof joinBtn.scrollIntoView === 'function') {
-          joinBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        if (typeof window.openCampusOptions === 'function') {
+          window.openCampusOptions();
         }
         _showRoomToast('JOIN ' + String(c.name || 'COMMUNITY').toUpperCase() + ' TO ENTER ROOM');
         return;
@@ -23352,8 +23546,10 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     _roomState.attachedPhoto = null;
     var strip = document.getElementById('roomImgStrip');
     var thumb = document.getElementById('roomImgPreviewThumb');
+    var capEl = document.getElementById('roomImgCaptionInput');
     if (strip) strip.classList.remove('visible');
     if (thumb) thumb.removeAttribute('src');
+    if (capEl) capEl.value = '';
     _syncPostBtn();
   };
 
@@ -23444,6 +23640,7 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
         community_id: commId,
         content: qItem.text || '',
         media_url: mediaUrl,
+        media_caption: qItem.caption || '',
         reply_to_id: qItem.replyTo ? qItem.replyTo.id : '',
         random_id: qItem.randomId
       })
@@ -23476,6 +23673,9 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
       return;
     }
 
+    var capInput = document.getElementById('roomImgCaptionInput');
+    var photoCaption = (photo && capInput) ? capInput.value.trim().slice(0, 160) : '';
+
     var qItem = {
       localId: 'loc_' + Date.now() + '_' + Math.random().toString(16).slice(2, 8),
       randomId: _makeRandomId(),
@@ -23484,7 +23684,7 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
       replyTo: _roomState.replyingTo ? Object.assign({}, _roomState.replyingTo) : null,
       pendingDataUrl: photo ? photo.dataUrl : '',
       mimeType: photo ? photo.mimeType : '',
-      caption: '',
+      caption: photoCaption,
       createdAt: new Date().toISOString()
     };
 
@@ -23614,7 +23814,19 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
       if (res && res.success) {
         _roomState.community = res.community || _roomState.community;
         if (_roomState.community && _roomState.community.id) {
+          var prevCid = _roomState.communityId;
           _roomState.communityId = _roomState.community.id;
+          if (!prevCid && _roomState.ownerUserId) {
+            var hydratedQueue = _loadQueueFromStorage(_roomState.ownerUserId, _roomState.communityId);
+            if (hydratedQueue.length) {
+              var seenLocal = {};
+              _roomState.pendingQueue.forEach(function(it) { seenLocal[it.localId] = true; });
+              hydratedQueue.forEach(function(it) {
+                if (!it.communityId) it.communityId = _roomState.communityId;
+                if (!seenLocal[it.localId]) _roomState.pendingQueue.push(it);
+              });
+            }
+          }
         }
         _roomState.entries = Array.isArray(res.entries) ? res.entries : [];
         if (Array.isArray(res.members)) _roomState.members = res.members;

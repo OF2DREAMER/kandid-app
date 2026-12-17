@@ -138,6 +138,9 @@ function makeEl(id) {
 function runHubHarness(apiHandler) {
   const byId = new Map();
   [
+    'screen-campus-page', 'headerCampusPage', 'campusHubTabLine', 'unifiedDock', 'appContainer',
+    'campusOptionsMenuModal', 'campusOptionsModalHeading', 'campusOptionsModalMeta',
+    'campusOptionsAboutBox', 'campusOptionsMembershipBtn', 'campusOptionsMembershipLabel',
     'headerCampusTitle', 'campusPageName', 'campusPageTypeTag', 'campusPageLocation',
     'campusPageDescription', 'campusPageJoinBtn', 'campusPageActiveAreasCount',
     'campusPagePulseDot', 'campusPagePulseTag', 'campusPagePulseHeading',
@@ -259,17 +262,19 @@ function runHubHarness(apiHandler) {
 
   // Tab switching works across all three tabs
   hEmpty.ctx.selectCampusTab('pulse');
-  check('LIVE PULSE tab switch activates pulse panel and updates aria-selected',
+  check('LIVE PULSE tab switch activates pulse panel, aria-selected, and slides underline bar',
     hEmpty.byId.get('campusPanelPulse').style.display === 'block' &&
     hEmpty.byId.get('campusPanelMoments').style.display === 'none' &&
     hEmpty.byId.get('campusTabBtnPulse').getAttribute('aria-selected') === 'true' &&
-    hEmpty.byId.get('campusTabBtnMoments').getAttribute('aria-selected') === 'false'
+    hEmpty.byId.get('campusTabBtnMoments').getAttribute('aria-selected') === 'false' &&
+    hEmpty.byId.get('campusHubTabLine').style.transform === 'translateX(100%)'
   );
   hEmpty.ctx.selectCampusTab('memories');
   check('COLLECTIVE MEMORY tab switch activates memories panel and empty state',
     hEmpty.byId.get('campusPanelMemories').style.display === 'block' &&
     hEmpty.byId.get('campusPanelPulse').style.display === 'none' &&
-    hEmpty.byId.get('campusTabBtnMemories').getAttribute('aria-selected') === 'true'
+    hEmpty.byId.get('campusTabBtnMemories').getAttribute('aria-selected') === 'true' &&
+    hEmpty.byId.get('campusHubTabLine').style.transform === 'translateX(200%)'
   );
   hEmpty.ctx.selectCampusTab('moments');
   check('Switching back to MOMENTS restores moments panel cleanly',
@@ -304,11 +309,17 @@ function runHubHarness(apiHandler) {
   });
 
   await hPop.ctx.openCampusPage('comm_2');
-  check('Populated Moments renders all posts and shows single header Share CTA',
+  check('Populated Moments renders dual-camera community cards and toolbar Share CTA while keeping grid tab bar',
+    hPop.byId.get('campusTabBar').style.display === 'grid' &&
     hPop.renderedCommunityPosts.length === 1 &&
     hPop.renderedCommunityPosts[0].count === 2 &&
     hPop.byId.get('campusMomentsToolbarAction').style.display === 'block' &&
     hPop.byId.get('campusShareMomentBtn').style.display === 'flex'
+  );
+  hPop.ctx.openCampusOptions();
+  check('Options menu exposes contextual Leave/About controls for members with hidden footer',
+    hPop.byId.get('campusOptionsModalHeading').textContent === 'Builders' &&
+    hPop.byId.get('campusOptionsMembershipLabel').textContent === '[ LEAVE COMMUNITY ]'
   );
   check('Live Pulse, Tagged Areas, People, and Collective Memories populate cleanly',
     hPop.byId.get('campusPagePulseTiles').children.length === 2 &&
@@ -408,6 +419,7 @@ function runHubHarness(apiHandler) {
   await new Promise(r => setTimeout(r, 15));
   check('Community A renders owner controls, toolbar share CTA, Creator/Owner role, and custom return headline',
     hSwitch.byId.get('campusPageCreatorControls').style.display === 'flex' &&
+    hSwitch.renderedCommunityPosts.some(r => r.count === 1) &&
     hSwitch.byId.get('campusMomentsToolbarAction').style.display === 'block' &&
     hSwitch.byId.get('campusPageConnectionStatus').textContent === 'Creator / Owner' &&
     hSwitch.byId.get('campusPageReturnContextHeadline').style.display === 'block' &&

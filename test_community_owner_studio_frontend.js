@@ -187,11 +187,11 @@ function makeEl(id, tag, classes) {
   'roomJournalScroll', 'roomEmptyDesc', 'roomEmptyCtaBtn', 'roomEmptyPanel', 'roomLoadingPanel',
   'roomErrorPanel', 'roomModalCard', 'communityRoomModal', 'roomToast',
   'creatorOperationsModal', 'opsScopedCommunityContainer', 'opsModalTitle', 'opsModalSubhead',
-  'opsCommunitiesList', 'opsSettingName', 'opsSettingCity', 'opsSettingDesc', 'opsSettingIcon',
+  'opsCommunitiesList', 'opsAllCommunitiesSection', 'opsSwitchSpaceBar', 'opsSwitchSpaceCountLabel', 'opsSettingName', 'opsSettingCity', 'opsSettingDesc', 'opsSettingIcon',
   'opsSettingVisibility', 'opsRoomEnabledSwitch', 'opsQuietModeSwitch', 'opsPinnedNoticeInput',
   'opsConsoleAccessText', 'opsInviteLinkText', 'opsReportsBox', 'opsMembersListContainer',
   'opsJoinReqsListContainer', 'opsJoinRequestsCounterWrap', 'opsJoinReqsBadge', 'consoleRulesList',
-  'opsArchiveConfirmBox', 'opsCloseConfirm', 'opsConfirmArchiveBtn', 'opsSaveSettingsBtn'
+  'opsArchiveConfirmBox', 'opsCloseConfirm', 'opsConfirmArchiveBtn', 'opsSaveSettingsBtn', 'appContainer', 'unifiedDock', 'campusHubTabLine'
 ].forEach((id) => makeEl(id));
 
 // Wire 4 type pills in createCommunityTypeGroup
@@ -386,12 +386,18 @@ vm.runInContext(js, sandbox);
   check('Unpin clears pinned notice bar via POST /api/community/settings',
     ids.get('roomPinnedNoticeBar').style.display === 'none');
 
-  // E. Stewardship Console: toggles, reports, removed member restore, rules, exact-name archive
+  // E. Stewardship Console: concise header, collapsed switch bar, reports, removed member restore, rules, exact-name archive
   await sandbox.openCreatorOperationsModal('comm_st_new');
-  check('Stewardship Console loads reports, removed member restore button, and active invite link',
+  check('Stewardship Console keeps concise title, collapses spaces list when scoped, loads reports & invite link',
+    ids.get('opsModalTitle').textContent === 'Stewardship Console' &&
+    ids.get('opsAllCommunitiesSection').style.display === 'none' &&
     ids.get('opsReportsBox').innerHTML.includes('Promo link spam') &&
     ids.get('opsMembersListContainer').innerHTML.includes('RESTORE') &&
     ids.get('opsInviteLinkText').textContent.includes('/invite/AB12CD'));
+
+  await sandbox.removeHubTaggedArea('Central Library');
+  check('Owner removes tagged area via POST /api/community/areas action=remove',
+    apiCalls.some((c) => c.url === '/api/community/areas' && c.body.name === 'Central Library' && c.body.action === 'remove'));
 
   await sandbox.toggleOpsQuietMode();
   await sandbox.openCommunityRoom('comm_st_new');
@@ -433,7 +439,8 @@ vm.runInContext(js, sandbox);
   const switcherIdx = html.indexOf('id="switcherModal"');
   const switcherChunk = html.slice(switcherIdx, html.indexOf('id="momentModal"', switcherIdx));
   const optionsIdx = html.indexOf('id="campusOptionsMenuModal"');
-  const optionsChunk = html.slice(optionsIdx, optionsIdx + 700);
+  const optionsEndIdx = html.indexOf('<!-- =', optionsIdx);
+  const optionsChunk = html.slice(optionsIdx, optionsEndIdx > optionsIdx ? optionsEndIdx : optionsIdx + 1600);
   check('All Around You, Switcher, Options, and Console + Create triggers invoke openCreateCommunityModal()',
     moreAroundChunk.includes('openCreateCommunityModal()') &&
     searchAroundChunk.includes('AROUND YOU') &&
@@ -441,6 +448,15 @@ vm.runInContext(js, sandbox);
     switcherChunk.includes('closeCommunitySwitcher(); openCreateCommunityModal();') &&
     optionsChunk.includes('closeCampusOptions(); openCreateCommunityModal();') &&
     opsHtml.includes('closeCreatorOperationsModal(); openCreateCommunityModal();'));
+
+  check('Rule editor uses wrapping textarea, Hub preserves community cards & knurled dock, and Prototype overlays stay phone-framed inside #appContainer',
+    js.includes("document.createElement('textarea')") &&
+    js.includes('renderCommunityCards(data.moments, momentsEl)') &&
+    !js.includes('is-hub-dock') &&
+    html.includes('id="studioConfirmModal"') &&
+    html.includes('id="campusHubTabLine"') &&
+    !css.includes('#unifiedDock.is-hub-dock') &&
+    !html.includes('class="fixed inset-0 z-[160] studio-overlay"'));
 
   check('CSS includes .studio-top-bar .cr-hit-btn and fits Steward header cleanly',
     css.includes('.studio-top-bar .cr-hit-btn') &&
