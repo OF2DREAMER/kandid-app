@@ -757,23 +757,28 @@
         <div class="space-y-4" id="campusContentStream" style="display:none;">
 
           <!-- 1. Community Identity Section -->
-          <div class="px-1 pt-1 pb-3 border-b border-white/[.05] space-y-2">
-            <div class="flex items-center justify-between">
+          <div id="communityTopHeader" class="px-1 pt-1 pb-3 border-b border-white/[.05] space-y-2">
+            <div class="flex items-center justify-between gap-2">
               <button 
+                id="communitySwitcherPill"
+                type="button"
                 onclick="openCommunitySwitcher()"
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-xs font-bold text-white hover:border-zinc-700 transition cursor-pointer active:scale-95 shadow-sm">
-                <span id="communityActiveName">Local Community</span>
-                <span class="text-amber-500 text-[10px]">⌄</span>
+                class="inline-flex items-center gap-2 h-9 px-3 rounded-full bg-zinc-900 border border-zinc-800 text-xs font-bold text-white hover:border-amber-500/40 transition cursor-pointer active:scale-95 shadow-sm min-w-0">
+                <span id="communityActiveDot" class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span>
+                <span id="communityActiveName" class="truncate">All Communities</span>
+                <span id="communityActiveChevron" class="text-zinc-400 text-[11px] shrink-0">▾</span>
               </button>
               <button 
-                onclick="openCampusPage((document.getElementById('communityActiveName') && document.getElementById('communityActiveName').dataset.communityId) || state.activeCommunityId || state.activeCommunity || 'North City University')"
-                class="font-mono-tag text-[10px] text-amber-400 hover:text-white uppercase tracking-wider bg-zinc-900/90 border border-amber-500/30 px-2.5 py-1 rounded-md cursor-pointer hover:border-amber-400 transition active:scale-95 flex items-center gap-1">
-                <span>VIEW COMMUNITY</span> <span>→</span>
+                id="communityTopActionBtn"
+                type="button"
+                onclick="handleCommunityTopAction()"
+                class="font-mono-tag text-[10px] text-amber-400 hover:text-white uppercase tracking-wider bg-amber-500/10 border border-amber-500/35 px-2.5 h-[34px] rounded-xl cursor-pointer hover:border-amber-400 transition active:scale-95 flex items-center gap-1 shrink-0 whitespace-nowrap">
+                <span id="communityTopActionLabel">EXPLORE →</span>
               </button>
             </div>
 
-            <p class="text-[10px] text-zinc-400 font-mono-tag flex items-center gap-1">
-              <span class="text-amber-500">⌖</span>
+            <p id="communityActiveLocationRow" class="text-[10px] text-zinc-400 font-mono-tag flex items-center gap-1 pl-1" style="display:none;">
+              <span class="text-amber-500">↳</span>
               <span id="communityActiveLocation">Around you</span>
             </p>
           </div>
@@ -806,7 +811,7 @@
           <!-- 3. Recent Moments Feed -->
           <div class="space-y-3 pt-1">
             <div class="flex items-center justify-between px-1">
-              <p class="font-mono-tag text-[10px] uppercase tracking-widest text-zinc-400 font-bold">RECENT MOMENTS</p>
+              <p id="communityMomentsHeading" class="font-mono-tag text-[10px] uppercase tracking-widest text-zinc-400 font-bold">RECENT ACROSS COMMUNITIES</p>
             </div>
 
             <!-- Loading Skeleton -->
@@ -851,8 +856,8 @@
             </div>
           </div>
 
-          <!-- 6. More Around You (Dynamic Related Communities) -->
-          <div class="space-y-3 pt-2">
+          <!-- 6. More Around You (Dynamic Related Communities - Single Community Mode) -->
+          <div id="moreAroundYouSection" class="space-y-3 pt-2" style="display:none;">
             <div class="flex items-center justify-between px-1">
               <p class="font-mono-tag text-[9px] uppercase tracking-[.2em] text-zinc-500 font-bold">MORE AROUND YOU</p>
               <button onclick="openCreateCommunityModal()" class="text-[9px] text-amber-500 hover:text-amber-400 font-mono-tag font-bold cursor-pointer">+ CREATE</button>
@@ -2606,6 +2611,9 @@
           <div class="px-5 pt-3.5 pb-3">
               <div class="flex justify-between items-center mb-3">
                   <h2 class="text-lg font-bold text-white tracking-tight">Chat</h2>
+                  <button type="button" id="chatPlusBtn" class="chat-plus-btn" onclick="openChatPlusSheet()" aria-label="Start something new" title="New chat or create community">
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true" focusable="false"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  </button>
               </div>
               
               <div class="relative">
@@ -5450,8 +5458,9 @@
     </div>
 
     <!-- COMMUNITY SWITCHER MODAL -->
-    <div id="switcherModal" class="fixed inset-0 z-[150] bg-black/80 backdrop-blur-md flex items-end" style="display:none;">
-        <div class="w-full rounded-t-[28px] bg-[#0b0b0d] border-t border-white/15 p-5 pb-7 space-y-3 animate-in slide-in-from-bottom duration-200">
+    <div id="switcherModal" class="absolute inset-0 z-[150] bg-black/80 backdrop-blur-md flex items-end" style="display:none;" onclick="if(event.target === this) closeCommunitySwitcher();">
+        <div class="w-full max-h-[85vh] overflow-y-auto no-scroll rounded-t-[28px] bg-[#0b0b0d] border-t border-white/15 p-5 pb-6 space-y-3 animate-in slide-in-from-bottom duration-200">
+            <div class="w-9 h-1 rounded-full bg-zinc-700 mx-auto mb-1"></div>
             <div class="flex items-start justify-between gap-3 pb-2 border-b border-white/10">
                 <div>
                     <span class="font-mono-tag text-[9.5px] font-bold uppercase tracking-[0.1em] text-zinc-400">SPACES</span>
@@ -5459,17 +5468,93 @@
                 </div>
                 <button type="button" onclick="closeCommunitySwitcher()" class="hairline-btn shrink-0" style="height:26px;">CLOSE</button>
             </div>
-            <div class="space-y-1.5" id="switcherCommunityList">
+            <div class="space-y-2" id="switcherCommunityList">
                 <div class="studio-empty-mono text-center py-4">Loading your communities...</div>
             </div>
             <div class="pt-1 space-y-2">
-                <button onclick="closeCommunitySwitcher(); openCampusPage(state.activeCommunityId || state.activeCommunity || 'North City University');" class="hairline-btn amber" style="width:100%; height:38px; font-size:10.5px;">
+                <button type="button" id="switcherOpenFullBtn" onclick="handleSwitcherOpenFullPage()" class="hairline-btn amber" style="width:100%; height:40px; font-size:10.5px;">
                     OPEN FULL COMMUNITY PAGE →
                 </button>
-                <button type="button" onclick="closeCommunitySwitcher(); openCreateCommunityModal();" class="hairline-btn" style="width:100%; height:36px; border-color:rgba(245,158,11,0.38); color:#f59e0b;">
+                <button type="button" onclick="closeCommunitySwitcher(); openCreateCommunityModal();" class="hairline-btn" style="width:100%; height:38px; border-color:rgba(245,158,11,0.38); color:#f59e0b;">
+                    + CREATE COMMUNITY
+                </button>
+                <button type="button" onclick="closeCommunitySwitcher()" class="w-full py-2 bg-transparent text-zinc-500 hover:text-zinc-300 text-xs font-sans cursor-pointer transition">
+                    Cancel
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- EXPLORE COMMUNITIES SLIDE-OVER DIRECTORY -->
+    <section id="exploreCommunitiesScreen" class="explore-overlay" style="display:none;" role="dialog" aria-modal="true" aria-label="Explore Communities">
+        <header class="explore-head">
+            <button type="button" class="explore-back-btn" onclick="closeExploreCommunitiesScreen()" aria-label="Back">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+            </button>
+            <div class="min-w-0 flex-1">
+                <h2 class="text-[15px] font-bold text-white leading-tight truncate">Explore Communities</h2>
+                <p class="font-mono-tag text-[10px] text-zinc-400 truncate">Campus, places &amp; local circles</p>
+            </div>
+        </header>
+
+        <div class="explore-scroll">
+            <div class="explore-search-box">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#71717a" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="exploreSearchInput" type="search" autocomplete="off" placeholder="Search campus, city, or space..." oninput="onExploreCommunitiesSearch(this.value)" class="explore-search-input" aria-label="Search communities" />
+            </div>
+
+            <div class="explore-cats" id="exploreCategoryPills" role="tablist" aria-label="Community categories">
+                <button type="button" class="explore-cat-pill active" data-explore-cat="All" onclick="setExploreCategory('All')">All</button>
+                <button type="button" class="explore-cat-pill" data-explore-cat="Campus" onclick="setExploreCategory('Campus')">Campus</button>
+                <button type="button" class="explore-cat-pill" data-explore-cat="Place" onclick="setExploreCategory('Place')">Place</button>
+                <button type="button" class="explore-cat-pill" data-explore-cat="Creative Circle" onclick="setExploreCategory('Creative Circle')">Creative Circle</button>
+                <button type="button" class="explore-cat-pill" data-explore-cat="Interest" onclick="setExploreCategory('Interest')">Interest</button>
+            </div>
+
+            <p class="font-mono-tag text-[10px] uppercase tracking-[0.1em] text-zinc-500 font-bold mb-2.5">SPACES AROUND YOU</p>
+            <div id="exploreCommunitiesList" class="space-y-2.5">
+                <div class="py-6 text-center text-xs text-zinc-500 font-mono-tag">Loading communities...</div>
+            </div>
+
+            <div class="explore-prompt-card">
+                <h3 class="text-[13.5px] font-semibold text-white">Can’t find your campus or area?</h3>
+                <p class="text-[12px] text-zinc-400 mt-1 mb-3">Start a calm space for real moments around you.</p>
+                <button type="button" onclick="closeExploreCommunitiesScreen(); openCreateCommunityModal();" class="explore-create-btn">
                     + CREATE COMMUNITY
                 </button>
             </div>
+        </div>
+    </section>
+
+    <!-- CHAT "+" CREATE ACTION SHEET -->
+    <div id="chatPlusActionSheetModal" class="absolute inset-0 z-[155] bg-black/80 backdrop-blur-md flex items-end" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="chatPlusSheetTitle" onclick="if(event.target === this) closeChatPlusSheet();">
+        <div class="w-full rounded-t-[26px] bg-[#101012] border-t border-white/15 px-4 pt-3 pb-7 space-y-2.5 animate-in slide-in-from-bottom duration-200">
+            <div class="w-9 h-1 rounded-full bg-zinc-700 mx-auto mb-2"></div>
+            <h3 id="chatPlusSheetTitle" class="text-[16px] font-bold text-white px-0.5 pb-1">Start something new</h3>
+
+            <button type="button" class="chat-action-opt" onclick="startNewDirectChatFromSheet()">
+                <span class="chat-action-icon">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                </span>
+                <span class="min-w-0 flex-1 text-left">
+                    <span class="block text-[14px] font-semibold text-white">New Direct Chat</span>
+                    <span class="block text-[12px] text-zinc-400 mt-0.5">Message someone from your campus or city</span>
+                </span>
+            </button>
+
+            <button type="button" class="chat-action-opt" onclick="closeChatPlusSheet(); openCreateCommunityModal();">
+                <span class="chat-action-icon">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+                </span>
+                <span class="min-w-0 flex-1 text-left">
+                    <span class="block text-[14px] font-semibold text-white">Create Community</span>
+                    <span class="block text-[12px] text-zinc-400 mt-0.5">Start a shared space for moments, pulse &amp; room</span>
+                </span>
+            </button>
+
+            <button type="button" onclick="closeChatPlusSheet()" class="w-full py-2.5 bg-transparent text-zinc-400 hover:text-white text-[13px] cursor-pointer transition">
+                Cancel
+            </button>
         </div>
     </div>
 
