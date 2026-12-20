@@ -4167,3 +4167,116 @@ video,
   font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   font-weight: 700;
 }
+
+/* =====================================================================
+   Community Secondary Views: Rounded-Square Polish (For You Card Match)
+   Keeps For You geometry: 24px outer cards, 16px inner blocks,
+   10-14px badges, monograms, and action buttons.
+   ===================================================================== */
+
+.bg-\[\#0b0b0d\] { background-color: #0b0b0d; }
+.bg-\[\#0f0f12\] { background-color: #0f0f12; }
+.bg-\[\#111113\] { background-color: #111113; }
+.bg-\[\#111114\] { background-color: #111114; }
+.bg-black\/88 { background-color: rgba(0, 0, 0, 0.88); }
+.border-white\/12 { border-color: rgba(255, 255, 255, 0.12); }
+.border-amber-500\/35 { border-color: rgba(245, 158, 11, 0.35); }
+.border-amber-500\/45 { border-color: rgba(245, 158, 11, 0.45); }
+.h-\[54px\] { height: 54px; }
+.min-h-\[54px\] { min-height: 54px; }
+.px-\[10px\] { padding-left: 10px; padding-right: 10px; }
+.pb-7 { padding-bottom: 1.75rem; }
+.text-\[9\.5px\] { font-size: 9.5px; }
+.text-\[10\.5px\] { font-size: 10.5px; }
+.text-\[12\.5px\] { font-size: 12.5px; }
+.text-\[15px\] { font-size: 15px; }
+.text-\[17px\] { font-size: 17px; }
+.tracking-\[0\.06em\] { letter-spacing: 0.06em; }
+.tracking-\[0\.07em\] { letter-spacing: 0.07em; }
+.tracking-\[0\.08em\] { letter-spacing: 0.08em; }
+.tracking-\[0\.09em\] { letter-spacing: 0.09em; }
+.tracking-\[0\.12em\] { letter-spacing: 0.12em; }
+
+#screen-collective-memory h2,
+#screen-live-pulse h2,
+#creatorOnboardingModal h2,
+#switcherModal h3,
+#switcherModal h4 {
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* 1. Live Pulse Screen */
+#screen-live-pulse .px-4 > div.p-4 {
+  border-radius: 24px;
+  background-color: #0b0b0d;
+  border-color: rgba(63, 63, 70, 0.7);
+}
+#screen-live-pulse #livePulseActiveCountBadge {
+  border-radius: 10px;
+}
+#screen-live-pulse .px-4 > div.px-3 {
+  border-radius: 14px;
+  background-color: #0f0f12;
+  border-color: rgba(63, 63, 70, 0.55);
+}
+
+/* 2. Collective Memory Dossier */
+#screen-collective-memory .px-4 > div.p-4 {
+  border-radius: 24px;
+  background-color: #0b0b0d;
+  border-color: rgba(63, 63, 70, 0.7);
+}
+#screen-collective-memory #collectiveMemoryCountBadge {
+  border-radius: 10px;
+}
+#screen-collective-memory #collectiveMemoryHeroContainer {
+  border-radius: 18px;
+  border-color: rgba(63, 63, 70, 0.75);
+}
+#screen-collective-memory .border-l-2 {
+  border-radius: 14px;
+  border-left-width: 3px;
+  border-left-color: #f59e0b;
+  background-color: #111114;
+}
+#screen-collective-memory .px-3.py-2\.5 {
+  border-radius: 14px;
+  background-color: #09090b;
+  border-color: rgba(63, 63, 70, 0.6);
+}
+
+/* 3. Community Switcher Modal */
+#switcherModal > div {
+  border-top-left-radius: 28px;
+  border-top-right-radius: 28px;
+  background-color: #0b0b0d;
+  border-top-color: rgba(255, 255, 255, 0.14);
+}
+#switcherModal button.hairline-btn {
+  border-radius: 12px;
+}
+#switcherCommunityList > div {
+  border-radius: 16px;
+}
+#switcherCommunityList .hub-owner-badge-monogram {
+  border-radius: 10px;
+}
+#switcherCommunityList > div > span:last-child {
+  border-radius: 8px;
+}
+
+/* 4. Host a Space (Creator Onboarding) Modal */
+#creatorOnboardingModal > div {
+  border-radius: 24px;
+  background-color: #0b0b0d;
+  border-color: rgba(63, 63, 70, 0.8);
+}
+#creatorOnboardingModal .p-3 {
+  border-radius: 16px;
+  background-color: #111114;
+  border-color: rgba(63, 63, 70, 0.65);
+}
+#creatorOnboardingModal #btnActivateCreator,
+#creatorOnboardingModal button.hairline-btn {
+  border-radius: 14px;
+}

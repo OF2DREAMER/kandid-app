@@ -2413,16 +2413,18 @@ async function openCommunitySwitcher() {
   if (commList.length > 0) {
     listEl.innerHTML = commList.map(function(c) {
       var isActive = (activeCommId && c.id === activeCommId) || (c.name.toLowerCase() === activeCommName.toLowerCase());
-      var borderClass = isActive ? 'border-amber-500/60 bg-amber-500/10' : 'border-white/[.06] bg-zinc-950 hover:border-zinc-700';
-      var textClass = isActive ? 'text-amber-400 font-extrabold' : 'text-zinc-200 font-bold';
-      var badge = isActive ? '<span class="font-mono-tag text-[10px] text-amber-400 font-bold bg-amber-500/20 px-2 py-0.5 rounded">● Active</span>' : ('<span class="font-mono-tag text-[10px] text-zinc-400 bg-zinc-900 px-2 py-0.5 rounded border border-zinc-800">' + escapeHtml(c.type || 'Community') + '</span>');
+      var borderClass = isActive ? 'border-amber-500/45 bg-[#111113]' : 'border-white/10 bg-[#09090b] hover:border-white/20';
+      var textClass = isActive ? 'text-white font-bold' : 'text-zinc-200 font-semibold';
+      var parts = String(c.name || '').trim().split(/\s+/).filter(Boolean);
+      var monoLetters = parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : (String(c.name || 'KD').replace(/[^A-Za-z0-9]/g, '').slice(0, 2) || 'KD').toUpperCase();
+      var badge = isActive ? '<span class="font-mono-tag text-[9.5px] text-amber-400 font-bold border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 uppercase tracking-[0.06em]">● ACTIVE</span>' : ('<span class="font-mono-tag text-[9.5px] font-semibold text-zinc-400 bg-black px-2 py-0.5 border border-white/10 uppercase tracking-[0.06em]">' + escapeHtml(c.type || 'Space') + '</span>');
 
-      return '<div onclick="switchCommunity(\'' + jsAttr(c.id) + '\', \'' + jsAttr(c.name) + '\')" class="p-3.5 rounded-2xl ' + borderClass + ' border flex items-center justify-between cursor-pointer active:scale-95 transition shadow-sm group">' +
-        '<div class="flex items-center gap-2.5">' +
-          '<span class="text-base">' + (c.icon || '📍') + '</span>' +
-          '<div>' +
-            '<h4 class="text-xs ' + textClass + ' group-hover:text-amber-300 transition-colors">' + escapeHtml(c.name) + '</h4>' +
-            (c.city ? '<p class="text-[10px] text-zinc-400 font-mono-tag">' + escapeHtml(c.city) + '</p>' : '') +
+      return '<div onclick="switchCommunity(\'' + jsAttr(c.id) + '\', \'' + jsAttr(c.name) + '\')" class="p-3 rounded-2xl ' + borderClass + ' border flex items-center justify-between cursor-pointer transition">' +
+        '<div class="flex items-center gap-2.5 min-w-0">' +
+          '<span class="hub-owner-badge-monogram" style="width:30px;height:30px;font-size:10px;border-radius:10px;' + (isActive ? 'border-color:rgba(245,158,11,0.5);color:#f59e0b;' : '') + '">' + escapeHtml(monoLetters) + '</span>' +
+          '<div class="min-w-0">' +
+            '<h4 class="text-[13px] truncate ' + textClass + '">' + escapeHtml(c.name) + '</h4>' +
+            (c.city ? '<p class="text-[10px] text-zinc-400 font-mono-tag font-medium truncate">' + escapeHtml(c.city) + '</p>' : '') +
           '</div>' +
         '</div>' +
         badge +
@@ -4643,11 +4645,11 @@ async function openCollectiveMemoryPage(memoryId) {
       var heroCaption = (res.moments && res.moments[0] && res.moments[0].caption) ? res.moments[0].caption : '';
       if (heroImg) {
         heroContainer.innerHTML =
-          '<div class="relative w-full aspect-[4/3] bg-zinc-950 overflow-hidden">' +
+          '<div class="relative w-full aspect-[4/3] bg-black overflow-hidden">' +
             '<img src="' + escapeHtml(heroImg) + '" class="w-full h-full object-cover">' +
-            '<div class="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent flex flex-col justify-end p-4">' +
-              '<span class="font-mono-tag text-[8px] text-amber-400 font-bold uppercase tracking-widest block mb-1">⭐ HERO MOMENT</span>' +
-              (heroCaption ? ('<p class="text-xs text-white font-medium italic">“' + escapeHtml(heroCaption) + '”</p>') : '') +
+            '<div class="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent flex flex-col justify-end p-3.5">' +
+              '<span class="font-mono-tag text-[9px] text-amber-400 font-bold uppercase tracking-[0.1em] block mb-1">HERO MOMENT</span>' +
+              (heroCaption ? ('<p class="text-[12.5px] text-zinc-100 font-medium">“' + escapeHtml(heroCaption) + '”</p>') : '') +
             '</div>' +
           '</div>';
       } else {
