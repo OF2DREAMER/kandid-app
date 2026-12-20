@@ -367,7 +367,43 @@
   from { opacity: 0; transform: scale(0.96); }
   to { opacity: 1; transform: scale(1); }
 }
+
+/* Pre-paint auth boot guard: prevents inner home flash before onboarding resolves */
+html.kandid-auth-anon #mainGlobalHeader,
+html.kandid-auth-anon #mainViewport,
+html.kandid-auth-anon #unifiedDock,
+html.kandid-auth-checking #mainGlobalHeader,
+html.kandid-auth-checking #mainViewport,
+html.kandid-auth-checking #unifiedDock {
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+html.kandid-auth-anon #onboardingFlow {
+  display: flex !important;
+}
+html.kandid-auth-checking #appContainer {
+  background-color: #09090b !important;
+}
 </style>
+<script>
+  (function () {
+    try {
+      var keys = ['kindid_jwt_token', 'kandid_jwt_token', 'kandid_token'];
+      var tok = '';
+      for (var i = 0; i < keys.length && !tok; i++) {
+        var lv = localStorage.getItem(keys[i]);
+        if (typeof lv === 'string' && lv.trim() && lv.trim() !== 'null' && lv.trim() !== 'undefined') tok = lv.trim();
+      }
+      for (var j = 0; j < keys.length && !tok; j++) {
+        var sv = sessionStorage.getItem(keys[j]);
+        if (typeof sv === 'string' && sv.trim() && sv.trim() !== 'null' && sv.trim() !== 'undefined') tok = sv.trim();
+      }
+      document.documentElement.classList.add(tok ? 'kandid-auth-checking' : 'kandid-auth-anon');
+    } catch (e) {
+      document.documentElement.classList.add('kandid-auth-anon');
+    }
+  })();
+</script>
 </head>
 <body class="antialiased select-none text-zinc-100">
 
