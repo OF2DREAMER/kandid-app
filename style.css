@@ -4676,3 +4676,6 @@ video,
 .z-\[155\] { z-index: 155; }
 .h-\[34px\] { height: 34px; }
 .max-h-\[85vh\] { max-height: 85vh; }
+.pl-1 { padding-left: 0.25rem; }
+.text-\[14px\] { font-size: 14px; }
+.text-\[16px\] { font-size: 16px; }
