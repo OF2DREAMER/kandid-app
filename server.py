@@ -525,15 +525,11 @@ def get_user_joined_communities(cursor, user_id, public_only=False):
         WHERE (cm.user_id IS NOT NULL OR c.creator_id = ?)
           AND (c.status IS NULL OR LOWER(TRIM(c.status)) != 'closed')
           AND (c.moderation_status IS NULL OR LOWER(TRIM(c.moderation_status)) NOT IN ('hidden', 'removed', 'suspended', 'archived'))
-          AND NOT EXISTS (
-              SELECT 1 FROM community_suspensions cs
-              WHERE cs.user_id = ?
-                AND (cs.community_id = c.id OR LOWER(cs.community_id) = LOWER(c.name))
-          )
           {visibility_clause}
         ORDER BY c.created_at DESC
-    """, (user_id, user_id, user_id))
-    return [dict(r) for r in cursor.fetchall()]
+    """, (user_id, user_id))
+    rows = [dict(r) for r in cursor.fetchall()]
+    return [r for r in rows if not is_user_community_suspended(cursor, r, user_id)]
 
 def _load_community_discover_post_counts(cursor, community_names, seven_days_ago_iso):
     """Batch-load (recent_moments_count, total_moments_count) per exact community name.
@@ -664,85 +660,175 @@ def _batch_load_friendship_statuses(cursor, viewer_id, person_ids):
     return statuses
 
 
+def _community_name_is_unique(cursor, community_name, exclude_id=None):
+    """Return True when a normalized community name has no other matching community."""
+    norm = str(community_name or "").strip().lower()
+    if not norm:
+        return False
+    if exclude_id is None:
+        cursor.execute(
+            "SELECT COUNT(*) FROM communities WHERE LOWER(TRIM(name)) = ?",
+            (norm,),
+        )
+        row = cursor.fetchone()
+        return int(row[0] if row else 0) == 1
+    cursor.execute(
+        "SELECT 1 FROM communities WHERE LOWER(TRIM(name)) = ? AND id != ? LIMIT 1",
+        (norm, exclude_id),
+    )
+    return cursor.fetchone() is None
+
+
+def _community_membership_legacy_key(cursor, community_row):
+    """Return the normalized legacy name key only when it is collision-safe.
+
+    A legacy name key is eligible only when no other community has the same
+    normalized name and no other community's canonical ID matches it.
+    """
+    if not isinstance(community_row, dict):
+        community_row = dict(community_row)
+    cid = str(community_row.get("id") or "").strip()
+    name = str(community_row.get("name") or "").strip()
+    if not cid or not name:
+        return None
+    norm = name.lower()
+    if not _community_name_is_unique(cursor, name, exclude_id=cid):
+        return None
+    cursor.execute(
+        "SELECT 1 FROM communities WHERE LOWER(TRIM(id)) = ? AND id != ? LIMIT 1",
+        (norm, cid),
+    )
+    if cursor.fetchone() is not None:
+        return None
+    return norm
+
+
+def _community_member_role_from_row(row):
+    """Normalize one community_members row into a role or None for inactive rows."""
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        role_val = row.get("role")
+        status_val = row.get("status")
+    else:
+        role_val = row["role"]
+        status_val = row["status"]
+    if status_val is not None and str(status_val).strip().lower() != "active":
+        return None
+    norm_role = str(role_val or "member").strip().lower()
+    if norm_role in ("owner", "admin", "creator", "moderator", "member"):
+        return norm_role
+    return "member"
+
+
+def _community_safe_keys(cursor, community_ref):
+    """Return (canonical_id, canonical_name, safe normalized keys) for a community."""
+    if isinstance(community_ref, dict):
+        comm = dict(community_ref)
+    else:
+        comm = resolve_community_canonical(cursor, community_ref)
+    if not comm:
+        ref = str(community_ref or "").strip()
+        return ref, "", ([ref.lower()] if ref else [])
+    cid = str(comm.get("id") or "").strip()
+    cname = str(comm.get("name") or "").strip()
+    keys = []
+    if cid:
+        keys.append(cid.lower())
+    legacy = _community_membership_legacy_key(cursor, comm)
+    if legacy and legacy not in keys:
+        keys.append(legacy)
+    return cid, cname, keys
+
+
+def _community_membership_scope(cursor, community_ref):
+    """Return SQL predicate and params scoped to canonical membership plus safe legacy rows."""
+    cid, _, keys = _community_safe_keys(cursor, community_ref)
+    if not cid:
+        return "1 = 0", ()
+    clauses = ["community_id = ?"]
+    params = [cid]
+    for key in keys:
+        if key and key != cid.lower():
+            clauses.append("LOWER(TRIM(community_id)) = ?")
+            params.append(key)
+    return "(" + " OR ".join(clauses) + ")", tuple(params)
+
+
 def _batch_search_community_roles(cursor, community_rows, user_id):
     """Batch-resolve user roles across already-fetched community records.
 
-    Preserves creator->owner, admin/moderator/member roles, legacy NULL membership
-    status as active, non-active exclusions (pending/rejected/left), and suspension
-    checks matching both community ID and case-insensitive legacy community name.
-    Suspended creators and members always resolve to None.
+    Uses the same canonical-first and collision-safe legacy rules as
+    get_user_community_role(). Inactive canonical rows block legacy fallback.
     """
     if not user_id or not community_rows:
         return {}
-    lookup_keys = []
-    has_ids = False
+
+    prepared = []
+    lookup_keys = set()
     for c in community_rows:
-        cid = c.get("id")
-        cname = c.get("name")
-        if cid:
-            has_ids = True
-            lookup_keys.append(cid)
-        if cname:
-            lookup_keys.append(cname)
-    lookup_keys = list(dict.fromkeys(lookup_keys))
-    if not has_ids:
+        c = dict(c) if not isinstance(c, dict) else c
+        cid = str(c.get("id") or "").strip()
+        if not cid:
+            continue
+        legacy = _community_membership_legacy_key(cursor, c)
+        prepared.append((c, cid, legacy))
+        lookup_keys.add(cid.lower())
+        if legacy:
+            lookup_keys.add(legacy)
+
+    if not prepared:
         return {}
 
-    suspended_raw = set()
-    suspended_lower = set()
+    suspended_norm = set()
     cursor.execute(
         "SELECT community_id FROM community_suspensions WHERE user_id = ?",
         (user_id,),
     )
     for srow in cursor.fetchall():
-        val = srow[0]
+        val = str(srow[0] or "").strip().lower()
         if val:
-            val_s = str(val)
-            suspended_raw.add(val_s)
-            suspended_lower.add(val_s.strip().lower())
+            suspended_norm.add(val)
 
-    members_by_key = {}
-    ph = ",".join("?" for _ in lookup_keys)
-    cursor.execute(
-        f"""
-        SELECT community_id, role, status
-        FROM community_members
-        WHERE community_id IN ({ph}) AND user_id = ?
-        """,
-        (*lookup_keys, user_id),
-    )
-    for mrow in cursor.fetchall():
-        mcid = mrow[0]
-        raw_role = mrow[1]
-        m_status = mrow[2]
-        if m_status is not None and str(m_status).strip().lower() != "active":
-            continue
-        norm_role = (raw_role or "member").strip().lower()
-        if norm_role not in ("owner", "admin", "creator", "moderator", "member"):
-            norm_role = "member"
-        members_by_key[mcid] = norm_role
+    exact_rows = {}
+    legacy_rows = {}
+    if lookup_keys:
+        ph = ",".join("?" for _ in lookup_keys)
+        cursor.execute(
+            f"""
+            SELECT community_id, role, status
+            FROM community_members
+            WHERE user_id = ?
+              AND LOWER(TRIM(community_id)) IN ({ph})
+            """,
+            (user_id, *sorted(lookup_keys)),
+        )
+        for mrow in cursor.fetchall():
+            raw_key = str(mrow[0] or "")
+            exact_rows[raw_key] = mrow
+            legacy_rows.setdefault(raw_key.strip().lower(), []).append(mrow)
 
     roles_by_cid = {}
-    for c in community_rows:
-        cid = c.get("id")
-        if not cid:
-            continue
-        cname = c.get("name") or ""
-        is_suspended = (
-            cid in suspended_raw
-            or str(cid).strip().lower() in suspended_lower
-            or (cname and (cname in suspended_raw or str(cname).strip().lower() in suspended_lower))
-        )
-        if is_suspended:
+    for c, cid, legacy in prepared:
+        suspension_keys = {cid.lower()}
+        if legacy:
+            suspension_keys.add(legacy)
+        if suspension_keys & suspended_norm:
             roles_by_cid[cid] = None
             continue
         creator_id = c.get("creator_id")
         if creator_id and creator_id == user_id:
             roles_by_cid[cid] = "owner"
             continue
-        role = members_by_key.get(cid)
-        if role is None and cname:
-            role = members_by_key.get(cname)
+        exact = exact_rows.get(cid)
+        if exact is not None:
+            roles_by_cid[cid] = _community_member_role_from_row(exact)
+            continue
+        role = None
+        if legacy:
+            rows = legacy_rows.get(legacy) or []
+            if len(rows) == 1:
+                role = _community_member_role_from_row(rows[0])
         roles_by_cid[cid] = role
     return roles_by_cid
 
@@ -766,89 +852,634 @@ def _batch_load_moment_reactions(cursor, moment_ids):
             reactions_by_post[pid][row[1]] = int(row[2] or 0)
     return reactions_by_post
 
-def get_user_community_role(community_id, user_id, cursor):
+def resolve_community_canonical(cursor, community_ref):
+    """Resolve a community ID or unique exact community name to one canonical row.
+
+    Canonical IDs are authoritative. Ambiguous or missing references fail closed.
     """
-    Server-authoritative role resolution.
-    Returns: 'owner', 'admin', 'creator', 'member', or None.
-    """
-    if not community_id or not user_id:
+    ref = str(community_ref or "").strip()
+    if not ref:
         return None
-
-    # 1. Check community identity
-    cursor.execute("SELECT id, creator_id, creator_handle, name, visibility, type FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (community_id, str(community_id).lower(), community_id))
-    crow = cursor.fetchone()
-    resolved_cid = crow["id"] if crow else community_id
-
-    # Check if user has an active community suspension
-    cursor.execute("""
-        SELECT 1 FROM community_suspensions
-        WHERE user_id = ? AND (community_id = ? OR community_id = ?)
-    """, (user_id, resolved_cid, community_id))
-    if cursor.fetchone():
+    cursor.execute("SELECT * FROM communities WHERE id = ? LIMIT 1", (ref,))
+    row = cursor.fetchone()
+    if row is not None:
+        return dict(row)
+    norm = ref.lower()
+    cursor.execute(
+        "SELECT * FROM communities WHERE LOWER(TRIM(id)) = ? ORDER BY id LIMIT 2",
+        (norm,),
+    )
+    rows = cursor.fetchall()
+    if len(rows) == 1:
+        return dict(rows[0])
+    if len(rows) > 1:
         return None
-
-    if crow:
-        if crow["creator_id"] and crow["creator_id"] == user_id:
-            return "owner"
-
-    # 2. Check community_members table (treat legacy NULL status as active)
-    cursor.execute("SELECT role, status FROM community_members WHERE (community_id = ? OR community_id = ?) AND user_id = ?", 
-                   (community_id, resolved_cid, user_id))
-    mrow = cursor.fetchone()
-    if mrow:
-        m_status = mrow["status"]
-        if m_status is not None and str(m_status).strip().lower() != "active":
-            return None
-        role = (mrow["role"] or "member").lower()
-        if role in ("owner", "admin", "creator", "moderator", "member"):
-            return role
-        return "member"
+    cursor.execute(
+        "SELECT * FROM communities WHERE LOWER(TRIM(name)) = ? ORDER BY id LIMIT 2",
+        (norm,),
+    )
+    rows = cursor.fetchall()
+    if len(rows) == 1:
+        return dict(rows[0])
     return None
 
 
+def resolve_invite_community_canonical(cursor, community_ref):
+    """Resolve an invite community reference, failing closed on name/ID collisions.
+
+    Invite rows may store a legacy community name. If that name matches another
+    community's canonical ID, or if a canonical ID also matches another
+    community's legacy name, the reference is ambiguous and must not resolve.
+    """
+    ref = str(community_ref or "").strip()
+    if not ref:
+        return None
+    norm = ref.lower()
+    cursor.execute(
+        "SELECT * FROM communities WHERE LOWER(TRIM(id)) = ? ORDER BY id LIMIT 2",
+        (norm,),
+    )
+    id_rows = cursor.fetchall()
+    cursor.execute(
+        "SELECT * FROM communities WHERE LOWER(TRIM(name)) = ? ORDER BY id LIMIT 2",
+        (norm,),
+    )
+    name_rows = cursor.fetchall()
+    if id_rows:
+        if len(id_rows) > 1:
+            return None
+        id_row = id_rows[0]
+        for nrow in name_rows:
+            if nrow["id"] != id_row["id"]:
+                return None
+        return dict(id_row)
+    if len(name_rows) == 1:
+        return dict(name_rows[0])
+    return None
+
+
+def _community_is_closed_or_archived(comm):
+    """Return True when a community is closed or archived."""
+    if not comm:
+        return False
+    status = str(comm.get("status") or "").strip().lower()
+    mod_status = str(comm.get("moderation_status") or "").strip().lower()
+    return status == "closed" or mod_status == "archived"
+
+
+def _community_admission_block_reason(comm):
+    """Return 'closed', 'restricted', or None for community admission.
+
+    Closed/archived communities keep the existing COMMUNITY_CLOSED contract.
+    Hidden/removed/suspended communities keep the hidden-community NOT_FOUND
+    contract used by direct join and room access.
+    """
+    if not comm:
+        return None
+    status = str(comm.get("status") or "").strip().lower()
+    mod_status = str(comm.get("moderation_status") or "").strip().lower()
+    if status == "closed" or mod_status == "archived":
+        return "closed"
+    if mod_status in ("hidden", "removed", "suspended"):
+        return "restricted"
+    return None
+
+
+def _community_admission_blocked(comm):
+    """Return True when community state blocks all new admission."""
+    return _community_admission_block_reason(comm) is not None
+
+
+def _community_suspension_keys(cursor, community_ref):
+    """Return canonical ID, canonical name, and collision-safe suspension keys."""
+    return _community_safe_keys(cursor, community_ref)
+
+
+def is_user_community_suspended(cursor, community_ref, user_id):
+    """Check suspensions by canonical community ID and safe legacy name keys."""
+    if not user_id:
+        return False
+    _, _, keys = _community_suspension_keys(cursor, community_ref)
+    normalized = list(dict.fromkeys(str(k).strip().lower() for k in keys if str(k).strip()))
+    if not normalized:
+        return False
+    placeholders = ",".join("?" for _ in normalized)
+    cursor.execute(
+        f"""
+        SELECT 1 FROM community_suspensions
+        WHERE user_id = ?
+          AND LOWER(TRIM(community_id)) IN ({placeholders})
+        LIMIT 1
+        """,
+        (user_id, *normalized),
+    )
+    return bool(cursor.fetchone())
+
+
+def delete_user_community_suspensions(cursor, community_ref, user_id):
+    """Delete canonical and collision-safe legacy suspension rows for one user."""
+    if not user_id:
+        return 0
+    _, _, keys = _community_suspension_keys(cursor, community_ref)
+    normalized = list(dict.fromkeys(str(k).strip().lower() for k in keys if str(k).strip()))
+    if not normalized:
+        return 0
+    placeholders = ",".join("?" for _ in normalized)
+    cursor.execute(
+        f"DELETE FROM community_suspensions WHERE user_id = ? AND LOWER(TRIM(community_id)) IN ({placeholders})",
+        (user_id, *normalized),
+    )
+    return cursor.rowcount
+
+
+def _post_belongs_to_canonical_community(cursor, post_id, canonical_community_id):
+    """Return True only when a post's own community references resolve to the canonical community."""
+    cursor.execute(
+        "SELECT primary_community_id, context_community_id FROM posts WHERE id = ? LIMIT 1",
+        (post_id,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return False
+    for ref in (row["primary_community_id"], row["context_community_id"]):
+        ref_s = str(ref or "").strip()
+        if not ref_s:
+            continue
+        comm = resolve_community_canonical(cursor, ref_s)
+        if comm and str(comm.get("id") or "") == str(canonical_community_id or ""):
+            return True
+    return False
+
+
+def get_user_community_role(community_id, user_id, cursor):
+    """
+    Server-authoritative role resolution.
+    Returns: 'owner', 'admin', 'creator', 'moderator', 'member', or None.
+    """
+    comm_ref = str(community_id or "").strip()
+    if not comm_ref or not user_id:
+        return None
+
+    crow = resolve_community_canonical(cursor, comm_ref)
+    if not crow:
+        return None
+    resolved_cid = str(crow.get("id") or "").strip()
+    if not resolved_cid:
+        return None
+
+    if is_user_community_suspended(cursor, resolved_cid, user_id):
+        return None
+
+    if crow.get("creator_id") and crow["creator_id"] == user_id:
+        return "owner"
+
+    # Exact canonical membership is authoritative and blocks legacy fallback.
+    cursor.execute(
+        "SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?",
+        (resolved_cid, user_id),
+    )
+    mrow = cursor.fetchone()
+    if mrow is not None:
+        return _community_member_role_from_row(mrow)
+
+    # Legacy name-keyed fallback only when the normalized name is collision-safe.
+    legacy = _community_membership_legacy_key(cursor, crow)
+    if legacy:
+        cursor.execute(
+            "SELECT role, status FROM community_members WHERE LOWER(TRIM(community_id)) = ? AND user_id = ?",
+            (legacy, user_id),
+        )
+        rows = cursor.fetchall()
+        if len(rows) == 1:
+            return _community_member_role_from_row(rows[0])
+    return None
+
+
+def _invite_inviter_is_eligible(cursor, community_ref, inviter_user_id):
+    """Return True only when the inviter is still active and keeps invite rights.
+
+    Private communities require an active owner/admin or the creator; public
+    communities require an active member or creator. Platform admins remain
+    eligible. Suspended, removed, demoted, banned, or deleted inviters fail.
+    """
+    if not inviter_user_id:
+        return False
+    comm = resolve_community_canonical(cursor, community_ref)
+    if not comm:
+        return False
+    cid = str(comm.get("id") or "").strip()
+    if not cid:
+        return False
+    cursor.execute(
+        "SELECT id, role, account_status FROM users WHERE id = ? LIMIT 1",
+        (inviter_user_id,),
+    )
+    inviter = cursor.fetchone()
+    if not inviter:
+        return False
+    inv_role = str(inviter["role"] or "").strip().lower()
+    inv_status = str(inviter["account_status"] or "active").strip().lower()
+    if inv_role == "banned" or inv_status in ("suspended", "banned", "deleted"):
+        return False
+    if _community_admission_blocked(comm):
+        return False
+    if is_user_community_suspended(cursor, cid, inviter_user_id):
+        return False
+    if inv_role == "admin":
+        return True
+    role = get_user_community_role(cid, inviter_user_id, cursor)
+    if not role:
+        return False
+    if str(comm.get("visibility") or "public").strip().lower() == "private":
+        return role in ("owner", "admin", "creator")
+    return role in ("owner", "admin", "creator", "moderator", "member")
+
+
+def _community_creator_exists(cursor, community):
+    """Return False when creator data is missing/invalid or the creator user is gone."""
+    creator_id = str((community or {}).get("creator_id") or "").strip()
+    if not creator_id:
+        return False
+    cursor.execute("SELECT 1 FROM users WHERE id = ? LIMIT 1", (creator_id,))
+    return bool(cursor.fetchone())
+
+
+def _begin_write_transaction(conn):
+    """Start an explicit SQLite write transaction before eligibility reads.
+
+    PostgreSQL transactions begin on the first statement and are serialized by
+    row locks acquired through _lock_community_rows/_lock_invite_rows.
+    """
+    if not _is_postgres_connection(conn) and isinstance(conn, sqlite3.Connection):
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+
+
+def _lock_user_rows(conn, cursor, user_ids):
+    """Lock user rows in sorted ID order before community/invite locks.
+
+    Core lock order: attachment advisory locks (when used by the route) ->
+    users (sorted) -> communities (sorted) -> community_invites (sorted)
+    -> dependent rows.
+    """
+    ids = sorted({str(uid).strip() for uid in (user_ids or []) if str(uid or "").strip()})
+    _begin_write_transaction(conn)
+    locked = {}
+    if not ids:
+        return locked
+    if _is_postgres_connection(conn):
+        for uid in ids:
+            cursor.execute("SELECT * FROM users WHERE id = ? FOR UPDATE", (uid,))
+            row = cursor.fetchone()
+            if row is not None:
+                locked[uid] = dict(row)
+    else:
+        for uid in ids:
+            cursor.execute("SELECT * FROM users WHERE id = ?", (uid,))
+            row = cursor.fetchone()
+            if row is not None:
+                locked[uid] = dict(row)
+    return locked
+
+
+def _lock_user_row(conn, cursor, user_id):
+    """Lock one user row before community/invite locks."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return None
+    return _lock_user_rows(conn, cursor, [uid]).get(uid)
+
+
+def _lock_community_rows(conn, cursor, community_ids):
+    """Lock canonical community rows in sorted ID order.
+
+    Lock order is always: users (when applicable) -> communities (sorted)
+    -> community_invites (sorted) -> membership/user/audit rows.
+    """
+    ids = sorted({str(cid).strip() for cid in (community_ids or []) if str(cid or "").strip()})
+    _begin_write_transaction(conn)
+    locked = {}
+    if not ids:
+        return locked
+    if _is_postgres_connection(conn):
+        for cid in ids:
+            cursor.execute("SELECT * FROM communities WHERE id = ? FOR UPDATE", (cid,))
+            row = cursor.fetchone()
+            if row is not None:
+                locked[cid] = dict(row)
+    else:
+        for cid in ids:
+            cursor.execute("SELECT * FROM communities WHERE id = ?", (cid,))
+            row = cursor.fetchone()
+            if row is not None:
+                locked[cid] = dict(row)
+    return locked
+
+
+def _lock_invite_rows(conn, cursor, invite_ids):
+    """Lock invite rows in sorted ID order after community locks are held."""
+    ids = sorted({str(iid).strip() for iid in (invite_ids or []) if str(iid or "").strip()})
+    _begin_write_transaction(conn)
+    locked = {}
+    if not ids:
+        return locked
+    if _is_postgres_connection(conn):
+        for iid in ids:
+            cursor.execute("SELECT * FROM community_invites WHERE id = ? FOR UPDATE", (iid,))
+            row = cursor.fetchone()
+            if row is not None:
+                locked[iid] = dict(row)
+    else:
+        for iid in ids:
+            cursor.execute("SELECT * FROM community_invites WHERE id = ?", (iid,))
+            row = cursor.fetchone()
+            if row is not None:
+                locked[iid] = dict(row)
+    return locked
+
+
+def _resolve_and_lock_community(conn, cursor, community_ref):
+    """Resolve then lock one canonical community in the caller's transaction."""
+    _begin_write_transaction(conn)
+    comm = resolve_community_canonical(cursor, community_ref)
+    if not comm:
+        return None
+    cid = comm.get("id")
+    if not cid:
+        return None
+    locked = _lock_community_rows(conn, cursor, [cid])
+    return locked.get(cid) or dict(comm)
+
+
+def _insert_invite_event_strict(cursor, invite_id, invite_code, event_type, user_id=""):
+    """Insert an invite audit event without committing or swallowing failures."""
+    event_id = f"ievt_{uuid.uuid4().hex[:12]}"
+    cursor.execute("""
+        INSERT INTO community_invite_events (id, invite_id, invite_code, event_type, user_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (event_id, invite_id, invite_code, event_type, user_id, datetime.now().isoformat()))
+
+
+def _permanently_revoke_invite(cursor, invite, event_type="revoked_inviter_ineligible", actor_user_id=""):
+    """Permanently mark one active invite revoked and insert its audit event.
+
+    Assumes the caller holds the invite lock and owns the transaction. Returns
+    True only when this call changed an active invite to revoked.
+    """
+    if not invite or not invite.get("id"):
+        return False
+    cursor.execute(
+        "UPDATE community_invites SET status = 'revoked' WHERE id = ? AND status = 'active'",
+        (invite["id"],),
+    )
+    if cursor.rowcount == 0:
+        return False
+    _insert_invite_event_strict(
+        cursor, invite["id"], invite.get("invite_code", ""), event_type, actor_user_id or ""
+    )
+    return True
+
+
+def _revoke_ineligible_invites_for_community(conn, cursor, community_id, inviter_user_id=None, actor_user_id=""):
+    """Revoke active invites for a canonical community whose inviter is ineligible.
+
+    The caller must already hold the community lock and a write transaction.
+    Legacy invite community references are resolved canonically before removal.
+    """
+    _begin_write_transaction(conn)
+    cid = str(community_id or "").strip()
+    if not cid:
+        return []
+    cursor.execute("SELECT name FROM communities WHERE id = ? LIMIT 1", (cid,))
+    crow = cursor.fetchone()
+    if not crow:
+        return []
+    comm_name = str(crow["name"] if not isinstance(crow, tuple) else crow[0] or "").strip()
+    cursor.execute("""
+        SELECT * FROM community_invites
+        WHERE status = 'active'
+          AND (
+              community_id = ?
+              OR LOWER(TRIM(community_id)) IN (LOWER(TRIM(?)), LOWER(TRIM(?)))
+          )
+        ORDER BY id
+    """, (cid, cid, comm_name))
+    candidates = [dict(r) for r in cursor.fetchall()]
+    if not candidates:
+        return []
+    locked_invites = _lock_invite_rows(conn, cursor, [inv["id"] for inv in candidates])
+    revoked = []
+    for iid in sorted(locked_invites):
+        inv = locked_invites[iid]
+        if inv.get("status") != "active":
+            continue
+        if inviter_user_id and inv.get("inviter_user_id") != inviter_user_id:
+            continue
+        resolved = resolve_invite_community_canonical(cursor, inv.get("community_id"))
+        if not resolved or resolved.get("id") != cid:
+            continue
+        if not _invite_inviter_is_eligible(cursor, cid, inv.get("inviter_user_id")):
+            if _permanently_revoke_invite(cursor, inv, "revoked_inviter_ineligible", actor_user_id):
+                revoked.append(inv.get("invite_code"))
+    return revoked
+
+
+def _active_invite_community_ids_for_inviter(conn, cursor, inviter_user_id):
+    """Return canonical community IDs with active invites by one inviter.
+
+    Callers must hold the inviter's user-row lock so no concurrent invite
+    creation can commit between this snapshot and the admin change.
+    """
+    _begin_write_transaction(conn)
+    _lock_user_row(conn, cursor, inviter_user_id)
+    cursor.execute(
+        "SELECT DISTINCT community_id FROM community_invites WHERE status = 'active' AND inviter_user_id = ?",
+        (inviter_user_id,),
+    )
+    cids = set()
+    for row in cursor.fetchall():
+        ref = row[0]
+        comm = resolve_invite_community_canonical(cursor, ref)
+        if comm and comm.get("id"):
+            cids.add(comm["id"])
+    return sorted(cids)
+
+
+def _cleanup_ineligible_invites_in_tx(conn, cursor):
+    """Revoke all active invites with ineligible inviters inside caller's tx."""
+    _begin_write_transaction(conn)
+    cursor.execute("SELECT * FROM community_invites WHERE status = 'active' ORDER BY id")
+    initial = [dict(r) for r in cursor.fetchall()]
+    if not initial:
+        return []
+    canonical_by_invite = {}
+    community_ids = set()
+    for inv in initial:
+        comm = resolve_invite_community_canonical(cursor, inv.get("community_id"))
+        if comm and comm.get("id"):
+            canonical_by_invite[inv["id"]] = comm["id"]
+            community_ids.add(comm["id"])
+    if not community_ids:
+        return []
+    _lock_community_rows(conn, cursor, sorted(community_ids))
+    locked_invites = _lock_invite_rows(conn, cursor, [inv["id"] for inv in initial])
+    revoked = []
+    for iid in sorted(locked_invites):
+        inv = locked_invites[iid]
+        if inv.get("status") != "active":
+            continue
+        cid = canonical_by_invite.get(iid)
+        if not cid:
+            continue
+        if not _invite_inviter_is_eligible(cursor, cid, inv.get("inviter_user_id")):
+            if _permanently_revoke_invite(cursor, inv, "revoked_inviter_ineligible", ""):
+                revoked.append(inv.get("invite_code"))
+    return revoked
+
+
+def _rollback_and_close(conn):
+    """Roll back any open transaction and release the connection safely."""
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def cleanup_ineligible_invites():
+    """Idempotent standalone cleanup for existing active invites with ineligible inviters."""
+    conn = get_db()
+    cursor = conn.cursor()
+    try:
+        revoked = _cleanup_ineligible_invites_in_tx(conn, cursor)
+        conn.commit()
+        return revoked
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _resolve_moment_capture_community(cursor, target_comm_key, user, is_perspective_capture):
-    """Resolve community eligibility, safety blocks, suspensions, mutes, and role in one SQL round trip."""
+    """Resolve community eligibility, safety blocks, suspensions, mutes, and role.
+
+    Runs one SQL query. Canonical IDs take precedence; legacy name keys are
+    used only when the normalized name is collision-safe.
+    """
     uid = user["id"]
-    key_lower = target_comm_key.lower()
+    ref = str(target_comm_key or "").strip()
+    norm = ref.lower()
     cursor.execute(
         """
         SELECT c.*,
                CASE
-                   WHEN c.creator_id IS NOT NULL AND c.creator_id != '' AND c.creator_id != ?
-                    AND EXISTS (
-                        SELECT 1 FROM blocks b
-                        WHERE (b.user_id = ? AND b.blocked_user_id = c.creator_id)
-                           OR (b.user_id = c.creator_id AND b.blocked_user_id = ?)
-                    )
-                   THEN 1 ELSE 0
+                 WHEN c.id = ? THEN 0
+                 WHEN LOWER(TRIM(c.id)) = ? THEN 1
+                 WHEN LOWER(TRIM(c.name)) = ?
+                  AND (SELECT COUNT(*) FROM communities c2
+                       WHERE LOWER(TRIM(c2.name)) = LOWER(TRIM(c.name))) = 1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM communities c2
+                      WHERE c2.id != c.id
+                        AND LOWER(TRIM(c2.id)) = LOWER(TRIM(c.name))
+                  )
+                 THEN 2
+                 ELSE 3
+               END AS match_rank,
+               CASE
+                 WHEN c.creator_id IS NOT NULL AND c.creator_id != '' AND c.creator_id != ?
+                  AND EXISTS (
+                      SELECT 1 FROM blocks b
+                      WHERE (b.user_id = ? AND b.blocked_user_id = c.creator_id)
+                         OR (b.user_id = c.creator_id AND b.blocked_user_id = ?)
+                  )
+                 THEN 1 ELSE 0
                END AS is_creator_blocked,
                CASE
-                   WHEN EXISTS (
-                       SELECT 1 FROM community_suspensions cs
-                       WHERE cs.user_id = ?
-                         AND (cs.community_id = c.id OR LOWER(cs.community_id) = LOWER(c.name))
-                   )
-                   THEN 1 ELSE 0
+                 WHEN EXISTS (
+                     SELECT 1 FROM community_suspensions cs
+                     WHERE cs.user_id = ?
+                       AND LOWER(TRIM(cs.community_id)) = LOWER(TRIM(c.id))
+                 )
+                 OR (
+                     NOT EXISTS (
+                         SELECT 1 FROM communities c2
+                         WHERE c2.id != c.id
+                           AND LOWER(TRIM(c2.id)) = LOWER(TRIM(c.name))
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM communities c2
+                         WHERE c2.id != c.id
+                           AND LOWER(TRIM(c2.name)) = LOWER(TRIM(c.name))
+                     )
+                     AND EXISTS (
+                         SELECT 1 FROM community_suspensions cs
+                         WHERE cs.user_id = ?
+                           AND LOWER(TRIM(cs.community_id)) = LOWER(TRIM(c.name))
+                     )
+                 )
+                 THEN 1 ELSE 0
                END AS is_suspended,
                CASE
-                   WHEN EXISTS (
-                       SELECT 1 FROM community_mutes cmute
-                       WHERE cmute.user_id = ?
-                         AND cmute.target_type = 'community'
-                         AND cmute.target_id = c.id
-                   )
-                   THEN 1 ELSE 0
+                 WHEN EXISTS (
+                     SELECT 1 FROM community_mutes cmute
+                     WHERE cmute.user_id = ?
+                       AND cmute.target_type = 'community'
+                       AND cmute.target_id = c.id
+                 )
+                 THEN 1 ELSE 0
                END AS is_muted,
-               cm.status AS member_status,
-               cm.role AS member_role
+               (SELECT cm.status FROM community_members cm
+                WHERE cm.community_id = c.id AND cm.user_id = ? LIMIT 1) AS member_status,
+               (SELECT cm.role FROM community_members cm
+                WHERE cm.community_id = c.id AND cm.user_id = ? LIMIT 1) AS member_role,
+               (SELECT COUNT(*) FROM community_members cm
+                WHERE LOWER(TRIM(cm.community_id)) = LOWER(TRIM(c.name))
+                  AND cm.user_id = ?) AS legacy_member_count,
+               (SELECT cm.status FROM community_members cm
+                WHERE LOWER(TRIM(cm.community_id)) = LOWER(TRIM(c.name))
+                  AND cm.user_id = ? LIMIT 1) AS legacy_member_status,
+               (SELECT cm.role FROM community_members cm
+                WHERE LOWER(TRIM(cm.community_id)) = LOWER(TRIM(c.name))
+                  AND cm.user_id = ? LIMIT 1) AS legacy_member_role,
+               CASE
+                 WHEN NOT EXISTS (
+                     SELECT 1 FROM communities c2
+                     WHERE c2.id != c.id
+                       AND (
+                           LOWER(TRIM(c2.name)) = LOWER(TRIM(c.name))
+                           OR LOWER(TRIM(c2.id)) = LOWER(TRIM(c.name))
+                       )
+                 )
+                 THEN 1 ELSE 0
+               END AS legacy_key_safe
         FROM communities c
-        LEFT JOIN community_members cm
-          ON cm.community_id = c.id AND cm.user_id = ?
-        WHERE c.id = ? OR LOWER(c.name) = ? OR c.name = ?
-        ORDER BY CASE WHEN c.id = ? THEN 0 WHEN c.name = ? THEN 1 ELSE 2 END
+        WHERE c.id = ? OR LOWER(TRIM(c.id)) = ? OR LOWER(TRIM(c.name)) = ?
+        ORDER BY match_rank ASC, c.id ASC
         LIMIT 1
         """,
-        (uid, uid, uid, uid, uid, uid, target_comm_key, key_lower, target_comm_key, target_comm_key, target_comm_key),
+        (
+            ref, norm, norm,
+            uid, uid, uid,
+            uid, uid,
+            uid,
+            uid,
+            uid,
+            uid,
+            uid,
+            uid,
+            ref, norm, norm,
+        ),
     )
     row = cursor.fetchone()
     if not row:
@@ -859,6 +1490,12 @@ def _resolve_moment_capture_community(cursor, target_comm_key, user, is_perspect
         })
 
     row_d = dict(row)
+    if int(row_d.get("match_rank") or 0) >= 3:
+        return None, (404, {
+            "success": False,
+            "error": "Target community not found.",
+            "code": "COMMUNITY_NOT_FOUND",
+        })
     if int(row_d.get("is_creator_blocked") or 0):
         return None, (403, {
             "success": False,
@@ -890,6 +1527,16 @@ def _resolve_moment_capture_community(cursor, target_comm_key, user, is_perspect
         user_role = "owner"
     elif row_d.get("member_role") is not None:
         norm_role = (row_d.get("member_role") or "member").strip().lower()
+        user_role = norm_role if norm_role in ("owner", "admin", "creator", "moderator", "member") else "member"
+    elif int(row_d.get("legacy_key_safe") or 0) == 1 and int(row_d.get("legacy_member_count") or 0) == 1:
+        legacy_status = row_d.get("legacy_member_status")
+        if legacy_status is not None and str(legacy_status).strip().lower() != "active":
+            return None, (403, {
+                "success": False,
+                "error": "Your membership in this space is currently restricted.",
+                "code": "COMMUNITY_RESTRICTED",
+            })
+        norm_role = (row_d.get("legacy_member_role") or "member").strip().lower()
         user_role = norm_role if norm_role in ("owner", "admin", "creator", "moderator", "member") else "member"
     else:
         user_role = None
@@ -939,15 +1586,10 @@ def _resolve_community_room_access(cursor, community_param, user):
     if not target:
         return 400, {"success": False, "error": "community_id is required", "code": "BAD_REQUEST"}, None, None, False
 
-    cursor.execute(
-        "SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?",
-        (target, target.lower(), target),
-    )
-    comm_row = cursor.fetchone()
-    if not comm_row:
+    comm = resolve_community_canonical(cursor, target)
+    if not comm:
         return 404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"}, None, None, False
 
-    comm = dict(comm_row)
     mod_status = (comm.get("moderation_status") or "").strip().lower()
     comm_status = (comm.get("status") or "").strip().lower()
     if mod_status in ("hidden", "removed", "suspended"):
@@ -1073,9 +1715,12 @@ def _get_community_room_guidelines(comm_dict):
     return list(DEFAULT_COMMUNITY_ROOM_GUIDELINES)
 
 
-def _get_room_active_members(cursor, actual_cid, creator_id, viewer_id, viewer_blocked_set):
+def _get_room_active_members(cursor, actual_cid, creator_id, viewer_id, viewer_blocked_set, community_name=None):
+    _, _, susp_keys = _community_suspension_keys(cursor, actual_cid)
+    susp_keys = [k for k in susp_keys if k] or [str(actual_cid).strip().lower()]
+    susp_ph = ",".join("?" for _ in susp_keys)
     cursor.execute(
-        """
+        f"""
         SELECT cm.user_id, cm.role, cm.status, cm.joined_at,
                u.name, u.handle, u.avatar_letter, u.role AS user_account_role
         FROM community_members cm
@@ -1085,7 +1730,8 @@ def _get_room_active_members(cursor, actual_cid, creator_id, viewer_id, viewer_b
           AND (u.role IS NULL OR LOWER(TRIM(u.role)) != 'banned')
           AND NOT EXISTS (
               SELECT 1 FROM community_suspensions cs
-              WHERE cs.user_id = cm.user_id AND cs.community_id = ?
+              WHERE cs.user_id = cm.user_id
+                AND LOWER(TRIM(cs.community_id)) IN ({susp_ph})
           )
         ORDER BY
           CASE LOWER(COALESCE(cm.role, 'member'))
@@ -1098,7 +1744,7 @@ def _get_room_active_members(cursor, actual_cid, creator_id, viewer_id, viewer_b
           cm.joined_at ASC,
           u.name ASC
         """,
-        (actual_cid, actual_cid),
+        (actual_cid, *susp_keys),
     )
     rows = [dict(r) for r in cursor.fetchall()]
     seen_ids = set()
@@ -1122,17 +1768,18 @@ def _get_room_active_members(cursor, actual_cid, creator_id, viewer_id, viewer_b
 
     if creator_id and creator_id not in seen_ids:
         cursor.execute(
-            """
+            f"""
             SELECT u.id, u.name, u.handle, u.avatar_letter, u.role AS user_account_role
             FROM users u
             WHERE u.id = ?
               AND (u.role IS NULL OR LOWER(TRIM(u.role)) != 'banned')
               AND NOT EXISTS (
                   SELECT 1 FROM community_suspensions cs
-                  WHERE cs.user_id = u.id AND cs.community_id = ?
+                  WHERE cs.user_id = u.id
+                    AND LOWER(TRIM(cs.community_id)) IN ({susp_ph})
               )
             """,
-            (creator_id, actual_cid),
+            (creator_id, *susp_keys),
         )
         crow = cursor.fetchone()
         if crow:
@@ -1311,17 +1958,7 @@ def _moment_reaction_access_denial(post, user, cursor):
     comm_rows = {}
     missing_assoc = False
     for ref in refs:
-        cursor.execute(
-            "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
-            (ref,),
-        )
-        crow = cursor.fetchone()
-        if not crow:
-            cursor.execute(
-                "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
-                (ref.lower(),),
-            )
-            crow = cursor.fetchone()
+        crow = resolve_community_canonical(cursor, ref)
         if crow:
             comm_rows[ref] = dict(crow)
         else:
@@ -1335,11 +1972,7 @@ def _moment_reaction_access_denial(post, user, cursor):
         if (assoc_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
             return 404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}
 
-        cursor.execute(
-            "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
-            (user_id, assoc_row["id"]),
-        )
-        if cursor.fetchone():
+        if is_user_community_suspended(cursor, assoc_row["id"], user_id):
             return 403, {"success": False, "error": "You are suspended from interacting in this community", "code": "COMMUNITY_SUSPENDED"}
 
         if (assoc_row.get("visibility") or "").lower() in ("private", "secret"):
@@ -4372,6 +5005,8 @@ class PostgresCursorWrapper:
                     pg_sql += " ON CONFLICT (token) DO UPDATE SET expires_at = EXCLUDED.expires_at"
                 elif tbl_name == "friendships":
                     pg_sql += " ON CONFLICT (user_id, friend_id) DO UPDATE SET status = EXCLUDED.status"
+                elif tbl_name == "community_members":
+                    pg_sql += " ON CONFLICT (community_id, user_id) DO UPDATE SET role = EXCLUDED.role, status = EXCLUDED.status"
                 elif tbl_name in ("reactions", "blocks", "community_mutes", "community_suspensions", "auth_identities"):
                     pg_sql += " ON CONFLICT DO NOTHING"
                 else:
@@ -6580,17 +7215,12 @@ def generate_invite_code(length=8) -> str:
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
-def track_invite_event(conn, invite_id: str, invite_code: str, event_type: str, user_id: str = ""):
-    try:
-        cursor = conn.cursor()
-        event_id = f"ievt_{uuid.uuid4().hex[:12]}"
-        cursor.execute("""
-            INSERT INTO community_invite_events (id, invite_id, invite_code, event_type, user_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (event_id, invite_id, invite_code, event_type, user_id, datetime.now().isoformat()))
+def track_invite_event(conn, invite_id: str, invite_code: str, event_type: str, user_id: str = "", commit: bool = True, cursor=None):
+    """Insert an invite event using the caller's transaction or commit explicitly."""
+    event_cursor = cursor if cursor is not None else conn.cursor()
+    _insert_invite_event_strict(event_cursor, invite_id, invite_code, event_type, user_id)
+    if commit and cursor is None:
         conn.commit()
-    except Exception:
-        pass
 
 # ==============================================================================
 # AUTHENTIC VIRAL GRAPH — CONFIGURABLE SAFETY LIMITS & SERVICES
@@ -6601,18 +7231,34 @@ VIRAL_GRAPH_NOTIFICATION_DEDUPE_SECONDS = 3600      # 1 hour notification dedupe
 VIRAL_GRAPH_MAX_PERSPECTIVES_PER_CLUSTER_USER = 1   # Max 1 perspective post per user per cluster
 
 def record_viral_graph_event(conn, event_type: str, actor_user_id: str, target_user_id: str = "", moment_id: str = "", cluster_id: str = "", community_id: str = "", drop_id: str = "", invite_id: str = "", metadata_dict: dict = None, commit=True):
+    """Best-effort viral analytics insert isolated by a savepoint.
+
+    This is optional analytics, not a required audit record. A failed insert
+    must roll back only to its savepoint so the caller's core transaction can
+    still commit on PostgreSQL.
+    """
+    savepoint = f"viral_graph_evt_{uuid.uuid4().hex[:12]}"
+    cursor = None
     try:
         cursor = conn.cursor()
+        cursor.execute(f"SAVEPOINT {savepoint}")
         evt_id = f"vge_{uuid.uuid4().hex[:12]}"
         meta_str = json.dumps(metadata_dict or {})
         cursor.execute("""
             INSERT INTO viral_graph_events (id, event_type, actor_user_id, target_user_id, moment_id, cluster_id, community_id, drop_id, invite_id, metadata_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (evt_id, event_type, actor_user_id, target_user_id, moment_id, cluster_id, community_id, drop_id, invite_id, meta_str, datetime.now().isoformat()))
+        cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
         if commit:
             conn.commit()
     except Exception as e:
         print(f"Error logging viral graph event: {e}")
+        if cursor is not None:
+            try:
+                cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except Exception as rollback_error:
+                print(f"Error rolling back viral graph savepoint: {rollback_error}")
 
 def send_calm_cluster_notification(conn, recipient_user_id: str, sender_handle: str, notif_type: str, cluster_id: str, moment_id: str = "", commit=True):
     if not recipient_user_id:
@@ -6687,36 +7333,36 @@ def check_moment_context_eligibility(conn, moment, viewer, invite_code=None):
 
     if not comm_key and moment.get("campus"):
         raw_campus = moment.get("campus", "").replace("Near ", "").strip()
-        cursor.execute("SELECT id FROM communities WHERE LOWER(name) = ? OR id = ? OR LOWER(name) LIKE ? LIMIT 1", (raw_campus.lower(), raw_campus, f"%{raw_campus.lower()}%"))
-        camp_row = cursor.fetchone()
-        if camp_row:
-            comm_key = camp_row["id"]
+        camp_comm = resolve_community_canonical(cursor, raw_campus)
+        if not camp_comm and raw_campus:
+            cursor.execute(
+                "SELECT * FROM communities WHERE LOWER(TRIM(name)) LIKE ? ORDER BY LENGTH(name), id LIMIT 2",
+                (f"%{raw_campus.lower()}%",),
+            )
+            camp_rows = cursor.fetchall()
+            if len(camp_rows) == 1:
+                camp_comm = dict(camp_rows[0])
+        if camp_comm:
+            comm_key = camp_comm["id"]
 
     if comm_key:
-        cursor.execute("SELECT id, name, creator_id, visibility FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_key, comm_key.lower(), comm_key))
-        c_found = cursor.fetchone()
+        c_found = resolve_community_canonical(cursor, comm_key)
         target_cid = c_found["id"] if c_found else comm_key
 
-        cursor.execute("SELECT 1 FROM community_suspensions WHERE user_id = ? AND (community_id = ? OR community_id = ?)", (viewer["id"], target_cid, comm_key))
-        if cursor.fetchone():
+        if is_user_community_suspended(cursor, target_cid, viewer["id"]):
             return False, "COMMUNITY_SUSPENDED", 0
 
-        cursor.execute("SELECT 1 FROM community_mutes WHERE user_id = ? AND target_type = 'community' AND target_id IN (?, ?)", (viewer["id"], target_cid, comm_key))
+        cursor.execute(
+            "SELECT 1 FROM community_mutes WHERE user_id = ? AND target_type = 'community' AND target_id IN (?, ?)",
+            (viewer["id"], target_cid, comm_key),
+        )
         if cursor.fetchone():
             return False, "COMMUNITY_MUTED", 0
 
-        # Creator / Owner check
-        if c_found and c_found["creator_id"] == viewer["id"]:
-            return True, "ACTIVE_COMMUNITY_MEMBER", 2
-
-        cursor.execute("""
-            SELECT role, status FROM community_members 
-            WHERE community_id IN (?, ?) AND user_id = ?
-        """, (target_cid, comm_key, viewer["id"]))
-        mem = cursor.fetchone()
-        is_member = bool(mem and mem["status"] == "active" and mem["role"] in ('owner', 'admin', 'creator', 'member'))
-        if is_member:
-            return True, "ACTIVE_COMMUNITY_MEMBER", 2
+        if c_found:
+            role = get_user_community_role(target_cid, viewer["id"], cursor)
+            if role in ("owner", "admin", "creator", "moderator", "member"):
+                return True, "ACTIVE_COMMUNITY_MEMBER", 2
 
         # Public Community Rule for I Was There / Attendance:
         # If community is PUBLIC, non-member can declare attendance without joining.
@@ -6791,9 +7437,8 @@ def create_or_get_moment_cluster(conn, moment, originator_user_id):
 
     comm_vis = 'public'
     if comm_id:
-        cursor.execute("SELECT visibility FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
-        cv_row = cursor.fetchone()
-        if cv_row and cv_row["visibility"] == "private":
+        cv_row = resolve_community_canonical(cursor, comm_id)
+        if cv_row and cv_row.get("visibility") == "private":
             comm_vis = 'private'
     if moment.get("is_private") == 1:
         comm_vis = 'private'
@@ -7030,8 +7675,7 @@ def get_user_activation_context(conn, user_id: str):
 
 def get_community_health_context(conn, community_id: str):
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-    comm_row = cursor.fetchone()
+    comm_row = resolve_community_canonical(cursor, community_id)
     if not comm_row:
         return None
 
@@ -7179,8 +7823,7 @@ def get_campus_health_context(conn, college_id=None, campus_slug=None):
 
 def get_community_reactivation_context(conn, user_id: str, community_id: str):
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-    comm_row = cursor.fetchone()
+    comm_row = resolve_community_canonical(cursor, community_id)
     if not comm_row:
         return None
 
@@ -7469,8 +8112,7 @@ def get_personalized_drop_recommendations(conn, user_id: str, limit: int = 5):
 
 def get_community_relationship_context(conn, user_id: str, community_id: str):
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-    c_row = cursor.fetchone()
+    c_row = resolve_community_canonical(cursor, community_id)
     if not c_row:
         return None
     comm = dict(c_row)
@@ -7554,8 +8196,7 @@ def get_community_relationship_context(conn, user_id: str, community_id: str):
 
 def get_community_trust_context(conn, community_id: str):
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-    c_row = cursor.fetchone()
+    c_row = resolve_community_canonical(cursor, community_id)
     if not c_row:
         return None
     comm = dict(c_row)
@@ -7617,8 +8258,7 @@ def get_community_trust_context(conn, community_id: str):
 
 def get_creator_intelligence_context(conn, user_id: str, community_id: str):
     cursor = conn.cursor()
-    cursor.execute("SELECT * FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-    c_row = cursor.fetchone()
+    c_row = resolve_community_canonical(cursor, community_id)
     if not c_row:
         return None
     comm = dict(c_row)
@@ -12198,17 +12838,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             comm_rows = {}
             missing_assoc = False
             for ref in assoc_refs:
-                cursor.execute(
-                    "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? LIMIT 1",
-                    (ref,),
-                )
-                crow = cursor.fetchone()
-                if not crow:
-                    cursor.execute(
-                        "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE LOWER(name) = ? LIMIT 1",
-                        (ref.lower(),),
-                    )
-                    crow = cursor.fetchone()
+                crow = resolve_community_canonical(cursor, ref)
                 if crow:
                     comm_rows[ref] = dict(crow)
                 else:
@@ -12267,11 +12897,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             (assoc_row["id"], user_id),
                         )
                         is_member = bool(cursor.fetchone())
-                        cursor.execute(
-                            "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
-                            (user_id, assoc_row["id"]),
-                        )
-                        is_suspended = bool(cursor.fetchone())
+                        is_suspended = is_user_community_suspended(cursor, assoc_row["id"], user_id)
                         if (not is_member and assoc_row.get("creator_id") != user_id) or is_suspended:
                             conn.close()
                             return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
@@ -12386,30 +13012,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 for r in cursor.fetchall():
                     muted_cids.add(r[0])
 
-            # Membership and role map (consistent with get_user_joined_communities)
-            suspended_cids = set()
-            suspended_names_lower = set()
-            member_roles = {}
-            if user_id:
-                cursor.execute("SELECT community_id FROM community_suspensions WHERE user_id = ?", (user_id,))
-                for r in cursor.fetchall():
-                    if r["community_id"]:
-                        suspended_cids.add(r["community_id"])
-                        suspended_names_lower.add(str(r["community_id"]).strip().lower())
-                cursor.execute("""
-                    SELECT community_id, role FROM community_members
-                    WHERE user_id = ? AND (status IS NULL OR LOWER(status) = 'active')
-                """, (user_id,))
-                for r in cursor.fetchall():
-                    if r["community_id"] not in suspended_cids:
-                        member_roles[r["community_id"]] = (r["role"] or "member").lower()
-                cursor.execute("SELECT id, name FROM communities WHERE creator_id = ?", (user_id,))
-                for r in cursor.fetchall():
-                    if r["id"] not in suspended_cids and (r["name"] or "").strip().lower() not in suspended_names_lower:
-                        member_roles[r["id"]] = "owner"
-
-            joined_cids = set(member_roles.keys())
-
             # Fetch active, non-closed, non-moderated communities
             cursor.execute("""
                 SELECT * FROM communities 
@@ -12418,6 +13020,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 ORDER BY created_at DESC
             """)
             all_raw = [dict(r) for r in cursor.fetchall()]
+
+            # Membership and role map use the same canonical-first, collision-safe rules.
+            member_roles = _batch_search_community_roles(cursor, all_raw, user_id) if user_id else {}
+            member_roles = {cid: role for cid, role in member_roles.items() if role}
 
             eligible_communities = []
             for c in all_raw:
@@ -12433,10 +13039,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     continue
 
                 # 3. Privacy filter: private communities only visible if joined and not suspended
-                is_suspended = (cid in suspended_cids) or ((c.get("name") or "").strip().lower() in suspended_names_lower)
-                if is_suspended and cid in member_roles:
-                    member_roles.pop(cid, None)
-                is_member = (cid in joined_cids) and not is_suspended
+                is_member = bool(member_roles.get(cid))
                 if c.get("visibility") == "private" and not is_member:
                     continue
 
@@ -12665,15 +13268,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            if comm_id:
-                cursor.execute("SELECT * FROM communities WHERE id = ?", (comm_id,))
-            elif comm_name:
-                cursor.execute("SELECT * FROM communities WHERE LOWER(name) = ? OR name = ?", (comm_name.lower(), comm_name))
-            else:
+            if not comm_id and not comm_name:
                 conn.close()
                 return self.send_json(400, {"error": "community_id or name is required"})
 
-            comm = cursor.fetchone()
+            comm = resolve_community_canonical(cursor, comm_id or comm_name)
             if not comm:
                 conn.close()
                 return self.send_json(404, {"error": "Community not found"})
@@ -12767,15 +13366,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            if comm_id:
-                cursor.execute("SELECT * FROM communities WHERE id = ?", (comm_id,))
-            elif comm_name:
-                cursor.execute("SELECT * FROM communities WHERE LOWER(name) = ? OR name = ?", (comm_name.lower(), comm_name))
-            else:
+            if not comm_id and not comm_name:
                 conn.close()
                 return self.send_json(400, {"error": "community_id or name is required"})
 
-            comm = cursor.fetchone()
+            comm = resolve_community_canonical(cursor, comm_id or comm_name)
             if not comm:
                 conn.close()
                 return self.send_json(404, {"error": "Community not found"})
@@ -13211,8 +13806,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
             
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (target_comm, target_comm.lower(), target_comm))
-            comm_row = cursor.fetchone()
+            comm_row = resolve_community_canonical(cursor, target_comm)
 
             if comm_row:
                 comm_dict = dict(comm_row)
@@ -13352,8 +13946,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         "code": "OWNER_REQUIRED"
                     })
 
-                cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_param, comm_param.lower(), comm_param))
-                comm_row = cursor.fetchone()
+                comm_row = resolve_community_canonical(cursor, comm_param)
                 if not comm_row:
                     conn.close()
                     return self.send_json(404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"})
@@ -13592,10 +14185,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            cursor.execute("SELECT id, name FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
-            c_norm_rep = cursor.fetchone()
-            actual_cid = c_norm_rep["id"] if c_norm_rep else comm_id
-            comm_norm_name = (c_norm_rep["name"] if c_norm_rep else comm_id) or actual_cid
+            c_norm_rep = resolve_community_canonical(cursor, comm_id)
+            actual_cid = c_norm_rep["id"] if c_norm_rep else ""
+            if not actual_cid:
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
+            comm_norm_name = c_norm_rep.get("name") or actual_cid
 
             # Server-authoritative role check
             role = get_user_community_role(actual_cid, user["id"], cursor)
@@ -13645,12 +14240,14 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         else:
                             rep["target_preview"] = (md.get("content") or md.get("media_caption") or ("Photo attachment" if md.get("media_url") else "")).strip()[:200]
                 elif t_type == "moment" and t_id:
+                    if not _post_belongs_to_canonical_community(cursor, t_id, actual_cid):
+                        continue
                     cursor.execute("""
                         SELECT caption, author_name, author_handle
                         FROM posts
-                        WHERE id = ? AND (primary_community_id = ? OR context_community_id = ? OR LOWER(campus) = LOWER(?))
+                        WHERE id = ?
                         LIMIT 1
-                    """, (t_id, actual_cid, actual_cid, comm_norm_name))
+                    """, (t_id,))
                     prow = cursor.fetchone()
                     if prow:
                         pd = dict(prow)
@@ -13686,9 +14283,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
-            c_norm_aud = cursor.fetchone()
-            actual_cid = c_norm_aud["id"] if c_norm_aud else comm_id
+            c_norm_aud = resolve_community_canonical(cursor, comm_id)
+            actual_cid = c_norm_aud["id"] if c_norm_aud else ""
+            if not actual_cid:
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
 
             role = get_user_community_role(actual_cid, user["id"], cursor)
             if role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
@@ -13719,8 +14318,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm = cursor.fetchone()
+            comm = resolve_community_canonical(cursor, comm_id)
             if not comm:
                 conn.close()
                 return self.send_json(404, {"error": "Community not found", "success": False})
@@ -13752,9 +14350,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     SELECT cs.user_id, u.handle, u.name, u.avatar_url, u.avatar_letter, cs.reason, cs.created_at
                     FROM community_suspensions cs
                     JOIN users u ON cs.user_id = u.id
-                    WHERE cs.community_id = ? AND (u.role IS NULL OR LOWER(TRIM(u.role)) != 'banned')
+                    WHERE LOWER(TRIM(cs.community_id)) IN (LOWER(TRIM(?)), LOWER(TRIM(?)))
+                      AND (u.role IS NULL OR LOWER(TRIM(u.role)) != 'banned')
                     ORDER BY cs.created_at DESC
-                """, (actual_cid,))
+                """, (actual_cid, comm_dict.get("name") or ""))
                 for rrow in cursor.fetchall():
                     rd = dict(rrow)
                     uid = rd.get("user_id")
@@ -13807,8 +14406,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(403, {"error": "Forbidden: Only community owners and moderators can view join requests.", "code": "FORBIDDEN", "success": False})
 
-            cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm = cursor.fetchone()
+            comm = resolve_community_canonical(cursor, comm_id)
             actual_cid = comm["id"] if comm else comm_id
 
             cursor.execute("""
@@ -13839,65 +14437,88 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            try:
+                _begin_write_transaction(conn)
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
-            if not comm_row:
+                comm_row = resolve_community_canonical(cursor, comm_id)
+                if not comm_row:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"error": "Community not found", "success": False})
+
+                actual_cid = comm_row["id"]
+                locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+                comm_row = locked_comms.get(actual_cid) or comm_row
+                caller_role = get_user_community_role(actual_cid, user["id"], cursor)
+                if caller_role not in ("owner", "admin", "moderator") and comm_row["creator_id"] != user["id"] and user.get("role") != "admin":
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(403, {"error": "Forbidden: Only community owners and moderators can view community invites.", "code": "FORBIDDEN", "success": False})
+
+                comm_name = str(comm_row.get("name") or "").strip()
+                cursor.execute("""
+                    SELECT ci.*, u.handle as inviter_handle, u.name as inviter_name
+                    FROM community_invites ci
+                    LEFT JOIN users u ON ci.inviter_user_id = u.id
+                    WHERE ci.community_id = ?
+                       OR LOWER(TRIM(ci.community_id)) IN (LOWER(TRIM(?)), LOWER(TRIM(?)))
+                    ORDER BY ci.created_at DESC, ci.id DESC
+                """, (actual_cid, actual_cid, comm_name))
+                raw_rows = cursor.fetchall()
+                rows = []
+                for r in raw_rows:
+                    inv = dict(r)
+                    resolved = resolve_invite_community_canonical(cursor, inv.get("community_id"))
+                    if resolved and resolved.get("id") == actual_cid:
+                        rows.append(inv)
+
+                # Active invites with ineligible inviters become permanently revoked.
+                for inv in rows:
+                    if inv.get("status") == "active" and not _invite_inviter_is_eligible(cursor, actual_cid, inv.get("inviter_user_id")):
+                        if _permanently_revoke_invite(cursor, inv, "revoked_inviter_ineligible", user["id"]):
+                            inv["status"] = "revoked"
+
+                now_iso = datetime.now().isoformat()
+                invites = []
+                host = self.headers.get("Host", "").strip()
+                proto = "https" if (self.headers.get("X-Forwarded-Proto") == "https" or (APP_URL and APP_URL.startswith("https://") and "localhost" not in host)) else "http"
+                base_url = f"{proto}://{host}" if host else APP_URL
+
+                for inv in rows:
+                    is_expired = bool(inv.get("expires_at") and inv["expires_at"] < now_iso)
+                    is_exhausted = bool(inv.get("accepted_count", 0) >= inv.get("max_uses", 1))
+                    is_revoked = bool(inv.get("status") == "revoked")
+                    status_label = "revoked" if is_revoked else ("expired" if is_expired else ("exhausted" if is_exhausted else "active"))
+                    invites.append({
+                        "id": inv["id"],
+                        "invite_code": inv["invite_code"],
+                        "inviter_user_id": inv["inviter_user_id"],
+                        "inviter_handle": inv.get("inviter_handle") or "owner",
+                        "inviter_name": inv.get("inviter_name") or "Community Owner",
+                        "created_at": inv.get("created_at"),
+                        "expires_at": inv.get("expires_at"),
+                        "max_uses": inv.get("max_uses", 1),
+                        "accepted_count": inv.get("accepted_count", 0),
+                        "status": status_label,
+                        "is_active": (status_label == "active"),
+                        "is_expired": is_expired,
+                        "is_exhausted": is_exhausted,
+                        "is_revoked": is_revoked,
+                        "invite_url": f"/invite/{inv['invite_code']}",
+                        "full_invite_url": f"{base_url}/invite/{inv['invite_code']}"
+                    })
+
+                conn.commit()
                 conn.close()
-                return self.send_json(404, {"error": "Community not found", "success": False})
-
-            actual_cid = comm_row["id"]
-            caller_role = get_user_community_role(actual_cid, user["id"], cursor)
-            if caller_role not in ("owner", "admin", "moderator") and comm_row["creator_id"] != user["id"] and user.get("role") != "admin":
-                conn.close()
-                return self.send_json(403, {"error": "Forbidden: Only community owners and moderators can view community invites.", "code": "FORBIDDEN", "success": False})
-
-            cursor.execute("""
-                SELECT ci.*, u.handle as inviter_handle, u.name as inviter_name
-                FROM community_invites ci
-                LEFT JOIN users u ON ci.inviter_user_id = u.id
-                WHERE ci.community_id = ?
-                ORDER BY ci.created_at DESC
-            """, (actual_cid,))
-            rows = cursor.fetchall()
-            now_iso = datetime.now().isoformat()
-            invites = []
-            host = self.headers.get("Host", "").strip()
-            proto = "https" if (self.headers.get("X-Forwarded-Proto") == "https" or (APP_URL and APP_URL.startswith("https://") and "localhost" not in host)) else "http"
-            base_url = f"{proto}://{host}" if host else APP_URL
-
-            for r in rows:
-                inv = dict(r)
-                is_expired = bool(inv.get("expires_at") and inv["expires_at"] < now_iso)
-                is_exhausted = bool(inv.get("accepted_count", 0) >= inv.get("max_uses", 1))
-                is_revoked = bool(inv.get("status") == "revoked")
-                status_label = "revoked" if is_revoked else ("expired" if is_expired else ("exhausted" if is_exhausted else "active"))
-                invites.append({
-                    "id": inv["id"],
-                    "invite_code": inv["invite_code"],
-                    "inviter_user_id": inv["inviter_user_id"],
-                    "inviter_handle": inv.get("inviter_handle") or "owner",
-                    "inviter_name": inv.get("inviter_name") or "Community Owner",
-                    "created_at": inv.get("created_at"),
-                    "expires_at": inv.get("expires_at"),
-                    "max_uses": inv.get("max_uses", 1),
-                    "accepted_count": inv.get("accepted_count", 0),
-                    "status": status_label,
-                    "is_active": (status_label == "active"),
-                    "is_expired": is_expired,
-                    "is_exhausted": is_exhausted,
-                    "is_revoked": is_revoked,
-                    "invite_url": f"/invite/{inv['invite_code']}",
-                    "full_invite_url": f"{base_url}/invite/{inv['invite_code']}"
+                return self.send_json(200, {
+                    "success": True,
+                    "community_id": actual_cid,
+                    "invites": invites
                 })
 
-            conn.close()
-            return self.send_json(200, {
-                "success": True,
-                "community_id": actual_cid,
-                "invites": invites
-            })
-
+            except Exception:
+                _rollback_and_close(conn)
+                raise
         if path in ["/api/campus", "/api/campus/detail", "/api/community/detail"]:
             user = get_current_user(self.headers)
             target_campus = query.get("id", [""])[0].strip() or query.get("community_id", [""])[0].strip() or query.get("campus", [""])[0].strip() or query.get("name", [""])[0].strip()
@@ -13907,9 +14528,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            # Check communities table by id or name
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (target_campus, target_campus.lower(), target_campus))
-            comm_row = cursor.fetchone()
+            # Check communities table by canonical ID or unique exact name
+            comm_row = resolve_community_canonical(cursor, target_campus)
             
             if not comm_row and path == "/api/community/detail":
                 conn.close()
@@ -13949,13 +14569,17 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if user and comm_row:
                 comm_dict = dict(comm_row)
                 user_role = get_user_community_role(comm_dict["id"], user["id"], cursor)
-                is_creator_user = bool(comm_dict.get("creator_id") and comm_dict["creator_id"] == user["id"])
+                is_suspended_user = is_user_community_suspended(cursor, comm_dict["id"], user["id"])
+                is_creator_user = (
+                    not is_suspended_user
+                    and bool(comm_dict.get("creator_id") and comm_dict["creator_id"] == user["id"])
+                )
 
                 if is_creator_user:
                     user_role = "owner"
                     is_joined = True
                 else:
-                    is_joined = bool(user_role)
+                    is_joined = bool(user_role) and not is_suspended_user
 
             # Private community check: non-members cannot inspect private community content
             if comm_row and dict(comm_row).get("visibility") == "private":
@@ -14345,7 +14969,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         ent["reports_count"] = meta_rep["count"]
 
             notification_mode = _load_room_notification_mode(cursor, actual_cid, comm.get("name"), user_id)
-            members = _get_room_active_members(cursor, actual_cid, comm.get("creator_id"), user_id, viewer_blocked_set) if include_meta else None
+            members = _get_room_active_members(cursor, actual_cid, comm.get("creator_id"), user_id, viewer_blocked_set, comm.get("name")) if include_meta else None
             members_count = len(members) if members is not None else int(comm.get("members_count") or 1)
             conn.close()
 
@@ -14391,13 +15015,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (target_comm, target_comm.lower(), target_comm))
-            comm_row = cursor.fetchone()
-            if not comm_row:
+            comm = resolve_community_canonical(cursor, target_comm)
+            if not comm:
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"})
-
-            comm = dict(comm_row)
 
             # Moderation filter
             if comm.get("moderation_status") in ("hidden", "removed", "suspended"):
@@ -15005,7 +15626,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                       AND NOT EXISTS (
                           SELECT 1 FROM community_suspensions cs
                           WHERE cs.user_id IN (?, ?)
-                            AND (cs.community_id = c.id OR LOWER(cs.community_id) = LOWER(c.name))
+                            AND (LOWER(TRIM(cs.community_id)) = LOWER(TRIM(c.id)) OR LOWER(TRIM(cs.community_id)) = LOWER(TRIM(c.name)))
                       )
                     LIMIT 5
                 """, (user['id'], target_id, user['id'], target_id))
@@ -16648,145 +17269,222 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if not invite_code:
                 return self.send_json(400, {"success": False, "error": "Invite code is required"})
 
-            conn = get_db()
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM community_invites WHERE invite_code = ?", (invite_code,))
-            inv_row = cursor.fetchone()
-            if not inv_row:
-                conn.close()
-                return self.send_json(404, {"success": False, "error": "Invite not found"})
-            
-            invite = dict(inv_row)
-            
-            # Check expiry & status
-            now_iso = datetime.now().isoformat()
-            is_expired = bool(invite.get("expires_at") and invite["expires_at"] < now_iso)
-            is_revoked = bool(invite.get("status") != "active")
-            is_maxed = bool(invite.get("accepted_count", 0) >= invite.get("max_uses", 1))
-            
-            if is_expired or is_revoked or is_maxed:
-                conn.close()
-                return self.send_json(200, {
-                    "success": False,
-                    "error": "Invite is expired, revoked, or exhausted",
-                    "is_expired": is_expired,
-                    "is_revoked": is_revoked,
-                    "is_maxed": is_maxed,
-                    "is_valid": False
-                })
-
-            # Fetch inviter
-            cursor.execute("SELECT id, name, handle, avatar_url, avatar_letter FROM users WHERE id = ?", (invite["inviter_user_id"],))
-            u_row = cursor.fetchone()
-            inviter = dict(u_row) if u_row else {"id": invite["inviter_user_id"], "name": "A Member", "handle": "member", "avatar_letter": "K"}
-
-            # Fetch community
-            cursor.execute("SELECT * FROM communities WHERE id = ?", (invite["community_id"],))
-            comm_row = cursor.fetchone()
-            if not comm_row:
-                conn.close()
-                return self.send_json(404, {"success": False, "error": "Community not found"})
-            
-            community = dict(comm_row)
-            cursor.execute("SELECT COUNT(*) FROM community_members WHERE community_id = ?", (invite["community_id"],))
-            member_count = cursor.fetchone()[0]
-
-            is_private = (community.get("visibility") == "private")
-            if is_private:
-                safe_community = {
-                    "id": community["id"],
-                    "name": community["name"],
-                    "type": community.get("type", "Interest"),
-                    "description": community.get("description", ""),
-                    "icon": community.get("icon", "📍"),
-                    "visibility": "private",
-                    "is_private": True,
-                    "requires_approval": True,
-                    "city": community.get("city", "")
-                }
-            else:
-                safe_community = {
-                    "id": community["id"],
-                    "name": community["name"],
-                    "type": community.get("type", "Interest"),
-                    "description": community.get("description", ""),
-                    "icon": community.get("icon", "📍"),
-                    "visibility": "public",
-                    "is_private": False,
-                    "members_count": member_count,
-                    "city": community.get("city", "")
-                }
-
-            # Drop preview if attached (Drops disabled in V1)
-            safe_drop = None
-
-            # Moment preview if attached (exclude private community content or non-visible moderation states)
-            safe_moment = None
-            if not is_private and invite.get("moment_id"):
-                cursor.execute("SELECT * FROM posts WHERE id = ?", (invite["moment_id"],))
-                p_row = cursor.fetchone()
-                if p_row:
-                    post = dict(p_row)
-                    mod_status = post.get("moderation_status")
-                    if mod_status in ("hidden", "removed", "suspended"):
-                        safe_moment = None
-                    elif post.get("is_private") == 1:
-                        safe_moment = {"id": post["id"], "is_private": True}
-                    else:
-                        safe_moment = {
-                            "id": post["id"],
-                            "caption": post.get("caption", ""),
-                            "main_img": post.get("main_img", ""),
-                            "avatar_letter": post.get("avatar_letter", "K"),
-                            "author_name": post.get("author_name", ""),
-                            "created_at": post.get("created_at", ""),
-                            "is_private": False
-                        }
-
-            # Cluster preview if attached
-            safe_cluster = None
-            if not is_private and invite.get("cluster_id"):
-                cursor.execute("SELECT id, cluster_type, originating_context, created_at FROM moment_clusters WHERE id = ?", (invite["cluster_id"],))
-                c_row = cursor.fetchone()
-                if c_row:
-                    safe_cluster = dict(c_row)
-
-            # Track 'opened' event
+            # Resolve viewer before opening the route write transaction so auth
+            # last_active maintenance cannot contend with this transaction.
             viewer = get_current_user(self.headers)
             viewer_id = viewer["id"] if viewer else ""
-            track_invite_event(conn, invite["id"], invite["invite_code"], "opened", viewer_id)
 
-            conn.close()
-            return self.send_json(200, {
-                "success": True,
-                "is_valid": True,
-                "community": safe_community,
-                "invite": {
-                    "id": invite["id"],
-                    "invite_code": invite["invite_code"],
-                    "invite_type": invite.get("invite_type", "community"),
-                    "inviter": {
-                        "id": inviter["id"],
-                        "name": inviter["name"],
-                        "handle": inviter["handle"],
-                        "avatar_url": inviter.get("avatar_url", ""),
-                        "avatar_letter": inviter.get("avatar_letter", "K")
-                    },
-                    "community": safe_community,
-                    "drop": safe_drop,
-                    "moment": safe_moment,
-                    "cluster": safe_cluster,
-                    "context_headline": "A shared moment from your community is unfolding with multiple perspectives." if safe_cluster else "You were invited to view a moment from your campus community.",
+            conn = get_db()
+            cursor = conn.cursor()
+            try:
+                _begin_write_transaction(conn)
+                cursor.execute("SELECT * FROM community_invites WHERE invite_code = ?", (invite_code,))
+                inv_row = cursor.fetchone()
+                if not inv_row:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Invite not found"})
+            
+                invite = dict(inv_row)
+                resolved_comm = resolve_invite_community_canonical(cursor, invite["community_id"])
+                if not resolved_comm or not resolved_comm.get("id"):
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Community not found"})
+                locked_comms = _lock_community_rows(conn, cursor, [resolved_comm["id"]])
+                community = locked_comms.get(resolved_comm["id"])
+                if not community:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Community not found"})
+                locked_invites = _lock_invite_rows(conn, cursor, [invite["id"]])
+                invite = locked_invites.get(invite["id"])
+                if not invite:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Invite not found"})
+            
+                # Admission restrictions invalidate any active invite even if it
+                # is otherwise expired or exhausted.
+                if _community_admission_block_reason(community) and invite.get("status") == "active":
+                    try:
+                        _permanently_revoke_invite(cursor, invite, "revoked_inviter_ineligible", viewer_id)
+                        conn.commit()
+                    except Exception:
+                        _rollback_and_close(conn)
+                        raise
+                    conn.close()
+                    return self.send_json(200, {
+                        "success": False,
+                        "error": "Invite is no longer valid because the inviter is no longer eligible",
+                        "status": "revoked",
+                        "is_active": False,
+                        "is_valid": False,
+                        "is_revoked": True,
+                        "is_inviter_ineligible": True,
+                        "code": "INVITE_INVITER_INELIGIBLE"
+                    })
+
+                # Check expiry & status after locks.
+                now_iso = datetime.now().isoformat()
+                is_expired = bool(invite.get("expires_at") and invite["expires_at"] < now_iso)
+                is_revoked = bool(invite.get("status") != "active")
+                is_maxed = bool(invite.get("accepted_count", 0) >= invite.get("max_uses", 1))
+            
+                if is_expired or is_revoked or is_maxed:
+                    revocation_code = None
+                    is_inviter_ineligible = False
+                    if is_revoked:
+                        cursor.execute("""
+                            SELECT event_type FROM community_invite_events
+                            WHERE invite_id = ? AND event_type IN ('revoked_inviter_ineligible', 'revoked_manual')
+                            ORDER BY created_at DESC LIMIT 1
+                        """, (invite["id"],))
+                        erow = cursor.fetchone()
+                        if erow and (erow[0] if not isinstance(erow, dict) else erow.get("event_type")) == "revoked_inviter_ineligible":
+                            revocation_code = "INVITE_INVITER_INELIGIBLE"
+                            is_inviter_ineligible = True
+                    invalid_payload = {
+                        "success": False,
+                        "error": "Invite is expired, revoked, or exhausted",
+                        "status": "revoked" if is_revoked else ("expired" if is_expired else "exhausted"),
+                        "is_active": False,
+                        "is_expired": is_expired,
+                        "is_revoked": is_revoked,
+                        "is_maxed": is_maxed,
+                        "is_valid": False
+                    }
+                    if revocation_code:
+                        invalid_payload["code"] = revocation_code
+                    if is_inviter_ineligible:
+                        invalid_payload["is_inviter_ineligible"] = True
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(200, invalid_payload)
+
+                # Inviter eligibility is part of invite validity. Persist revocation.
+                if not _invite_inviter_is_eligible(cursor, community["id"], invite["inviter_user_id"]):
+                    _permanently_revoke_invite(cursor, invite, "revoked_inviter_ineligible", viewer_id)
+                    conn.commit()
+                    conn.close()
+                    return self.send_json(200, {
+                        "success": False,
+                        "error": "Invite is no longer valid because the inviter is no longer eligible",
+                        "status": "revoked",
+                        "is_active": False,
+                        "is_valid": False,
+                        "is_revoked": True,
+                        "is_inviter_ineligible": True,
+                        "code": "INVITE_INVITER_INELIGIBLE"
+                    })
+
+                # Fetch inviter
+                cursor.execute("SELECT id, name, handle, avatar_url, avatar_letter FROM users WHERE id = ?", (invite["inviter_user_id"],))
+                u_row = cursor.fetchone()
+                inviter = dict(u_row) if u_row else {"id": invite["inviter_user_id"], "name": "A Member", "handle": "member", "avatar_letter": "K"}
+                cursor.execute("SELECT COUNT(*) FROM community_members WHERE community_id = ?", (invite["community_id"],))
+                member_count = cursor.fetchone()[0]
+
+                is_private = (community.get("visibility") == "private")
+                if is_private:
+                    safe_community = {
+                        "id": community["id"],
+                        "name": community["name"],
+                        "type": community.get("type", "Interest"),
+                        "description": community.get("description", ""),
+                        "icon": community.get("icon", "📍"),
+                        "visibility": "private",
+                        "is_private": True,
+                        "requires_approval": True,
+                        "city": community.get("city", "")
+                    }
+                else:
+                    safe_community = {
+                        "id": community["id"],
+                        "name": community["name"],
+                        "type": community.get("type", "Interest"),
+                        "description": community.get("description", ""),
+                        "icon": community.get("icon", "📍"),
+                        "visibility": "public",
+                        "is_private": False,
+                        "members_count": member_count,
+                        "city": community.get("city", "")
+                    }
+
+                # Drop preview if attached (Drops disabled in V1)
+                safe_drop = None
+
+                # Moment preview if attached (exclude private community content or non-visible moderation states)
+                safe_moment = None
+                if not is_private and invite.get("moment_id"):
+                    cursor.execute("SELECT * FROM posts WHERE id = ?", (invite["moment_id"],))
+                    p_row = cursor.fetchone()
+                    if p_row:
+                        post = dict(p_row)
+                        mod_status = post.get("moderation_status")
+                        if mod_status in ("hidden", "removed", "suspended"):
+                            safe_moment = None
+                        elif post.get("is_private") == 1:
+                            safe_moment = {"id": post["id"], "is_private": True}
+                        else:
+                            safe_moment = {
+                                "id": post["id"],
+                                "caption": post.get("caption", ""),
+                                "main_img": post.get("main_img", ""),
+                                "avatar_letter": post.get("avatar_letter", "K"),
+                                "author_name": post.get("author_name", ""),
+                                "created_at": post.get("created_at", ""),
+                                "is_private": False
+                            }
+
+                # Cluster preview if attached
+                safe_cluster = None
+                if not is_private and invite.get("cluster_id"):
+                    cursor.execute("SELECT id, cluster_type, originating_context, created_at FROM moment_clusters WHERE id = ?", (invite["cluster_id"],))
+                    c_row = cursor.fetchone()
+                    if c_row:
+                        safe_cluster = dict(c_row)
+
+                # Track 'opened' event in the same transaction.
+                track_invite_event(conn, invite["id"], invite["invite_code"], "opened", viewer_id, commit=False, cursor=cursor)
+
+                conn.commit()
+                conn.close()
+                return self.send_json(200, {
+                    "success": True,
+                    "status": "active",
+                    "is_active": True,
                     "is_valid": True,
-                    "accepted_count": invite.get("accepted_count", 0),
-                    "max_uses": invite.get("max_uses", 50),
-                    "expires_at": invite.get("expires_at")
-                }
-            })
+                    "community": safe_community,
+                    "invite": {
+                        "id": invite["id"],
+                        "invite_code": invite["invite_code"],
+                        "invite_type": invite.get("invite_type", "community"),
+                        "inviter": {
+                            "id": inviter["id"],
+                            "name": inviter["name"],
+                            "handle": inviter["handle"],
+                            "avatar_url": inviter.get("avatar_url", ""),
+                            "avatar_letter": inviter.get("avatar_letter", "K")
+                        },
+                        "community": safe_community,
+                        "drop": safe_drop,
+                        "moment": safe_moment,
+                        "cluster": safe_cluster,
+                        "context_headline": "A shared moment from your community is unfolding with multiple perspectives." if safe_cluster else "You were invited to view a moment from your campus community.",
+                        "is_valid": True,
+                        "accepted_count": invite.get("accepted_count", 0),
+                        "max_uses": invite.get("max_uses", 50),
+                        "expires_at": invite.get("expires_at")
+                    }
+                })
 
-        # =========================================================================
-        # AUTHENTIC VIRAL GRAPH — GET ENDPOINTS
-        # =========================================================================
+            # =========================================================================
+            # AUTHENTIC VIRAL GRAPH — GET ENDPOINTS
+            # =========================================================================
+            except Exception:
+                _rollback_and_close(conn)
+                raise
         if (path.startswith("/api/moment/") and path.endswith("/eligibility")) or path == "/api/moment/eligibility":
             user = get_current_user(self.headers)
             if not user:
@@ -16877,11 +17575,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         is_priv_cluster = True
 
             if target_cid:
-                cursor.execute("SELECT id, visibility FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (target_cid, target_cid.lower(), target_cid))
-                comm_row = cursor.fetchone()
+                comm_row = resolve_community_canonical(cursor, target_cid)
                 if comm_row:
-                    actual_cid = comm_row[0]
-                    if comm_row[1] == "private":
+                    actual_cid = comm_row["id"]
+                    if (comm_row.get("visibility") or "").lower() == "private":
                         is_priv_cluster = True
 
             if is_priv_cluster:
@@ -17202,8 +17899,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-            c_row = cursor.fetchone()
+            c_row = resolve_community_canonical(cursor, community_id)
             if not c_row:
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Community not found"})
@@ -17262,8 +17958,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-            c_row = cursor.fetchone()
+            c_row = resolve_community_canonical(cursor, community_id)
             if not c_row:
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Community not found"})
@@ -17387,8 +18082,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 # Check if community exists or user is not admin
                 conn = get_db()
                 c_cur = conn.cursor()
-                c_cur.execute("SELECT 1 FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-                exists = bool(c_cur.fetchone())
+                exists = bool(resolve_community_canonical(c_cur, community_id))
                 conn.close()
                 if not exists:
                     return self.send_json(404, {"success": False, "error": "Community not found"})
@@ -17886,12 +18580,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(400, {"error": "Invalid status. Allowed values: active, suspended", "success": False})
 
             conn = get_db()
+            cursor = conn.cursor()
+            _begin_write_transaction(conn)
             target_id = resolve_user_id(target_raw, conn=conn)
             if not target_id:
                 conn.close()
                 return self.send_json(404, {"error": "Target user not found", "success": False})
 
-            cursor = conn.cursor()
+            if not _lock_user_row(conn, cursor, target_id):
+                conn.close()
+                return self.send_json(404, {"error": "Target user not found", "success": False})
             cursor.execute("SELECT id, handle, role, account_status FROM users WHERE id = ?", (target_id,))
             target_row = cursor.fetchone()
             if not target_row:
@@ -17907,14 +18605,26 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(400, {"error": "Operation rejected: Cannot suspend the last active founder account", "success": False})
 
-            cursor.execute("UPDATE users SET account_status = ? WHERE id = ?", (status_val, target_id))
-
-            revoked_count = 0
+            affected_cids = []
             if status_val == "suspended":
-                cursor.execute("DELETE FROM sessions WHERE user_id = ?", (target_id,))
-                revoked_count = cursor.rowcount
+                affected_cids = _active_invite_community_ids_for_inviter(conn, cursor, target_id)
+                _lock_community_rows(conn, cursor, affected_cids)
 
-            conn.commit()
+            try:
+                cursor.execute("UPDATE users SET account_status = ? WHERE id = ?", (status_val, target_id))
+
+                revoked_count = 0
+                if status_val == "suspended":
+                    cursor.execute("DELETE FROM sessions WHERE user_id = ?", (target_id,))
+                    revoked_count = cursor.rowcount
+                    for cid in affected_cids:
+                        _revoke_ineligible_invites_for_community(conn, cursor, cid, inviter_user_id=target_id, actor_user_id=admin_user["id"])
+
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                conn.close()
+                raise
             conn.close()
 
             action_name = "suspend_user" if status_val == "suspended" else "restore_user"
@@ -17986,12 +18696,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(400, {"error": "Invalid role. Allowed values: student, creator, admin, founder", "success": False})
 
             conn = get_db()
+            cursor = conn.cursor()
+            _begin_write_transaction(conn)
             target_id = resolve_user_id(target_raw, conn=conn)
             if not target_id:
                 conn.close()
                 return self.send_json(404, {"error": "Target user not found", "success": False})
 
-            cursor = conn.cursor()
+            if not _lock_user_row(conn, cursor, target_id):
+                conn.close()
+                return self.send_json(404, {"error": "Target user not found", "success": False})
             cursor.execute("SELECT id, handle, role, account_status FROM users WHERE id = ?", (target_id,))
             target_row = cursor.fetchone()
             if not target_row:
@@ -18008,8 +18722,17 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(400, {"error": "Operation rejected: Cannot demote the last active founder account", "success": False})
 
-            cursor.execute("UPDATE users SET role = ? WHERE id = ?", (new_role, target_id))
-            conn.commit()
+            affected_cids = _active_invite_community_ids_for_inviter(conn, cursor, target_id)
+            _lock_community_rows(conn, cursor, affected_cids)
+            try:
+                cursor.execute("UPDATE users SET role = ? WHERE id = ?", (new_role, target_id))
+                for cid in affected_cids:
+                    _revoke_ineligible_invites_for_community(conn, cursor, cid, inviter_user_id=target_id, actor_user_id=founder_user["id"])
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                conn.close()
+                raise
             conn.close()
 
             client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
@@ -18421,35 +19144,44 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
-            comm = None
-            if comm_id:
-                cursor.execute("SELECT * FROM communities WHERE id = ?", (comm_id,))
-                comm = cursor.fetchone()
+            _begin_write_transaction(conn)
+            comm = resolve_community_canonical(cursor, comm_id) if comm_id else None
             if not comm and comm_name:
-                cursor.execute("SELECT * FROM communities WHERE LOWER(name) = ? OR name = ?", (comm_name.lower(), comm_name))
-                comm = cursor.fetchone()
+                comm = resolve_community_canonical(cursor, comm_name)
             if not comm and comm_name:
                 clean_name = comm_name.replace("Near ", "").strip()
-                cursor.execute("SELECT * FROM communities WHERE LOWER(name) = ? OR id = ?", (clean_name.lower(), clean_name))
-                comm = cursor.fetchone()
+                comm = resolve_community_canonical(cursor, clean_name)
             if not comm:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
             
-            comm_dict = dict(comm)
+            actual_cid = comm["id"]
+            if not _lock_user_row(conn, cursor, user["id"]):
+                conn.rollback()
+                conn.close()
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
+            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+            comm_dict = locked_comms.get(actual_cid)
+            if not comm_dict:
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
             comm_status = (comm_dict.get("status") or "").strip().lower()
             comm_mod_status = (comm_dict.get("moderation_status") or "").strip().lower()
 
             if comm_mod_status in ("hidden", "removed", "suspended"):
+                try:
+                    _revoke_ineligible_invites_for_community(conn, cursor, comm_dict["id"], actor_user_id=user["id"])
+                    conn.commit()
+                except Exception:
+                    _rollback_and_close(conn)
+                    raise
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
 
             # 1. Check if user is suspended from this community
-            cursor.execute("""
-                SELECT 1 FROM community_suspensions
-                WHERE user_id = ? AND (community_id = ? OR community_id = ?)
-            """, (user["id"], comm_dict["id"], comm_dict["name"]))
-            if cursor.fetchone():
+            if is_user_community_suspended(cursor, comm_dict["id"], user["id"]):
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "You are suspended or restricted from this community", "code": "COMMUNITY_SUSPENDED"})
 
@@ -18463,19 +19195,35 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     conn.close()
                     return self.send_json(400, {"success": False, "error": "Community creators and owners cannot leave their own community", "code": "CREATOR_CANNOT_LEAVE"})
 
-                cursor.execute("DELETE FROM community_members WHERE community_id = ? AND user_id = ?", (comm_dict["id"], user["id"]))
-                cursor.execute("UPDATE communities SET members_count = CASE WHEN members_count IS NULL THEN NULL WHEN members_count > 1 THEN members_count - 1 ELSE 1 END WHERE id = ?", (comm_dict["id"],))
-                conn.commit()
+                try:
+                    cursor.execute("DELETE FROM community_members WHERE community_id = ? AND user_id = ?", (comm_dict["id"], user["id"]))
+                    cursor.execute("UPDATE communities SET members_count = CASE WHEN members_count IS NULL THEN NULL WHEN members_count > 1 THEN members_count - 1 ELSE 1 END WHERE id = ?", (comm_dict["id"],))
+                    _revoke_ineligible_invites_for_community(conn, cursor, comm_dict["id"], inviter_user_id=user["id"], actor_user_id=user["id"])
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    conn.close()
+                    raise
                 conn.close()
                 return self.send_json(200, {"success": True, "is_joined": False, "joined": False})
             else:
                 if comm_status == "closed" or comm_mod_status == "archived":
+                    try:
+                        _revoke_ineligible_invites_for_community(conn, cursor, comm_dict["id"], actor_user_id=user["id"])
+                        conn.commit()
+                    except Exception:
+                        _rollback_and_close(conn)
+                        raise
                     conn.close()
                     return self.send_json(403, {
                         "success": False,
                         "error": "This community is closed or archived and no longer accepts new members.",
                         "code": "COMMUNITY_CLOSED"
                     })
+                if not _community_creator_exists(cursor, comm_dict):
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
                 # 2. Private Community Authorization Check
                 comm_vis = (comm_dict.get("visibility") or "public").lower()
                 is_creator = bool(comm_dict.get("creator_id") and comm_dict["creator_id"] == user["id"])
@@ -18494,11 +19242,19 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     cursor.execute("SELECT * FROM community_invites WHERE invite_code = ?", (invite_code,))
                     inv_row = cursor.fetchone()
                     if not inv_row:
+                        conn.rollback()
                         conn.close()
                         return self.send_json(400, {"success": False, "error": "Invalid invite code", "code": "INVALID_INVITE"})
 
                     invite = dict(inv_row)
-                    if invite.get("community_id") != comm_dict["id"]:
+                    locked_invs = _lock_invite_rows(conn, cursor, [invite["id"]])
+                    invite = locked_invs.get(invite["id"])
+                    if not invite:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {"success": False, "error": "Invalid invite code", "code": "INVALID_INVITE"})
+                    invite_comm = resolve_invite_community_canonical(cursor, invite.get("community_id"))
+                    if not invite_comm or str(invite_comm.get("id") or "") != str(comm_dict["id"]):
                         conn.close()
                         return self.send_json(400, {"success": False, "error": "Invite does not match this community", "code": "INVITE_COMMUNITY_MISMATCH"})
 
@@ -18518,6 +19274,21 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         conn.close()
                         return self.send_json(400, {"success": False, "error": "Cannot accept your own invite", "code": "SELF_REFERRAL"})
 
+                    if not _invite_inviter_is_eligible(cursor, comm_dict["id"], invite["inviter_user_id"]):
+                        try:
+                            _permanently_revoke_invite(cursor, invite, "revoked_inviter_ineligible", user["id"])
+                            conn.commit()
+                        except Exception:
+                            conn.rollback()
+                            conn.close()
+                            raise
+                        conn.close()
+                        return self.send_json(403, {
+                            "success": False,
+                            "error": "Invite is no longer valid because the inviter is no longer eligible",
+                            "code": "INVITE_INVITER_INELIGIBLE"
+                        })
+
                     # Block protection between inviter and user
                     cursor.execute("""
                         SELECT 1 FROM blocks
@@ -18532,14 +19303,33 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         UPDATE community_invites
                         SET accepted_count = accepted_count + 1
                         WHERE id = ? AND accepted_count < max_uses AND status = 'active'
-                    """, (invite["id"],))
+                          AND (expires_at IS NULL OR expires_at = '' OR expires_at >= ?)
+                    """, (invite["id"], datetime.now().isoformat()))
                     if cursor.rowcount == 0:
+                        conn.rollback()
                         conn.close()
                         return self.send_json(400, {"success": False, "error": "Invite has reached maximum usage limit", "code": "INVITE_MAX_USES"})
 
-                cursor.execute("INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'member', 'active')", (comm_dict["id"], user["id"]))
-                cursor.execute("UPDATE communities SET members_count = members_count + 1 WHERE id = ?", (comm_dict["id"],))
-                conn.commit()
+                # Idempotent insert under concurrent duplicate joins. This keeps the
+                # existing sequential toggle behavior above, but a simultaneous second
+                # join returns success instead of raising a duplicate-key 500.
+                cursor.execute(
+                    "INSERT INTO community_members (community_id, user_id, role, status) "
+                    "VALUES (?, ?, 'member', 'active') "
+                    "ON CONFLICT(community_id, user_id) DO NOTHING",
+                    (comm_dict["id"], user["id"]),
+                )
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(200, {"success": True, "is_joined": True, "joined": True})
+                try:
+                    cursor.execute("UPDATE communities SET members_count = members_count + 1 WHERE id = ?", (comm_dict["id"],))
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    conn.close()
+                    raise
                 conn.close()
                 return self.send_json(200, {"success": True, "is_joined": True, "joined": True})
 
@@ -18555,11 +19345,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
-            if comm_id:
-                cursor.execute("SELECT id FROM communities WHERE id = ?", (comm_id,))
-            else:
-                cursor.execute("SELECT id FROM communities WHERE LOWER(name) = ? OR name = ?", (comm_name.lower(), comm_name))
-            crow = cursor.fetchone()
+            crow = resolve_community_canonical(cursor, comm_id or comm_name)
             if not crow:
                 conn.close()
                 return self.send_json(404, {"error": "Community not found"})
@@ -18601,8 +19387,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             cursor = conn.cursor()
 
             # Validate community & target exist
-            cursor.execute("SELECT id, name FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
-            comm_norm_row = cursor.fetchone()
+            comm_norm_row = resolve_community_canonical(cursor, comm_id)
             if comm_norm_row:
                 comm_id = comm_norm_row["id"]
                 comm_norm_name = comm_norm_row["name"] or comm_id
@@ -18610,28 +19395,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 comm_norm_name = comm_id
 
             if target_type == "community":
-                cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ?", (target_id, target_id.lower()))
-                crow = cursor.fetchone()
+                crow = resolve_community_canonical(cursor, target_id)
                 if not crow:
                     conn.close()
                     return self.send_json(404, {"error": "Community not found"})
-                target_id = crow[0]
+                target_id = crow["id"]
                 if not comm_norm_row:
                     comm_id = target_id
             elif target_type == "moment":
                 if not comm_norm_row:
                     conn.close()
                     return self.send_json(404, {"error": "Community not found"})
-                cursor.execute(
-                    """
-                    SELECT id FROM posts
-                    WHERE id = ?
-                      AND (primary_community_id = ? OR context_community_id = ? OR LOWER(campus) = LOWER(?))
-                    LIMIT 1
-                    """,
-                    (target_id, comm_id, comm_id, comm_norm_name),
-                )
-                if not cursor.fetchone():
+                if not _post_belongs_to_canonical_community(cursor, target_id, comm_id):
                     conn.close()
                     return self.send_json(404, {"error": "Moment not found in this community"})
             elif target_type == "user":
@@ -18717,74 +19492,82 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            try:
+                _begin_write_transaction(conn)
 
-            # Caller must be owner or platform admin
-            caller_role = get_user_community_role(comm_id, user["id"], cursor)
-            if caller_role not in ("owner", "admin") and user.get("role") != "admin":
+                # Check community exists using canonical-first resolution
+                crow = resolve_community_canonical(cursor, comm_id)
+                if not crow:
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"})
+
+                actual_cid = crow["id"]
+                _lock_user_row(conn, cursor, target_user_id)
+                locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+                crow = locked_comms.get(actual_cid) or dict(crow)
+
+                # Caller must be owner or platform admin
+                caller_role = get_user_community_role(actual_cid, user["id"], cursor)
+                if caller_role not in ("owner", "admin") and user.get("role") != "admin":
+                    conn.close()
+                    return self.send_json(403, {
+                        "success": False,
+                        "error": "Forbidden: Only community owners can manage member roles.",
+                        "code": "OWNER_REQUIRED"
+                    })
+
+                if crow["creator_id"] == target_user_id:
+                    conn.close()
+                    return self.send_json(400, {
+                        "success": False,
+                        "error": "Community owner role cannot be changed.",
+                        "code": "CANNOT_DEMOTE_OWNER"
+                    })
+
+                # Target user must be an active member
+                cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
+                target_mem = cursor.fetchone()
+                if not target_mem or target_mem["status"] != "active":
+                    conn.close()
+                    return self.send_json(400, {
+                        "success": False,
+                        "error": "Target user is not an active member of this community.",
+                        "code": "TARGET_NOT_ACTIVE_MEMBER"
+                    })
+
+                if target_mem["role"] == "owner":
+                    conn.close()
+                    return self.send_json(400, {
+                        "success": False,
+                        "error": "Community owner role cannot be changed.",
+                        "code": "CANNOT_DEMOTE_OWNER"
+                    })
+
+                cursor.execute("UPDATE community_members SET role = ? WHERE community_id = ? AND user_id = ?", (new_role, actual_cid, target_user_id))
+
+                # Audit log
+                audit_id = "aud_" + secrets.token_hex(6)
+                audit_action = "assign_moderator" if new_role == "moderator" else "revoke_moderator"
+                cursor.execute("""
+                    INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details)
+                    VALUES (?, ?, ?, 'user', ?, ?, ?, ?)
+                """, (audit_id, actual_cid, user["id"], target_user_id, audit_action, body.get("reason") or "", f"Role updated to {new_role} by {user.get('handle', 'user')}"))
+
+                _revoke_ineligible_invites_for_community(conn, cursor, actual_cid, inviter_user_id=target_user_id, actor_user_id=user["id"])
+                conn.commit()
                 conn.close()
-                return self.send_json(403, {
-                    "success": False,
-                    "error": "Forbidden: Only community owners can manage member roles.",
-                    "code": "OWNER_REQUIRED"
+
+                return self.send_json(200, {
+                    "success": True,
+                    "community_id": actual_cid,
+                    "target_user_id": target_user_id,
+                    "role": new_role,
+                    "message": f"Successfully updated user role to {new_role}"
                 })
 
-            # Check community exists
-            cursor.execute("SELECT id, creator_id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            crow = cursor.fetchone()
-            if not crow:
-                conn.close()
-                return self.send_json(404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"})
-
-            actual_cid = crow["id"]
-
-            if crow["creator_id"] == target_user_id:
-                conn.close()
-                return self.send_json(400, {
-                    "success": False,
-                    "error": "Community owner role cannot be changed.",
-                    "code": "CANNOT_DEMOTE_OWNER"
-                })
-
-            # Target user must be an active member
-            cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
-            target_mem = cursor.fetchone()
-            if not target_mem or target_mem["status"] != "active":
-                conn.close()
-                return self.send_json(400, {
-                    "success": False,
-                    "error": "Target user is not an active member of this community.",
-                    "code": "TARGET_NOT_ACTIVE_MEMBER"
-                })
-
-            if target_mem["role"] == "owner":
-                conn.close()
-                return self.send_json(400, {
-                    "success": False,
-                    "error": "Community owner role cannot be changed.",
-                    "code": "CANNOT_DEMOTE_OWNER"
-                })
-
-            cursor.execute("UPDATE community_members SET role = ? WHERE community_id = ? AND user_id = ?", (new_role, actual_cid, target_user_id))
-
-            # Audit log
-            audit_id = "aud_" + secrets.token_hex(6)
-            audit_action = "assign_moderator" if new_role == "moderator" else "revoke_moderator"
-            cursor.execute("""
-                INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details)
-                VALUES (?, ?, ?, 'user', ?, ?, ?, ?)
-            """, (audit_id, actual_cid, user["id"], target_user_id, audit_action, body.get("reason") or "", f"Role updated to {new_role} by {user.get('handle', 'user')}"))
-
-            conn.commit()
-            conn.close()
-
-            return self.send_json(200, {
-                "success": True,
-                "community_id": actual_cid,
-                "target_user_id": target_user_id,
-                "role": new_role,
-                "message": f"Successfully updated user role to {new_role}"
-            })
-
+            except Exception:
+                _rollback_and_close(conn)
+                raise
         if path == "/api/community/settings":
             user = get_current_user(self.headers)
             if not user:
@@ -18796,15 +19579,17 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            _begin_write_transaction(conn)
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
+            comm_row = resolve_community_canonical(cursor, comm_id)
             if not comm_row:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"error": "Community not found", "success": False, "code": "NOT_FOUND"})
 
-            comm = dict(comm_row)
-            actual_cid = comm["id"]
+            actual_cid = comm_row["id"]
+            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+            comm = locked_comms.get(actual_cid) or dict(comm_row)
 
             caller_role = get_user_community_role(actual_cid, user["id"], cursor)
             if caller_role not in ("owner", "admin") and user.get("role") != "admin":
@@ -18820,7 +19605,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if len(new_name) < 2 or len(new_name) > 60:
                     conn.close()
                     return self.send_json(400, {"error": "Community name must be between 2 and 60 characters", "code": "INVALID_NAME", "success": False})
-                cursor.execute("SELECT id FROM communities WHERE LOWER(name) = ? AND id != ?", (new_name.lower(), actual_cid))
+                norm_new_name = new_name.strip().lower()
+                cursor.execute(
+                    "SELECT id FROM communities WHERE id != ? "
+                    "AND (LOWER(TRIM(name)) = ? OR LOWER(TRIM(id)) = ?) LIMIT 1",
+                    (actual_cid, norm_new_name, norm_new_name),
+                )
                 if cursor.fetchone():
                     conn.close()
                     return self.send_json(400, {"error": f"A community named '{new_name}' already exists", "code": "NAME_EXISTS", "success": False})
@@ -18900,7 +19690,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 VALUES (?, ?, ?, 'community', ?, 'update_settings', ?)
             """, (audit_id, actual_cid, user["id"], actual_cid, f"Settings updated by @{user.get('handle', 'user')}"))
 
-            conn.commit()
+            try:
+                _revoke_ineligible_invites_for_community(conn, cursor, actual_cid, actor_user_id=user["id"])
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                conn.close()
+                raise
 
             cursor.execute("SELECT * FROM communities WHERE id = ?", (actual_cid,))
             updated_comm = dict(cursor.fetchone())
@@ -18933,15 +19729,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            _begin_write_transaction(conn)
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
+            comm_row = resolve_community_canonical(cursor, comm_id)
             if not comm_row:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"error": "Community not found", "success": False})
 
-            comm = dict(comm_row)
-            actual_cid = comm["id"]
+            actual_cid = comm_row["id"]
+            _lock_user_row(conn, cursor, target_user_id)
+            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+            comm = locked_comms.get(actual_cid) or dict(comm_row)
 
             caller_role = get_user_community_role(actual_cid, user["id"], cursor)
             if caller_role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
@@ -18975,7 +19774,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 VALUES (?, ?, ?, 'user', ?, 'remove_member', ?, ?)
             """, (audit_id, actual_cid, user["id"], target_user_id, reason, f"Removed by @{user.get('handle', 'user')}"))
 
-            conn.commit()
+            try:
+                _revoke_ineligible_invites_for_community(conn, cursor, actual_cid, inviter_user_id=target_user_id, actor_user_id=user["id"])
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                conn.close()
+                raise
             conn.close()
 
             return self.send_json(200, {
@@ -18997,13 +19802,20 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
+            _begin_write_transaction(conn)
+            comm_row = resolve_community_canonical(cursor, comm_id)
             if not comm_row:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"error": "Community not found", "success": False})
-            comm = dict(comm_row)
-            actual_cid = comm["id"]
+            actual_cid = comm_row["id"]
+            _lock_user_row(conn, cursor, target_user_id)
+            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+            comm = locked_comms.get(actual_cid)
+            if not comm:
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"error": "Community not found", "success": False})
 
             caller_role = get_user_community_role(actual_cid, user["id"], cursor)
             if caller_role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
@@ -19016,8 +19828,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(404, {"error": "Target user not eligible for restoration", "success": False})
 
-            cursor.execute("SELECT 1 FROM community_suspensions WHERE community_id = ? AND user_id = ? LIMIT 1", (actual_cid, target_user_id))
-            has_susp = bool(cursor.fetchone())
+            if not _community_creator_exists(cursor, comm):
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"error": "Community not found", "success": False})
+
+            has_susp = is_user_community_suspended(cursor, actual_cid, target_user_id)
             cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ? LIMIT 1", (actual_cid, target_user_id))
             cm_row = cursor.fetchone()
             has_non_active_cm = bool(cm_row and (cm_row["status"] or "").lower() in ("suspended", "removed"))
@@ -19039,7 +19855,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "success": False,
                 })
 
-            cursor.execute("DELETE FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, target_user_id))
+            delete_user_community_suspensions(cursor, actual_cid, target_user_id)
             if cm_row:
                 restored_role = cm_row["role"] if (cm_row["role"] in ("member", "moderator", "admin", "owner", "creator")) else "member"
                 cursor.execute(
@@ -19087,8 +19903,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
+            comm_row = resolve_community_canonical(cursor, comm_id)
             if not comm_row:
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Community not found"})
@@ -19140,19 +19955,49 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            _begin_write_transaction(conn)
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
-            if not comm_row:
+            comm = resolve_community_canonical(cursor, comm_id)
+            if not comm:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"error": "Community not found", "success": False})
 
-            comm = dict(comm_row)
             actual_cid = comm["id"]
+            if not _lock_user_row(conn, cursor, user["id"]):
+                conn.rollback()
+                conn.close()
+                return self.send_json(401, {"error": "Authentication required", "success": False})
+            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+            comm = locked_comms.get(actual_cid)
+            if not comm:
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"error": "Community not found", "success": False})
+
+            admission_block = _community_admission_block_reason(comm)
+            if admission_block:
+                try:
+                    _revoke_ineligible_invites_for_community(conn, cursor, actual_cid, actor_user_id=user["id"])
+                    conn.commit()
+                except Exception:
+                    _rollback_and_close(conn)
+                    raise
+                conn.close()
+                if admission_block == "closed":
+                    return self.send_json(403, {
+                        "error": "This community is closed or archived and no longer accepts new members.",
+                        "code": "COMMUNITY_CLOSED",
+                        "success": False
+                    })
+                return self.send_json(404, {
+                    "error": "Community not found",
+                    "code": "COMMUNITY_NOT_FOUND",
+                    "success": False
+                })
 
             # Suspension check
-            cursor.execute("SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ?", (user["id"], actual_cid))
-            if cursor.fetchone():
+            if is_user_community_suspended(cursor, actual_cid, user["id"]):
                 conn.close()
                 return self.send_json(403, {"error": "You are suspended from this community.", "code": "COMMUNITY_SUSPENDED", "success": False})
 
@@ -19173,10 +20018,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 cursor.execute("SELECT * FROM community_invites WHERE invite_code = ?", (invite_code,))
                 inv_row = cursor.fetchone()
                 if not inv_row:
+                    conn.rollback()
                     conn.close()
                     return self.send_json(400, {"success": False, "error": "Invalid invite code", "code": "INVITE_INVALID"})
                 inv_dict = dict(inv_row)
-                if inv_dict.get("community_id") != actual_cid:
+                locked_invs = _lock_invite_rows(conn, cursor, [inv_dict["id"]])
+                inv_dict = locked_invs.get(inv_dict["id"])
+                if not inv_dict:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(400, {"success": False, "error": "Invalid invite code", "code": "INVITE_INVALID"})
+                inv_comm = resolve_invite_community_canonical(cursor, inv_dict.get("community_id"))
+                if not inv_comm or str(inv_comm.get("id") or "") != str(actual_cid):
                     conn.close()
                     return self.send_json(400, {"success": False, "error": "Invite does not match this community", "code": "INVITE_COMMUNITY_MISMATCH"})
                 if inv_dict.get("status") == "revoked":
@@ -19201,11 +20054,26 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if cursor.fetchone():
                     conn.close()
                     return self.send_json(403, {"success": False, "error": "Cannot join via this invite due to block restrictions", "code": "BLOCKED"})
+                if not _invite_inviter_is_eligible(cursor, actual_cid, inv_dict["inviter_user_id"]):
+                    try:
+                        _permanently_revoke_invite(cursor, inv_dict, "revoked_inviter_ineligible", user["id"])
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        conn.close()
+                        raise
+                    conn.close()
+                    return self.send_json(403, {
+                        "success": False,
+                        "error": "Invite is no longer valid because the inviter is no longer eligible",
+                        "code": "INVITE_INVITER_INELIGIBLE"
+                    })
 
             # Check existing request
             cursor.execute("SELECT id, status FROM community_join_requests WHERE community_id = ? AND user_id = ?", (actual_cid, user["id"]))
             existing_req = cursor.fetchone()
             if existing_req and existing_req["status"] == "pending":
+                conn.rollback()
                 conn.close()
                 return self.send_json(200, {"success": True, "status": "pending", "message": "Join request is pending review."})
 
@@ -19240,124 +20108,306 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            try:
+                _begin_write_transaction(conn)
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
-            if not comm_row:
-                conn.close()
-                return self.send_json(404, {"error": "Community not found", "success": False})
+                comm = resolve_community_canonical(cursor, comm_id)
+                if not comm:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"error": "Community not found", "success": False})
 
-            comm = dict(comm_row)
-            actual_cid = comm["id"]
+                actual_cid = comm["id"]
+                # Lock the request owner before the community. Approval inserts
+                # membership and a notification for this user (users FK).
+                req_uid_prelock = ""
+                if request_id:
+                    cursor.execute(
+                        "SELECT user_id FROM community_join_requests WHERE id = ? AND community_id = ?",
+                        (request_id, actual_cid),
+                    )
+                    pre_req = cursor.fetchone()
+                    if pre_req:
+                        req_uid_prelock = pre_req["user_id"]
+                elif target_user_id:
+                    req_uid_prelock = target_user_id
+                if req_uid_prelock:
+                    _lock_user_row(conn, cursor, req_uid_prelock)
+                locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+                comm = locked_comms.get(actual_cid)
+                if not comm:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"error": "Community not found", "success": False})
 
-            caller_role = get_user_community_role(actual_cid, user["id"], cursor)
-            if caller_role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
-                conn.close()
-                return self.send_json(403, {"error": "Forbidden: Only community owners and moderators can review join requests.", "code": "FORBIDDEN", "success": False})
+                caller_role = get_user_community_role(actual_cid, user["id"], cursor)
+                if caller_role not in ("owner", "admin", "moderator") and user.get("role") != "admin":
+                    conn.close()
+                    return self.send_json(403, {"error": "Forbidden: Only community owners and moderators can review join requests.", "code": "FORBIDDEN", "success": False})
 
-            if request_id:
-                cursor.execute("SELECT * FROM community_join_requests WHERE id = ? AND community_id = ?", (request_id, actual_cid))
-            else:
-                cursor.execute("SELECT * FROM community_join_requests WHERE community_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 1", (actual_cid, target_user_id))
+                admission_block = _community_admission_block_reason(comm)
+                if action == "approve" and admission_block:
+                    try:
+                        _revoke_ineligible_invites_for_community(conn, cursor, actual_cid, actor_user_id=user["id"])
+                        conn.commit()
+                    except Exception:
+                        _rollback_and_close(conn)
+                        raise
+                    conn.close()
+                    if admission_block == "closed":
+                        return self.send_json(403, {
+                            "error": "This community is closed or archived and no longer accepts new members.",
+                            "code": "COMMUNITY_CLOSED",
+                            "success": False
+                        })
+                    return self.send_json(404, {
+                        "error": "Community not found",
+                        "code": "COMMUNITY_NOT_FOUND",
+                        "success": False
+                    })
 
-            req_row = cursor.fetchone()
-            if not req_row:
-                conn.close()
-                return self.send_json(404, {"error": "Join request not found", "code": "REQUEST_NOT_FOUND", "success": False})
+                if request_id:
+                    cursor.execute("SELECT * FROM community_join_requests WHERE id = ? AND community_id = ?", (request_id, actual_cid))
+                else:
+                    cursor.execute("SELECT * FROM community_join_requests WHERE community_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 1", (actual_cid, target_user_id))
 
-            req = dict(req_row)
-            req_uid = req["user_id"]
+                req_row = cursor.fetchone()
+                if not req_row:
+                    conn.close()
+                    return self.send_json(404, {"error": "Join request not found", "code": "REQUEST_NOT_FOUND", "success": False})
 
-            if req.get("status") in ("approved", "rejected") or req.get("status") != "pending":
-                conn.close()
-                return self.send_json(409, {
-                    "error": "REQUEST_ALREADY_REVIEWED",
-                    "code": "REQUEST_ALREADY_REVIEWED",
-                    "message": "This join request has already been reviewed.",
-                    "status": req.get("status"),
-                    "success": False
-                })
+                req = dict(req_row)
+                req_uid = req["user_id"]
 
-            new_status = "approved" if action == "approve" else "rejected"
+                if req.get("status") in ("approved", "rejected") or req.get("status") != "pending":
+                    conn.close()
+                    return self.send_json(409, {
+                        "error": "REQUEST_ALREADY_REVIEWED",
+                        "code": "REQUEST_ALREADY_REVIEWED",
+                        "message": "This join request has already been reviewed.",
+                        "status": req.get("status"),
+                        "success": False
+                    })
 
-            # Concurrency-safe atomic state transition:
-            # Conditional UPDATE only succeeds if status is still 'pending'
-            cursor.execute("""
-                UPDATE community_join_requests
-                SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND community_id = ? AND status = 'pending'
-            """, (new_status, user["id"], req["id"], actual_cid))
+                # An already-active member must not be demoted or consume invite quota.
+                if action == "approve":
+                    cursor.execute(
+                        "SELECT role FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active'",
+                        (actual_cid, req_uid),
+                    )
+                    existing_mem_row = cursor.fetchone()
+                    if existing_mem_row:
+                        existing_mem = dict(existing_mem_row)
+                        cursor.execute("""
+                            UPDATE community_join_requests
+                            SET status = 'approved', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
+                            WHERE id = ? AND community_id = ? AND status = 'pending'
+                        """, (user["id"], req["id"], actual_cid))
+                        if cursor.rowcount == 0:
+                            conn.rollback()
+                            conn.close()
+                            return self.send_json(409, {
+                                "error": "REQUEST_ALREADY_REVIEWED",
+                                "code": "REQUEST_ALREADY_REVIEWED",
+                                "message": "This join request has already been reviewed.",
+                                "success": False
+                            })
+                        audit_id = "aud_" + secrets.token_hex(6)
+                        cursor.execute("""
+                            INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, details)
+                            VALUES (?, ?, ?, 'user', ?, 'join_request_approve', ?)
+                        """, (audit_id, actual_cid, user["id"], req_uid, f"Join request approved by @{user.get('handle', 'user')}"))
+                        try:
+                            conn.commit()
+                        except Exception:
+                            conn.rollback()
+                            conn.close()
+                            raise
+                        conn.close()
+                        return self.send_json(200, {
+                            "success": True,
+                            "action": "approve",
+                            "already_member": True,
+                            "community_id": actual_cid,
+                            "role": existing_mem.get("role") or "member",
+                            "message": "User is already an active member. Join request approved without changing role or invite usage."
+                        })
 
-            if cursor.rowcount == 0:
-                conn.rollback()
-                conn.close()
-                return self.send_json(409, {
-                    "error": "REQUEST_ALREADY_REVIEWED",
-                    "code": "REQUEST_ALREADY_REVIEWED",
-                    "message": "This join request has already been reviewed.",
-                    "success": False
-                })
+                if action == "approve" and not _community_creator_exists(cursor, comm):
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {
+                        "error": "Community not found",
+                        "code": "COMMUNITY_NOT_FOUND",
+                        "success": False,
+                    })
 
-            if action == "approve":
-                # If this request was backed by an invite code, validate and
-                # consume its usage atomically BEFORE granting membership. The
-                # conditional UPDATE is race-safe (same pattern as
-                # /api/community/join and /api/invite/accept): a single-use
-                # invite can never be consumed by more than one approval.
+                new_status = "approved" if action == "approve" else "rejected"
                 req_inv_code = (req.get("invite_code") or "").strip()
-                if req_inv_code:
-                    cursor.execute("""
-                        UPDATE community_invites
-                        SET accepted_count = accepted_count + 1
-                        WHERE invite_code = ? AND status = 'active'
-                          AND accepted_count < max_uses
-                          AND (expires_at IS NULL OR expires_at = '' OR expires_at >= ?)
-                    """, (req_inv_code, datetime.now().isoformat()))
-                    if cursor.rowcount == 0:
+                if action == "approve" and req_inv_code:
+                    cursor.execute("SELECT * FROM community_invites WHERE invite_code = ?", (req_inv_code,))
+                    inv_pre_row = cursor.fetchone()
+                    if not inv_pre_row:
                         conn.rollback()
                         conn.close()
                         return self.send_json(400, {
-                            "error": "The invite backing this request is inactive, expired, or has reached its usage limit.",
+                            "error": "The invite backing this request does not exist.",
+                            "code": "INVITE_INVALID",
+                            "success": False
+                        })
+                    inv_pre = dict(inv_pre_row)
+                    locked_invs = _lock_invite_rows(conn, cursor, [inv_pre["id"]])
+                    inv_pre = locked_invs.get(inv_pre["id"])
+                    if not inv_pre:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "error": "The invite backing this request does not exist.",
+                            "code": "INVITE_INVALID",
+                            "success": False
+                        })
+                    inv_comm = resolve_invite_community_canonical(cursor, inv_pre.get("community_id"))
+                    if not inv_comm or str(inv_comm.get("id") or "") != str(actual_cid):
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "error": "Invite does not match this community.",
+                            "code": "INVITE_COMMUNITY_MISMATCH",
+                            "success": False
+                        })
+                    if inv_pre.get("status") == "revoked":
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "error": "The invite backing this request has been revoked.",
+                            "code": "INVITE_REVOKED",
+                            "success": False
+                        })
+                    if inv_pre.get("status") != "active":
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "error": "The invite backing this request is inactive.",
+                            "code": "INVITE_INACTIVE",
+                            "success": False
+                        })
+                    now_check = datetime.now().isoformat()
+                    if inv_pre.get("expires_at") and inv_pre["expires_at"] < now_check:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "error": "The invite backing this request has expired.",
+                            "code": "INVITE_EXPIRED",
+                            "success": False
+                        })
+                    if inv_pre.get("accepted_count", 0) >= inv_pre.get("max_uses", 1):
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "error": "The invite backing this request has reached its usage limit.",
                             "code": "INVITE_MAX_USES",
                             "success": False
                         })
+                    if not _invite_inviter_is_eligible(cursor, actual_cid, inv_pre["inviter_user_id"]):
+                        try:
+                            _permanently_revoke_invite(cursor, inv_pre, "revoked_inviter_ineligible", user["id"])
+                            conn.commit()
+                        except Exception:
+                            conn.rollback()
+                            conn.close()
+                            raise
+                        conn.close()
+                        return self.send_json(403, {
+                            "error": "Invite is no longer valid because the inviter is no longer eligible.",
+                            "code": "INVITE_INVITER_INELIGIBLE",
+                            "success": False
+                        })
 
+                # Concurrency-safe atomic state transition:
+                # Conditional UPDATE only succeeds if status is still 'pending'
                 cursor.execute("""
-                    INSERT INTO community_members (community_id, user_id, role, status, joined_at)
-                    VALUES (?, ?, 'member', 'active', CURRENT_TIMESTAMP)
-                    ON CONFLICT(community_id, user_id) DO UPDATE SET status = 'active', role = 'member'
-                """, (actual_cid, req_uid))
-                cursor.execute("UPDATE communities SET members_count = (SELECT COUNT(*) FROM community_members WHERE community_id = ? AND status = 'active') WHERE id = ?", (actual_cid, actual_cid))
+                    UPDATE community_join_requests
+                    SET status = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
+                    WHERE id = ? AND community_id = ? AND status = 'pending'
+                """, (new_status, user["id"], req["id"], actual_cid))
 
-                if req_inv_code:
-                    cursor.execute("SELECT id FROM community_invites WHERE invite_code = ?", (req_inv_code,))
-                    inv_match = cursor.fetchone()
-                    if inv_match:
-                        track_invite_event(conn, inv_match["id"], req_inv_code, "community_joined", req_uid)
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(409, {
+                        "error": "REQUEST_ALREADY_REVIEWED",
+                        "code": "REQUEST_ALREADY_REVIEWED",
+                        "message": "This join request has already been reviewed.",
+                        "success": False
+                    })
 
-                # Send acceptance notification
-                notif_id = "notif_" + secrets.token_hex(6)
+                if action == "approve":
+                    # If this request was backed by an invite code, validate and
+                    # consume its usage atomically BEFORE granting membership. The
+                    # conditional UPDATE is race-safe (same pattern as
+                    # /api/community/join and /api/invite/accept): a single-use
+                    # invite can never be consumed by more than one approval.
+                    if req_inv_code:
+                        cursor.execute("""
+                            UPDATE community_invites
+                            SET accepted_count = accepted_count + 1
+                            WHERE invite_code = ? AND status = 'active'
+                              AND accepted_count < max_uses
+                              AND (expires_at IS NULL OR expires_at = '' OR expires_at >= ?)
+                        """, (req_inv_code, datetime.now().isoformat()))
+                        if cursor.rowcount == 0:
+                            conn.rollback()
+                            conn.close()
+                            return self.send_json(400, {
+                                "error": "The invite backing this request is inactive, expired, or has reached its usage limit.",
+                                "code": "INVITE_MAX_USES",
+                                "success": False
+                            })
+
+                    cursor.execute("""
+                        INSERT INTO community_members (community_id, user_id, role, status, joined_at)
+                        VALUES (?, ?, 'member', 'active', CURRENT_TIMESTAMP)
+                        ON CONFLICT(community_id, user_id) DO UPDATE SET status = 'active', role = 'member'
+                    """, (actual_cid, req_uid))
+                    cursor.execute("UPDATE communities SET members_count = (SELECT COUNT(*) FROM community_members WHERE community_id = ? AND status = 'active') WHERE id = ?", (actual_cid, actual_cid))
+
+                    if req_inv_code:
+                        cursor.execute("SELECT id FROM community_invites WHERE invite_code = ?", (req_inv_code,))
+                        inv_match = cursor.fetchone()
+                        if inv_match:
+                            track_invite_event(conn, inv_match["id"], req_inv_code, "community_joined", req_uid, commit=False, cursor=cursor)
+
+                    # Send acceptance notification
+                    notif_id = "notif_" + secrets.token_hex(6)
+                    cursor.execute("""
+                        INSERT INTO notifications (id, user_id, title, body, type, is_read, created_at)
+                        VALUES (?, ?, ?, ?, 'community', 0, CURRENT_TIMESTAMP)
+                    """, (notif_id, req_uid, "Join Request Approved", f"Your request to join {comm.get('name', 'the community')} has been approved!"))
+
+                # Audit log
+                audit_id = "aud_" + secrets.token_hex(6)
                 cursor.execute("""
-                    INSERT INTO notifications (id, user_id, title, body, type, is_read, created_at)
-                    VALUES (?, ?, ?, ?, 'community', 0, CURRENT_TIMESTAMP)
-                """, (notif_id, req_uid, "Join Request Approved", f"Your request to join {comm.get('name', 'the community')} has been approved!"))
+                    INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, details)
+                    VALUES (?, ?, ?, 'user', ?, ?, ?)
+                """, (audit_id, actual_cid, user["id"], req_uid, f"join_request_{action}", f"Join request {action}d by @{user.get('handle', 'user')}"))
 
-            # Audit log
-            audit_id = "aud_" + secrets.token_hex(6)
-            cursor.execute("""
-                INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, details)
-                VALUES (?, ?, ?, 'user', ?, ?, ?)
-            """, (audit_id, actual_cid, user["id"], req_uid, f"join_request_{action}", f"Join request {action}d by @{user.get('handle', 'user')}"))
+                try:
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    conn.close()
+                    raise
+                conn.close()
 
-            conn.commit()
-            conn.close()
+                return self.send_json(200, {
+                    "success": True,
+                    "action": action,
+                    "message": f"Join request {action}d successfully."
+                })
 
-            return self.send_json(200, {
-                "success": True,
-                "action": action,
-                "message": f"Join request {action}d successfully."
-            })
-
+            except Exception:
+                _rollback_and_close(conn)
+                raise
         if path == "/api/community/invites/revoke":
             user = get_current_user(self.headers)
             if not user:
@@ -19371,29 +20421,46 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            _begin_write_transaction(conn)
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
+            comm_row = resolve_community_canonical(cursor, comm_id)
             if not comm_row:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"error": "Community not found", "success": False})
 
             actual_cid = comm_row["id"]
+            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+            comm_row = locked_comms.get(actual_cid) or comm_row
             caller_role = get_user_community_role(actual_cid, user["id"], cursor)
 
             cursor.execute("SELECT * FROM community_invites WHERE (invite_code = ? OR id = ?) AND community_id = ?", (invite_code, invite_code, actual_cid))
             inv_row = cursor.fetchone()
             if not inv_row:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"error": "Invite not found", "success": False})
 
             inv = dict(inv_row)
             if caller_role not in ("owner", "admin") and user.get("role") != "admin" and inv["inviter_user_id"] != user["id"]:
+                conn.rollback()
                 conn.close()
                 return self.send_json(403, {"error": "Forbidden: Only community owners or the inviter can revoke invites.", "code": "FORBIDDEN", "success": False})
 
-            cursor.execute("UPDATE community_invites SET status = 'revoked' WHERE id = ?", (inv["id"],))
-            conn.commit()
+            locked_invites = _lock_invite_rows(conn, cursor, [inv["id"]])
+            inv = locked_invites.get(inv["id"])
+            if not inv:
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"error": "Invite not found", "success": False})
+
+            try:
+                _permanently_revoke_invite(cursor, inv, "revoked_manual", user["id"])
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                conn.close()
+                raise
             conn.close()
 
             return self.send_json(200, {"success": True, "message": "Invite revoked successfully."})
@@ -19419,9 +20486,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             mem = dict(mem_row)
             comm_id = mem.get("community_id")
             if not comm_id:
-                cursor.execute("SELECT id FROM communities WHERE LOWER(name) = ?", (mem.get("community_name", "").lower(),))
-                cr = cursor.fetchone()
-                comm_id = cr[0] if cr else ""
+                cr = resolve_community_canonical(cursor, mem.get("community_name", ""))
+                comm_id = cr["id"] if cr else ""
 
             caller_role = get_user_community_role(comm_id, user["id"], cursor) if comm_id else None
             is_curator = (mem.get("creator_id") == user["id"])
@@ -19482,9 +20548,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             mem = dict(mem_row)
             comm_id = mem.get("community_id")
             if not comm_id:
-                cursor.execute("SELECT id FROM communities WHERE LOWER(name) = ?", (mem.get("community_name", "").lower(),))
-                cr = cursor.fetchone()
-                comm_id = cr[0] if cr else ""
+                cr = resolve_community_canonical(cursor, mem.get("community_name", ""))
+                comm_id = cr["id"] if cr else ""
 
             caller_role = get_user_community_role(comm_id, user["id"], cursor) if comm_id else None
             is_curator = (mem.get("creator_id") == user["id"])
@@ -19528,15 +20593,17 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            _begin_write_transaction(conn)
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
+            comm_row = resolve_community_canonical(cursor, comm_id)
             if not comm_row:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"error": "Community not found", "success": False})
 
-            comm = dict(comm_row)
-            actual_cid = comm["id"]
+            actual_cid = comm_row["id"]
+            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+            comm = locked_comms.get(actual_cid) or dict(comm_row)
 
             caller_role = get_user_community_role(actual_cid, user["id"], cursor)
             if caller_role not in ("owner", "creator") and comm.get("creator_id") != user["id"] and user.get("role") != "admin":
@@ -19567,8 +20634,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(400, {"error": "Target user must be an active member of this community before receiving ownership.", "code": "TARGET_NOT_ACTIVE_MEMBER", "success": False})
 
             # Target user must not be suspended in this community
-            cursor.execute("SELECT 1 FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, resolved_new_owner_id))
-            if cursor.fetchone():
+            if is_user_community_suspended(cursor, actual_cid, resolved_new_owner_id):
                 conn.close()
                 return self.send_json(400, {"error": "Target user is currently suspended in this community.", "code": "TARGET_USER_SUSPENDED", "success": False})
 
@@ -19584,7 +20650,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 VALUES (?, ?, ?, 'community', ?, 'transfer_ownership', ?)
             """, (audit_id, actual_cid, user["id"], actual_cid, f"Ownership transferred from @{user.get('handle', 'user')} to @{target_u['handle']}"))
 
-            conn.commit()
+            try:
+                _revoke_ineligible_invites_for_community(conn, cursor, actual_cid, actor_user_id=user["id"])
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                conn.close()
+                raise
             conn.close()
 
             return self.send_json(200, {
@@ -19615,45 +20687,52 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            try:
+                _begin_write_transaction(conn)
 
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ?", (comm_id, comm_id.lower(), comm_id))
-            comm_row = cursor.fetchone()
-            if not comm_row:
+                comm_row = resolve_community_canonical(cursor, comm_id)
+                if not comm_row:
+                    _rollback_and_close(conn)
+                    return self.send_json(404, {"error": "Community not found", "success": False})
+
+                actual_cid = comm_row["id"]
+                locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+                comm = locked_comms.get(actual_cid) or dict(comm_row)
+                actual_cid = comm["id"]
+
+                caller_role = get_user_community_role(actual_cid, user["id"], cursor)
+                if caller_role not in ("owner", "creator") and comm.get("creator_id") != user["id"] and user.get("role") != "admin":
+                    conn.close()
+                    return self.send_json(403, {"error": "Forbidden: Only the community owner can close the community.", "code": "OWNER_REQUIRED", "success": False})
+
+                comm_name_lower = str(comm.get("name") or "").strip().lower()
+                if confirmation != "CLOSE" and (not comm_name_lower or raw_confirmation.lower() != comm_name_lower):
+                    conn.close()
+                    return self.send_json(400, {"error": "Confirmation code 'CLOSE' or exact community name is required to close this community.", "code": "CONFIRMATION_REQUIRED", "success": False})
+
+                # Controlled closure & archival
+                cursor.execute("UPDATE communities SET status = 'closed', moderation_status = 'archived' WHERE id = ?", (actual_cid,))
+
+                # Audit log
+                audit_id = "aud_" + secrets.token_hex(6)
+                cursor.execute("""
+                    INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details)
+                    VALUES (?, ?, ?, 'community', ?, 'close_community', ?, ?)
+                """, (audit_id, actual_cid, user["id"], actual_cid, reason, f"Community closed and archived by @{user.get('handle', 'user')}"))
+
+                _revoke_ineligible_invites_for_community(conn, cursor, actual_cid, actor_user_id=user["id"])
+                conn.commit()
                 conn.close()
-                return self.send_json(404, {"error": "Community not found", "success": False})
 
-            comm = dict(comm_row)
-            actual_cid = comm["id"]
+                return self.send_json(200, {
+                    "success": True,
+                    "message": "Community closed and archived successfully.",
+                    "community_id": actual_cid
+                })
 
-            caller_role = get_user_community_role(actual_cid, user["id"], cursor)
-            if caller_role not in ("owner", "creator") and comm.get("creator_id") != user["id"] and user.get("role") != "admin":
-                conn.close()
-                return self.send_json(403, {"error": "Forbidden: Only the community owner can close the community.", "code": "OWNER_REQUIRED", "success": False})
-
-            comm_name_lower = str(comm.get("name") or "").strip().lower()
-            if confirmation != "CLOSE" and (not comm_name_lower or raw_confirmation.lower() != comm_name_lower):
-                conn.close()
-                return self.send_json(400, {"error": "Confirmation code 'CLOSE' or exact community name is required to close this community.", "code": "CONFIRMATION_REQUIRED", "success": False})
-
-            # Controlled closure & archival
-            cursor.execute("UPDATE communities SET status = 'closed', moderation_status = 'archived' WHERE id = ?", (actual_cid,))
-
-            # Audit log
-            audit_id = "aud_" + secrets.token_hex(6)
-            cursor.execute("""
-                INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details)
-                VALUES (?, ?, ?, 'community', ?, 'close_community', ?, ?)
-            """, (audit_id, actual_cid, user["id"], actual_cid, reason, f"Community closed and archived by @{user.get('handle', 'user')}"))
-
-            conn.commit()
-            conn.close()
-
-            return self.send_json(200, {
-                "success": True,
-                "message": "Community closed and archived successfully.",
-                "community_id": actual_cid
-            })
-
+            except Exception:
+                _rollback_and_close(conn)
+                raise
         if path in ("/api/community/moderation/action", "/api/community/moderation/review"):
             user = get_current_user(self.headers)
             if not user:
@@ -19671,289 +20750,339 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            try:
+                _begin_write_transaction(conn)
 
-            # If report_id provided, look up community_id and enforce community ownership matching
-            if report_id:
-                cursor.execute("SELECT * FROM community_reports WHERE id = ?", (report_id,))
-                rep = cursor.fetchone()
-                if not rep:
-                    conn.close()
-                    return self.send_json(404, {"success": False, "error": "Report not found", "code": "REPORT_NOT_FOUND"})
-                rep_dict = dict(rep)
-                rep_raw_cid = str(rep_dict.get("community_id") or "").strip()
-                cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (rep_raw_cid, rep_raw_cid.lower(), rep_raw_cid))
-                rep_c_row = cursor.fetchone()
-                rep_actual_cid = rep_c_row["id"] if rep_c_row else rep_raw_cid
-                if comm_id:
-                    cursor.execute("SELECT id FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
-                    req_c_row = cursor.fetchone()
-                    req_actual_cid = req_c_row["id"] if req_c_row else comm_id
-                    if req_actual_cid != rep_actual_cid:
+                # Resolve the canonical community first. For report-based actions the
+                # report's own community controls authorization and update scope.
+                supplied_comm_id = comm_id
+                supplied_comm = resolve_community_canonical(cursor, supplied_comm_id) if supplied_comm_id else None
+                report_dict = None
+                if report_id:
+                    cursor.execute("SELECT * FROM community_reports WHERE id = ?", (report_id,))
+                    rep = cursor.fetchone()
+                    if not rep:
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Report not found", "code": "REPORT_NOT_FOUND"})
+                    report_dict = dict(rep)
+                    report_comm = resolve_community_canonical(cursor, report_dict.get("community_id"))
+                    if not report_comm:
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
+                    if supplied_comm_id and (not supplied_comm or supplied_comm.get("id") != report_comm.get("id")):
                         conn.close()
                         return self.send_json(403, {
                             "success": False,
                             "error": "Forbidden: Report does not belong to this community.",
-                            "code": "REPORT_NOT_IN_COMMUNITY",
+                            "code": "REPORT_NOT_IN_COMMUNITY"
                         })
-                comm_id = rep_actual_cid
-                if not target_type:
-                    target_type = (rep_dict.get("target_type") or "").strip().lower()
-                if not target_id:
-                    target_id = (rep_dict.get("target_id") or "").strip()
+                    comm_dict = report_comm
+                    if not target_type:
+                        target_type = report_dict.get("target_type") or ""
+                    if not target_id:
+                        target_id = report_dict.get("target_id") or ""
+                else:
+                    if not supplied_comm_id:
+                        conn.close()
+                        return self.send_json(400, {"error": "community_id is required"})
+                    if not supplied_comm:
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
+                    comm_dict = supplied_comm
 
-            if not comm_id:
-                conn.close()
-                return self.send_json(400, {"error": "community_id is required"})
+                comm_id = comm_dict["id"]
 
-            cursor.execute("SELECT id, name FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (comm_id, comm_id.lower(), comm_id))
-            c_mod_row = cursor.fetchone()
-            actual_cid = c_mod_row["id"] if c_mod_row else comm_id
-            mod_comm_name = (c_mod_row["name"] if c_mod_row else comm_id) or actual_cid
+                # Advisory room_att locks must be acquired before any community
+                # row lock so moderation and account deletion share one order:
+                # chat_att -> room_att advisories -> users -> communities.
+                if target_type == "room_message" and target_id:
+                    cursor.execute(
+                        "SELECT attachment_id, media_url FROM community_room_messages "
+                        "WHERE id = ? AND community_id = ? LIMIT 1",
+                        (target_id, comm_id),
+                    )
+                    rm_pre = cursor.fetchone()
+                    if rm_pre:
+                        pre_aids = []
+                        if rm_pre["attachment_id"]:
+                            pre_aids.append(rm_pre["attachment_id"])
+                        pre_url_aid = _room_attachment_id_from_media_url(rm_pre["media_url"])
+                        if pre_url_aid:
+                            pre_aids.append(pre_url_aid)
+                        pre_aids = sorted(dict.fromkeys(aid for aid in pre_aids if aid))
+                        if pre_aids:
+                            _acquire_room_attachment_locks(conn, cursor, pre_aids)
 
-            # Check moderation authority
-            role = get_user_community_role(actual_cid, user["id"], cursor)
-            is_authorized = (role in ("owner", "admin", "moderator")) or (user.get("role") == "admin")
+                locked_comms = _lock_community_rows(conn, cursor, [comm_id])
+                comm_dict = locked_comms.get(comm_id) or comm_dict
+                comm_name = comm_dict.get("name") or ""
 
-            if not is_authorized:
-                conn.close()
-                return self.send_json(403, {"error": "Forbidden: You do not have moderation authority for this community."})
+                # Check moderation authority against the canonical community ID
+                role = get_user_community_role(comm_id, user["id"], cursor)
+                is_authorized = (role in ("owner", "admin", "moderator")) or (user.get("role") == "admin")
 
-            now_iso = datetime.now().isoformat()
-            room_enqueued_att_ids = []
+                if not is_authorized:
+                    conn.close()
+                    return self.send_json(403, {"error": "Forbidden: You do not have moderation authority for this community."})
 
-            def _remove_room_message_target(msg_target_id):
-                resolved_cid = actual_cid
-                cursor.execute(
-                    "SELECT id, attachment_id, media_url FROM community_room_messages WHERE id = ? AND community_id = ? LIMIT 1",
-                    (msg_target_id, resolved_cid),
-                )
-                rm_row = cursor.fetchone()
-                if not rm_row:
-                    return False, resolved_cid
-                rm_dict = dict(rm_row)
-                cand_aids = []
-                url_aid = _room_attachment_id_from_media_url(rm_dict.get("media_url"))
-                if url_aid:
-                    cand_aids.append(url_aid)
-                if rm_dict.get("attachment_id"):
-                    cand_aids.append(rm_dict["attachment_id"])
-                cand_aids = sorted(dict.fromkeys(aid for aid in cand_aids if aid))
-                if not _is_postgres_connection(conn) and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
-                if cand_aids:
-                    _acquire_room_attachment_locks(conn, cursor, cand_aids)
+                now_iso = datetime.now().isoformat()
+                room_enqueued_att_ids = []
+
+                _, _, report_safe_keys = _community_safe_keys(cursor, comm_id)
+                report_safe_keys = [str(k).strip().lower() for k in report_safe_keys if str(k).strip()]
+                if not report_safe_keys:
+                    report_safe_keys = [str(comm_id).strip().lower()]
+
+                def _report_update_scope_sql():
+                    ph = ",".join("?" for _ in report_safe_keys)
+                    return f"id = ? AND LOWER(TRIM(community_id)) IN ({ph})"
+
+                def _update_scoped_report(sets_sql, params_prefix):
+                    cursor.execute(
+                        f"UPDATE community_reports SET {sets_sql} WHERE {_report_update_scope_sql()}",
+                        (*params_prefix, report_id, *report_safe_keys),
+                    )
+
+                def _remove_room_message_target(msg_target_id):
+                    resolved_cid = comm_id
+                    cursor.execute(
+                        "SELECT id, attachment_id, media_url FROM community_room_messages WHERE id = ? AND community_id = ? LIMIT 1",
+                        (msg_target_id, resolved_cid),
+                    )
+                    rm_row = cursor.fetchone()
+                    if not rm_row:
+                        return False, resolved_cid
+                    rm_dict = dict(rm_row)
+                    cand_aids = []
+                    url_aid = _room_attachment_id_from_media_url(rm_dict.get("media_url"))
+                    if url_aid:
+                        cand_aids.append(url_aid)
+                    if rm_dict.get("attachment_id"):
+                        cand_aids.append(rm_dict["attachment_id"])
+                    cand_aids = sorted(dict.fromkeys(aid for aid in cand_aids if aid))
+                    if not _is_postgres_connection(conn) and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    if cand_aids:
+                        _acquire_room_attachment_locks(conn, cursor, cand_aids)
+                    cursor.execute(
+                        """
+                        UPDATE community_room_messages
+                        SET is_deleted = 1, content = '', media_url = '', media_caption = '',
+                            attachment_id = NULL, deleted_by = ?, deleted_at = ?
+                        WHERE id = ? AND community_id = ?
+                        """,
+                        (user["id"], _utc_iso_now(), msg_target_id, resolved_cid),
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE community_reports
+                        SET status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ?
+                        WHERE community_id = ? AND target_type = 'room_message' AND target_id = ? AND LOWER(status) = 'pending'
+                        """,
+                        (user["id"], now_iso, resolved_cid, msg_target_id),
+                    )
+                    if cand_aids:
+                        room_enqueued_att_ids.extend(_enqueue_unreferenced_room_attachments(conn, cursor, cand_aids, acquire_locks=False))
+                    return True, resolved_cid
+
+                if action == "dismiss":
+                    if report_id:
+                        _update_scoped_report(
+                            "status = 'dismissed', action_taken = 'dismissed', reviewed_by = ?, reviewed_at = ?",
+                            (user["id"], now_iso),
+                        )
+                elif action == "review":
+                    if report_id:
+                        _update_scoped_report(
+                            "status = 'reviewed', reviewed_by = ?, reviewed_at = ?",
+                            (user["id"], now_iso),
+                        )
+                elif action == "hide":
+                    if target_type == "moment" and target_id:
+                        if not _post_belongs_to_canonical_community(cursor, target_id, comm_id):
+                            conn.close()
+                            return self.send_json(403, {
+                                "success": False,
+                                "error": "Forbidden: The targeted moment does not belong to this community.",
+                                "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
+                            })
+                        cursor.execute("UPDATE posts SET moderation_status = 'hidden' WHERE id = ?", (target_id,))
+                    elif target_type == "room_message" and target_id:
+                        ok_rm, _ = _remove_room_message_target(target_id)
+                        if not ok_rm:
+                            conn.close()
+                            return self.send_json(403, {
+                                "success": False,
+                                "error": "Forbidden: The targeted room note does not belong to this community.",
+                                "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
+                            })
+                    if report_id:
+                        _update_scoped_report(
+                            "status = 'actioned', action_taken = 'hidden', reviewed_by = ?, reviewed_at = ?",
+                            (user["id"], now_iso),
+                        )
+                elif action == "remove":
+                    if target_type == "moment" and target_id:
+                        if not _post_belongs_to_canonical_community(cursor, target_id, comm_id):
+                            conn.close()
+                            return self.send_json(403, {
+                                "success": False,
+                                "error": "Forbidden: The targeted moment does not belong to this community.",
+                                "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
+                            })
+                        cursor.execute("UPDATE posts SET moderation_status = 'removed', is_private = 1 WHERE id = ?", (target_id,))
+                    elif target_type == "room_message" and target_id:
+                        ok_rm, _ = _remove_room_message_target(target_id)
+                        if not ok_rm:
+                            conn.close()
+                            return self.send_json(403, {
+                                "success": False,
+                                "error": "Forbidden: The targeted room note does not belong to this community.",
+                                "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
+                            })
+                    if report_id:
+                        _update_scoped_report(
+                            "status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ?",
+                            (user["id"], now_iso),
+                        )
+                elif action == "suspend":
+                    if target_type == "user" and target_id:
+                        if target_id == user["id"]:
+                            conn.close()
+                            return self.send_json(400, {
+                                "success": False,
+                                "error": "You cannot suspend yourself.",
+                                "code": "CANNOT_SUSPEND_SELF"
+                            })
+                        cursor.execute("SELECT id FROM users WHERE id = ? LIMIT 1", (target_id,))
+                        if not cursor.fetchone():
+                            conn.close()
+                            return self.send_json(404, {
+                                "success": False,
+                                "error": "Target user not found.",
+                                "code": "TARGET_USER_NOT_FOUND",
+                            })
+                        cursor.execute("SELECT creator_id FROM communities WHERE id = ?", (comm_id,))
+                        _c_check = cursor.fetchone()
+                        if _c_check and _c_check["creator_id"] == target_id:
+                            conn.close()
+                            return self.send_json(400, {
+                                "success": False,
+                                "error": "Community creator cannot be suspended.",
+                                "code": "CANNOT_SUSPEND_OWNER"
+                            })
+                        target_role = get_user_community_role(comm_id, target_id, cursor)
+                        if target_role in ("owner", "admin"):
+                            conn.close()
+                            return self.send_json(400, {
+                                "success": False,
+                                "error": "Community owner or admin cannot be suspended.",
+                                "code": "CANNOT_SUSPEND_OWNER"
+                            })
+                        if role == "moderator" and target_role == "moderator":
+                            conn.close()
+                            return self.send_json(403, {
+                                "success": False,
+                                "error": "Moderators cannot suspend other moderators.",
+                                "code": "CANNOT_SUSPEND_MODERATOR"
+                            })
+                        mem_scope_sql, mem_scope_params = _community_membership_scope(cursor, comm_id)
+                        cursor.execute(
+                            f"""
+                            UPDATE community_members
+                            SET status = 'suspended'
+                            WHERE user_id = ?
+                              AND {mem_scope_sql}
+                            """,
+                            (target_id, *mem_scope_params),
+                        )
+                        delete_user_community_suspensions(cursor, comm_id, target_id)
+                        susp_id = "susp_" + secrets.token_hex(6)
+                        cursor.execute(
+                            """
+                            INSERT INTO community_suspensions (id, community_id, user_id, reason)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (susp_id, comm_id, target_id, body.get("reason") or ""),
+                        )
+                        _revoke_ineligible_invites_for_community(conn, cursor, comm_id, inviter_user_id=target_id, actor_user_id=user["id"])
+                    if report_id:
+                        _update_scoped_report(
+                            "status = 'actioned', action_taken = 'suspended', reviewed_by = ?, reviewed_at = ?",
+                            (user["id"], now_iso),
+                        )
+                elif action == "restore":
+                    if target_type == "moment" and target_id:
+                        if not _post_belongs_to_canonical_community(cursor, target_id, comm_id):
+                            conn.close()
+                            return self.send_json(403, {
+                                "success": False,
+                                "error": "Forbidden: The targeted moment does not belong to this community.",
+                                "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
+                            })
+                        cursor.execute("UPDATE posts SET moderation_status = 'active', is_private = 0 WHERE id = ?", (target_id,))
+                    elif target_type == "user" and target_id:
+                        if not _community_creator_exists(cursor, comm_dict):
+                            conn.rollback()
+                            conn.close()
+                            return self.send_json(404, {
+                                "error": "Community not found",
+                                "code": "COMMUNITY_NOT_FOUND",
+                                "success": False,
+                            })
+                        mem_scope_sql, mem_scope_params = _community_membership_scope(cursor, comm_id)
+                        cursor.execute(
+                            f"""
+                            UPDATE community_members
+                            SET status = 'active'
+                            WHERE user_id = ?
+                              AND {mem_scope_sql}
+                            """,
+                            (target_id, *mem_scope_params),
+                        )
+                        delete_user_community_suspensions(cursor, comm_id, target_id)
+                    if report_id:
+                        _update_scoped_report(
+                            "status = 'actioned', action_taken = 'restored', reviewed_by = ?, reviewed_at = ?",
+                            (user["id"], now_iso),
+                        )
+
+                audit_id = "aud_" + secrets.token_hex(6)
                 cursor.execute(
                     """
-                    UPDATE community_room_messages
-                    SET is_deleted = 1, content = '', media_url = '', media_caption = '',
-                        attachment_id = NULL, deleted_by = ?, deleted_at = ?
-                    WHERE id = ? AND community_id = ?
+                    INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (user["id"], _utc_iso_now(), msg_target_id, resolved_cid),
+                    (audit_id, comm_id, user["id"], target_type or "report", target_id or (report_id or ""), action, reason, f"Action: {action} applied by {user.get('handle', 'user')}"),
                 )
-                cursor.execute(
-                    """
-                    UPDATE community_reports
-                    SET status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ?
-                    WHERE community_id = ? AND target_type = 'room_message' AND target_id = ? AND LOWER(status) = 'pending'
-                    """,
-                    (user["id"], now_iso, resolved_cid, msg_target_id),
-                )
-                if cand_aids:
-                    room_enqueued_att_ids.extend(_enqueue_unreferenced_room_attachments(conn, cursor, cand_aids, acquire_locks=False))
-                return True, resolved_cid
 
-            if action == "dismiss":
-                if report_id:
-                    cursor.execute("""
-                        UPDATE community_reports
-                        SET status = 'dismissed', action_taken = 'dismissed', reviewed_by = ?, reviewed_at = ?
-                        WHERE id = ? AND community_id = ?
-                    """, (user["id"], now_iso, report_id, actual_cid))
-            elif action == "review":
-                if report_id:
-                    cursor.execute("""
-                        UPDATE community_reports
-                        SET status = 'reviewed', reviewed_by = ?, reviewed_at = ?
-                        WHERE id = ? AND community_id = ?
-                    """, (user["id"], now_iso, report_id, actual_cid))
-            elif action == "hide":
-                if target_type == "moment" and target_id:
-                    # P2 fix: moderation actions on moments must only affect posts
-                    # that genuinely belong to the moderated community, not any
-                    # moment whose id is supplied by the client.
-                    cursor.execute("""
-                        SELECT 1 FROM posts
-                        WHERE id = ?
-                          AND (
-                            primary_community_id = ?
-                            OR context_community_id = ?
-                            OR LOWER(campus) = LOWER(?)
-                          )
-                        LIMIT 1
-                    """, (target_id, actual_cid, actual_cid, mod_comm_name))
-                    if not cursor.fetchone():
-                        conn.close()
-                        return self.send_json(403, {
-                            "success": False,
-                            "error": "Forbidden: The targeted moment does not belong to this community.",
-                            "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
-                        })
-                    cursor.execute("UPDATE posts SET moderation_status = 'hidden' WHERE id = ?", (target_id,))
-                elif target_type == "room_message" and target_id:
-                    ok_rm, _ = _remove_room_message_target(target_id)
-                    if not ok_rm:
-                        conn.close()
-                        return self.send_json(403, {
-                            "success": False,
-                            "error": "Forbidden: The targeted room note does not belong to this community.",
-                            "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
-                        })
-                if report_id:
-                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'hidden', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND community_id = ?", (user["id"], now_iso, report_id, actual_cid))
-            elif action == "remove":
-                if target_type == "moment" and target_id:
-                    cursor.execute("""
-                        SELECT 1 FROM posts
-                        WHERE id = ?
-                          AND (
-                            primary_community_id = ?
-                            OR context_community_id = ?
-                            OR LOWER(campus) = LOWER(?)
-                          )
-                        LIMIT 1
-                    """, (target_id, actual_cid, actual_cid, mod_comm_name))
-                    if not cursor.fetchone():
-                        conn.close()
-                        return self.send_json(403, {
-                            "success": False,
-                            "error": "Forbidden: The targeted moment does not belong to this community.",
-                            "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
-                        })
-                    cursor.execute("UPDATE posts SET moderation_status = 'removed', is_private = 1 WHERE id = ?", (target_id,))
-                elif target_type == "room_message" and target_id:
-                    ok_rm, _ = _remove_room_message_target(target_id)
-                    if not ok_rm:
-                        conn.close()
-                        return self.send_json(403, {
-                            "success": False,
-                            "error": "Forbidden: The targeted room note does not belong to this community.",
-                            "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
-                        })
-                if report_id:
-                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'removed', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND community_id = ?", (user["id"], now_iso, report_id, actual_cid))
-            elif action == "suspend":
-                if target_type == "user" and target_id:
-                    if target_id == user["id"]:
-                        conn.close()
-                        return self.send_json(400, {
-                            "success": False,
-                            "error": "You cannot suspend yourself.",
-                            "code": "CANNOT_SUSPEND_SELF"
-                        })
-                    cursor.execute("SELECT id FROM users WHERE id = ? LIMIT 1", (target_id,))
-                    if not cursor.fetchone():
-                        conn.close()
-                        return self.send_json(404, {
-                            "success": False,
-                            "error": "Target user not found.",
-                            "code": "TARGET_USER_NOT_FOUND",
-                        })
-                    cursor.execute("SELECT creator_id FROM communities WHERE id = ?", (actual_cid,))
-                    _c_check = cursor.fetchone()
-                    if _c_check and _c_check["creator_id"] == target_id:
-                        conn.close()
-                        return self.send_json(400, {
-                            "success": False,
-                            "error": "Community creator cannot be suspended.",
-                            "code": "CANNOT_SUSPEND_OWNER"
-                        })
-                    target_role = get_user_community_role(actual_cid, target_id, cursor)
-                    if target_role in ("owner", "admin"):
-                        conn.close()
-                        return self.send_json(400, {
-                            "success": False,
-                            "error": "Community owner or admin cannot be suspended.",
-                            "code": "CANNOT_SUSPEND_OWNER"
-                        })
-                    if role == "moderator" and target_role == "moderator":
-                        conn.close()
-                        return self.send_json(403, {
-                            "success": False,
-                            "error": "Moderators cannot suspend other moderators.",
-                            "code": "CANNOT_SUSPEND_MODERATOR"
-                        })
-                    cursor.execute("""
-                        UPDATE community_members
-                        SET status = 'suspended'
-                        WHERE community_id = ? AND user_id = ?
-                    """, (actual_cid, target_id))
-                    susp_id = "susp_" + secrets.token_hex(6)
-                    cursor.execute("DELETE FROM community_suspensions WHERE community_id = ? AND user_id = ?", (actual_cid, target_id))
-                    cursor.execute("""
-                        INSERT INTO community_suspensions (id, community_id, user_id, reason)
-                        VALUES (?, ?, ?, ?)
-                    """, (susp_id, actual_cid, target_id, body.get("reason") or ""))
-                if report_id:
-                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'suspended', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND community_id = ?", (user["id"], now_iso, report_id, actual_cid))
-            elif action == "restore":
-                if target_type == "moment" and target_id:
-                    cursor.execute("""
-                        SELECT 1 FROM posts
-                        WHERE id = ?
-                          AND (
-                            primary_community_id = ?
-                            OR context_community_id = ?
-                            OR LOWER(campus) = LOWER(?)
-                          )
-                        LIMIT 1
-                    """, (target_id, actual_cid, actual_cid, mod_comm_name))
-                    if not cursor.fetchone():
-                        conn.close()
-                        return self.send_json(403, {
-                            "success": False,
-                            "error": "Forbidden: The targeted moment does not belong to this community.",
-                            "code": "MODERATION_TARGET_NOT_IN_COMMUNITY"
-                        })
-                    cursor.execute("UPDATE posts SET moderation_status = 'active', is_private = 0 WHERE id = ?", (target_id,))
-                elif target_type == "user" and target_id:
-                    cursor.execute("""
-                        UPDATE community_members
-                        SET status = 'active'
-                        WHERE community_id = ? AND user_id = ?
-                    """, (actual_cid, target_id))
-                    cursor.execute("""
-                        DELETE FROM community_suspensions
-                        WHERE community_id = ? AND user_id = ?
-                    """, (actual_cid, target_id))
-                if report_id:
-                    cursor.execute("UPDATE community_reports SET status = 'actioned', action_taken = 'restored', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND community_id = ?", (user["id"], now_iso, report_id, actual_cid))
-
-            audit_id = "aud_" + secrets.token_hex(6)
-            cursor.execute("""
-                INSERT INTO moderation_audit_log (id, community_id, moderator_id, target_type, target_id, action, reason, details)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (audit_id, actual_cid, user["id"], target_type or "report", target_id or (report_id or ""), action, reason, f"Action: {action} applied by {user.get('handle', 'user')}"))
-            
-            conn.commit()
-            conn.close()
-
-            if room_enqueued_att_ids:
                 try:
-                    _process_room_attachment_cleanup_queue(target_att_ids=room_enqueued_att_ids)
+                    conn.commit()
                 except Exception:
-                    pass
+                    conn.rollback()
+                    conn.close()
+                    raise
+                conn.close()
 
-            return self.send_json(200, {
-                "success": True,
-                "action": action,
-                "target_type": target_type,
-                "target_id": target_id,
-                "report_id": report_id,
-                "audit_id": audit_id,
-                "message": f"Moderation action '{action}' executed successfully"
-            })
+                if room_enqueued_att_ids:
+                    try:
+                        _process_room_attachment_cleanup_queue(target_att_ids=room_enqueued_att_ids)
+                    except Exception:
+                        pass
 
+                return self.send_json(200, {
+                    "success": True,
+                    "action": action,
+                    "target_type": target_type,
+                    "target_id": target_id,
+                    "report_id": report_id,
+                    "audit_id": audit_id,
+                    "message": f"Moderation action '{action}' executed successfully"
+                })
+
+            except Exception:
+                _rollback_and_close(conn)
+                raise
         if path in ("/api/community/block", "/api/community/user/block"):
             user = get_current_user(self.headers)
             if not user:
@@ -20082,8 +21211,40 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     f.write(raw_bytes)
 
             conn = get_db()
+            cursor = conn.cursor()
             try:
-                conn.execute(
+                _begin_write_transaction(conn)
+                # Explicitly lock uploader user then community before inserting.
+                # The INSERT's implicit community->uploader FK checks would
+                # otherwise acquire those rows in the opposite order from
+                # account deletion (user->community) and deadlock.
+                locked_up_users = _lock_user_rows(conn, cursor, [uploader_id])
+                if uploader_id not in locked_up_users:
+                    conn.rollback()
+                    conn.close()
+                    conn = None
+                    if storage_mode == "cloudinary" and cloudinary_public_id:
+                        try:
+                            _destroy_cloudinary_authenticated_asset(cloudinary_public_id)
+                        except Exception:
+                            pass
+                    elif storage_mode == "local" and filepath:
+                        _unlink_local_room_attachment(filepath)
+                    return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
+                locked_up_comms = _lock_community_rows(conn, cursor, [actual_cid])
+                if actual_cid not in locked_up_comms:
+                    conn.rollback()
+                    conn.close()
+                    conn = None
+                    if storage_mode == "cloudinary" and cloudinary_public_id:
+                        try:
+                            _destroy_cloudinary_authenticated_asset(cloudinary_public_id)
+                        except Exception:
+                            pass
+                    elif storage_mode == "local" and filepath:
+                        _unlink_local_room_attachment(filepath)
+                    return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
+                cursor.execute(
                     """
                     INSERT INTO community_room_attachments
                         (id, community_id, uploader_id, file_path, mime_type, file_size,
@@ -20225,10 +21386,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     return self.send_json(400, {"success": False, "error": "Cannot reply to a removed note"})
 
             att_id_to_bind = _room_attachment_id_from_media_url(media_url) if media_url else ""
-            is_pg = _is_postgres_connection(conn)
             try:
-                if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
+                _begin_write_transaction(conn)
 
                 if att_id_to_bind:
                     att_cur = conn.cursor()
@@ -20251,6 +21410,21 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         conn.rollback()
                         conn.close()
                         return self.send_json(403, {"success": False, "error": "Attachment is not authorized for this Community Room"})
+
+                # Explicitly lock sender user then community before inserting.
+                # The INSERT's implicit community->user FK checks would otherwise
+                # take those rows in the opposite order from account deletion
+                # (user->community) and deadlock.
+                locked_send_users = _lock_user_rows(conn, cursor, [user_id])
+                if user_id not in locked_send_users:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
+                locked_send_comms = _lock_community_rows(conn, cursor, [actual_cid])
+                if actual_cid not in locked_send_comms:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Community not found", "code": "NOT_FOUND"})
 
                 msg_id = "crm_" + secrets.token_hex(6)
                 created_utc = _utc_iso_now()
@@ -20337,11 +21511,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 candidate_att_ids.append(msg_dict["attachment_id"])
             candidate_att_ids = sorted(dict.fromkeys(aid for aid in candidate_att_ids if aid))
 
-            is_pg = _is_postgres_connection(conn)
             enqueued_att_ids = []
             try:
-                if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
+                _begin_write_transaction(conn)
                 if candidate_att_ids:
                     _acquire_room_attachment_locks(conn, cursor, candidate_att_ids)
                 cursor.execute(
@@ -21663,11 +22835,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             is_community_cluster = True
 
                 if _comm_id:
-                    _cls_pre.execute("SELECT id, visibility FROM communities WHERE id = ? OR LOWER(name) = ? OR name = ? LIMIT 1", (_comm_id, _comm_id.lower(), _comm_id))
-                    _comm_v = _cls_pre.fetchone()
+                    _comm_v = resolve_community_canonical(_cls_pre, _comm_id)
                     if _comm_v:
-                        actual_comm_id = _comm_v[0]
-                        if _comm_v[1] == "private":
+                        actual_comm_id = _comm_v["id"]
+                        if (_comm_v.get("visibility") or "").lower() == "private":
                             is_priv_space = True
 
                 if is_priv_space:
@@ -23352,27 +24523,24 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            # Ownership Continuity Check: Cannot delete account if caller is the active owner of communities that have other active members
+            # Ownership Continuity Check: Cannot delete account while the caller owns
+            # any active community, even when no other active member exists.
             cursor.execute("""
                 SELECT id, name FROM communities
                 WHERE creator_id = ? AND (status IS NULL OR status != 'closed')
+                ORDER BY id
             """, (user_id,))
             owned_active_comms = cursor.fetchall()
-            for oc in owned_active_comms:
-                cursor.execute("""
-                    SELECT COUNT(*) FROM community_members
-                    WHERE community_id = ? AND user_id != ? AND status = 'active'
-                """, (oc["id"], user_id))
-                other_active = cursor.fetchone()[0]
-                if other_active > 0:
-                    conn.close()
-                    return self.send_json(400, {
-                        "success": False,
-                        "error": f"Cannot delete account while you own community '{oc['name']}' which has active members. Please transfer ownership or close the community first.",
-                        "code": "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES",
-                        "community_id": oc["id"],
-                        "community_name": oc["name"]
-                    })
+            if owned_active_comms:
+                oc = owned_active_comms[0]
+                conn.close()
+                return self.send_json(400, {
+                    "success": False,
+                    "error": f"Cannot delete account while you own active community '{oc['name']}'. Please transfer ownership or close the community first.",
+                    "code": "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES",
+                    "community_id": oc["id"],
+                    "community_name": oc["name"]
+                })
 
             try:
                 is_pg = _is_postgres_connection(conn)
@@ -23380,8 +24548,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 enqueued_acct_atts = []
                 enqueued_room_atts = []
                 for _attempt in range(5):
-                    if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
-                        conn.execute("BEGIN IMMEDIATE")
+                    _begin_write_transaction(conn)
 
                     # Phase 1: Pure read-only discovery -> sorted attachment advisory locks -> recheck
                     # BEFORE any row mutations so global `chat_att -> room_att -> users/messages` order holds.
@@ -23494,6 +24661,48 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             cursor = conn.cursor()
                             continue
 
+                    # Acquire the user row and affected community rows in the core
+                    # lock order (advisories -> user -> communities) before any
+                    # mutation. This fences invite creation, admin eligibility
+                    # changes, and membership writes from deadlocking deletion.
+                    if not _lock_user_row(conn, cursor, user_id):
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(401, {"error": "Authentication required", "success": False})
+                    cursor.execute(
+                        "SELECT DISTINCT community_id FROM community_members WHERE user_id = ?",
+                        (user_id,),
+                    )
+                    membership_comm_ids = sorted({str(r[0]) for r in cursor.fetchall() if r[0]})
+                    cursor.execute(
+                        "SELECT id FROM communities WHERE creator_id = ? AND (status IS NULL OR status != 'closed')",
+                        (user_id,),
+                    )
+                    owned_active_ids = sorted({str(r[0]) for r in cursor.fetchall() if r[0]})
+                    all_guard_comm_ids = sorted(set(membership_comm_ids) | set(owned_active_ids))
+                    if all_guard_comm_ids:
+                        _lock_community_rows(conn, cursor, all_guard_comm_ids)
+
+                    # Revalidate the ownership guard while holding the user row
+                    # and every owned active community row. Any active community
+                    # owned here blocks deletion, regardless of member count.
+                    cursor.execute(
+                        "SELECT id, name FROM communities WHERE creator_id = ? AND (status IS NULL OR status != 'closed') ORDER BY id",
+                        (user_id,),
+                    )
+                    owned_active_locked = cursor.fetchall()
+                    if owned_active_locked:
+                        oc = owned_active_locked[0]
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "success": False,
+                            "error": f"Cannot delete account while you own active community '{oc['name']}'. Please transfer ownership or close the community first.",
+                            "code": "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES",
+                            "community_id": oc["id"],
+                            "community_name": oc["name"]
+                        })
+
                     # 1. Invalidate all active sessions
                     cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
@@ -23547,7 +24756,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
                     # 6. Community memberships (decrement member counts)
                     cursor.execute("SELECT community_id FROM community_members WHERE user_id = ?", (user_id,))
-                    comm_ids = [r[0] for r in cursor.fetchall()]
+                    comm_ids = sorted({str(r[0]) for r in cursor.fetchall() if r[0]})
                     cursor.execute("DELETE FROM community_members WHERE user_id = ?", (user_id,))
                     for cid in comm_ids:
                         cursor.execute("UPDATE communities SET members_count = CASE WHEN members_count IS NULL THEN NULL WHEN members_count > 0 THEN members_count - 1 ELSE 0 END WHERE id = ?", (cid,))
@@ -23560,12 +24769,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         cursor.execute("DELETE FROM email_otps WHERE email = ?", (user_email,))
                         cursor.execute("DELETE FROM password_resets WHERE email = ?", (user_email,))
 
-                    # 8. Acquire exclusive user row lock on PG before DELETE FROM users to fence out
-                    # any concurrent upload (`chat_attachments` / `community_room_attachments` FK) or send and verify
-                    # zero unlocked attachments arrived since Phase 1 discovery.
+                    # 8. The user row was locked before mutations above. Recheck that
+                    # zero unlocked attachments arrived since Phase 1 discovery before
+                    # deleting the user row.
                     if is_pg:
-                        cursor.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
-                        cursor.fetchall()
                         cursor.execute(
                             "SELECT DISTINCT media_url FROM messages WHERE (sender_id = ? OR receiver_id = ?) AND media_url LIKE ?",
                             (user_id, user_id, "/api/chat/attachments/%"),
@@ -23739,133 +24946,169 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
-
-            # Rate limit check (max 30 per hour)
-            one_hour_ago = (datetime.now() - timedelta(hours=1)).isoformat()
-            cursor.execute("""
-                SELECT COUNT(*) FROM community_invites 
-                WHERE inviter_user_id = ? AND created_at > ?
-            """, (user["id"], one_hour_ago))
-            hourly_count = cursor.fetchone()[0]
-            if hourly_count >= 30:
-                conn.close()
-                return self.send_json(429, {"success": False, "error": "Rate limit exceeded: max 30 invites per hour"})
-
-            # Check community exists
-            cursor.execute("SELECT * FROM communities WHERE id = ? OR name = ?", (community_id, community_id))
-            comm_row = cursor.fetchone()
-            if not comm_row:
-                conn.close()
-                return self.send_json(404, {"success": False, "error": "Community not found"})
-            
-            community = dict(comm_row)
-            actual_community_id = community["id"]
-
-            is_priv = (community.get("visibility") == "private")
-            default_max_uses = 1 if is_priv else 50
-            default_expires_days = 7 if is_priv else 30
-            max_uses = min(max(int(body.get("max_uses", default_max_uses)), 1), 100)
-            expires_in_days = min(max(int(body.get("expires_in_days", default_expires_days)), 1), 365)
-
-            # Private community authorization check: only Owner/Admin may create invites
-            if is_priv:
-                caller_role = get_user_community_role(actual_community_id, user["id"], cursor)
-                if caller_role not in ("owner", "admin") and community.get("creator_id") != user["id"] and user.get("role") != "admin":
+            try:
+                _begin_write_transaction(conn)
+                # Serialize invite creation with admin suspension/role removal.
+                # A username target receives a notification (users FK), so lock
+                # both user rows in sorted order before the community lock.
+                target_prelock = None
+                if target_handle:
+                    cursor.execute("SELECT id, name, handle FROM users WHERE LOWER(handle) = LOWER(?)", (target_handle,))
+                    target_prelock_row = cursor.fetchone()
+                    if target_prelock_row:
+                        target_prelock = dict(target_prelock_row)
+                invite_lock_user_ids = [user["id"]]
+                if target_prelock and target_prelock.get("id"):
+                    invite_lock_user_ids.append(target_prelock["id"])
+                locked_invite_users = _lock_user_rows(conn, cursor, invite_lock_user_ids)
+                if user["id"] not in locked_invite_users:
+                    conn.rollback()
                     conn.close()
-                    return self.send_json(403, {"success": False, "error": "Only community owners can create invites for private communities", "code": "FORBIDDEN"})
+                    return self.send_json(401, {"success": False, "error": "Authentication required"})
 
-            # Optional invite-by-username
-            target_user = None
-            if target_handle:
-                cursor.execute("SELECT id, name, handle FROM users WHERE LOWER(handle) = LOWER(?)", (target_handle,))
-                t_row = cursor.fetchone()
-                if not t_row:
-                    conn.close()
-                    return self.send_json(404, {"success": False, "error": f"User @{target_handle} not found", "code": "USER_NOT_FOUND"})
-                target_user = dict(t_row)
-                cursor.execute("SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active'", (actual_community_id, target_user["id"]))
-                if cursor.fetchone():
-                    conn.close()
-                    return self.send_json(400, {"success": False, "error": f"@{target_handle} is already an active member", "code": "ALREADY_MEMBER"})
-
-            # Validate drop if provided (Drops disabled in V1)
-            if drop_id:
-                drop_id = None
-
-            # Validate moment if provided
-            if moment_id:
-                cursor.execute("SELECT * FROM posts WHERE id = ?", (moment_id,))
-                p_row = cursor.fetchone()
-                if not p_row:
-                    conn.close()
-                    return self.send_json(400, {"success": False, "error": "Moment not found"})
-                post = dict(p_row)
-                if post.get("is_private") == 1 and post.get("user_id") != user["id"]:
-                    conn.close()
-                    return self.send_json(403, {"success": False, "error": "Cannot create invite referencing private moment of another user"})
-
-            # Validate cluster if provided
-            if cluster_id:
-                cursor.execute("SELECT 1 FROM moment_clusters WHERE id = ? AND status = 'active'", (cluster_id,))
-                if not cursor.fetchone():
-                    conn.close()
-                    return self.send_json(400, {"success": False, "error": "Moment cluster not found"})
-
-            invite_id = f"inv_{uuid.uuid4().hex[:12]}"
-            invite_code = generate_invite_code(8)
-            created_at = datetime.now().isoformat()
-            expires_at = (datetime.now() + timedelta(days=expires_in_days)).isoformat()
-
-            cursor.execute("""
-                INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, drop_id, moment_id, cluster_id, invite_type, created_at, expires_at, accepted_count, max_uses, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'active')
-            """, (invite_id, invite_code, user["id"], actual_community_id, drop_id, moment_id, cluster_id, invite_type, created_at, expires_at, max_uses))
-            
-            track_invite_event(conn, invite_id, invite_code, "created", user["id"])
-            if cluster_id or moment_id or drop_id:
-                record_viral_graph_event(conn, "CONTEXTUAL_INVITE_CREATED", user["id"], moment_id=moment_id, cluster_id=cluster_id, community_id=actual_community_id, drop_id=drop_id, invite_id=invite_id)
-
-            if target_user:
-                notif_id = f"notif_{uuid.uuid4().hex[:12]}"
+                # Rate limit check (max 30 per hour)
+                one_hour_ago = (datetime.now() - timedelta(hours=1)).isoformat()
                 cursor.execute("""
-                    INSERT INTO notifications (id, user_id, title, body, type, is_read, created_at)
-                    VALUES (?, ?, 'Community Invitation', ?, 'community_invite', 0, ?)
-                """, (notif_id, target_user["id"], f"@{user.get('handle', 'Someone')} invited you to join {community['name']}. Code: {invite_code}", created_at))
+                    SELECT COUNT(*) FROM community_invites
+                    WHERE inviter_user_id = ? AND created_at > ?
+                """, (user["id"], one_hour_ago))
+                hourly_count = cursor.fetchone()[0]
+                if hourly_count >= 30:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(429, {"success": False, "error": "Rate limit exceeded: max 30 invites per hour"})
 
-            conn.commit()
-            conn.close()
+                # Check community exists and lock it before eligibility reads.
+                comm_row = resolve_community_canonical(cursor, community_id)
+                if not comm_row:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Community not found"})
 
-            host = self.headers.get("Host", "").strip()
-            proto = "https" if (self.headers.get("X-Forwarded-Proto") == "https" or (APP_URL and APP_URL.startswith("https://") and "localhost" not in host)) else "http"
-            base_url = f"{proto}://{host}" if host else APP_URL
-            full_invite_url = f"{base_url}/invite/{invite_code}"
+                actual_community_id = comm_row["id"]
+                locked_comms = _lock_community_rows(conn, cursor, [actual_community_id])
+                community = locked_comms.get(actual_community_id)
+                if not community:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Community not found"})
 
-            res_payload = {
-                "success": True,
-                "invite_code": invite_code,
-                "invite_url": f"/invite/{invite_code}",
-                "full_invite_url": full_invite_url,
-                "deep_link": f"kindid://invite/{invite_code}",
-                "invite": {
-                    "id": invite_id,
+                is_priv = (community.get("visibility") == "private")
+                default_max_uses = 1 if is_priv else 50
+                default_expires_days = 7 if is_priv else 30
+                max_uses = min(max(int(body.get("max_uses", default_max_uses)), 1), 100)
+                expires_in_days = min(max(int(body.get("expires_in_days", default_expires_days)), 1), 365)
+
+                # Invite creators must be active in the community (or platform admins).
+                # Private communities additionally require active owner/admin/creator role.
+                if not _invite_inviter_is_eligible(cursor, actual_community_id, user["id"]):
+                    conn.close()
+                    return self.send_json(403, {
+                        "success": False,
+                        "error": "Only eligible community members can create invites for this community",
+                        "code": "FORBIDDEN"
+                    })
+
+                # Optional invite-by-username
+                target_user = None
+                if target_handle:
+                    cursor.execute("SELECT id, name, handle FROM users WHERE LOWER(handle) = LOWER(?)", (target_handle,))
+                    t_row = cursor.fetchone()
+                    if not t_row:
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": f"User @{target_handle} not found", "code": "USER_NOT_FOUND"})
+                    target_user = dict(t_row)
+                    cursor.execute("SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active'", (actual_community_id, target_user["id"]))
+                    if cursor.fetchone():
+                        conn.close()
+                        return self.send_json(400, {"success": False, "error": f"@{target_handle} is already an active member", "code": "ALREADY_MEMBER"})
+
+                # Validate drop if provided (Drops disabled in V1)
+                if drop_id:
+                    drop_id = None
+
+                # Validate moment if provided
+                if moment_id:
+                    cursor.execute("SELECT * FROM posts WHERE id = ?", (moment_id,))
+                    p_row = cursor.fetchone()
+                    if not p_row:
+                        conn.close()
+                        return self.send_json(400, {"success": False, "error": "Moment not found"})
+                    post = dict(p_row)
+                    if post.get("is_private") == 1 and post.get("user_id") != user["id"]:
+                        conn.close()
+                        return self.send_json(403, {"success": False, "error": "Cannot create invite referencing private moment of another user"})
+
+                # Validate cluster if provided
+                if cluster_id:
+                    cursor.execute("SELECT 1 FROM moment_clusters WHERE id = ? AND status = 'active'", (cluster_id,))
+                    if not cursor.fetchone():
+                        conn.close()
+                        return self.send_json(400, {"success": False, "error": "Moment cluster not found"})
+
+                invite_id = f"inv_{uuid.uuid4().hex[:12]}"
+                invite_code = generate_invite_code(8)
+                created_at = datetime.now().isoformat()
+                expires_at = (datetime.now() + timedelta(days=expires_in_days)).isoformat()
+
+                cursor.execute("""
+                    INSERT INTO community_invites (id, invite_code, inviter_user_id, community_id, drop_id, moment_id, cluster_id, invite_type, created_at, expires_at, accepted_count, max_uses, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'active')
+                """, (invite_id, invite_code, user["id"], actual_community_id, drop_id, moment_id, cluster_id, invite_type, created_at, expires_at, max_uses))
+
+                track_invite_event(conn, invite_id, invite_code, "created", user["id"], commit=False, cursor=cursor)
+                if cluster_id or moment_id or drop_id:
+                    record_viral_graph_event(conn, "CONTEXTUAL_INVITE_CREATED", user["id"], moment_id=moment_id, cluster_id=cluster_id, community_id=actual_community_id, drop_id=drop_id, invite_id=invite_id, commit=False)
+
+                if target_user:
+                    notif_id = f"notif_{uuid.uuid4().hex[:12]}"
+                    cursor.execute("""
+                        INSERT INTO notifications (id, user_id, title, body, type, is_read, created_at)
+                        VALUES (?, ?, 'Community Invitation', ?, 'community_invite', 0, ?)
+                    """, (notif_id, target_user["id"], f"@{user.get('handle', 'Someone')} invited you to join {community['name']}. Code: {invite_code}", created_at))
+
+                try:
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    conn.close()
+                    raise
+                conn.close()
+
+                host = self.headers.get("Host", "").strip()
+                proto = "https" if (self.headers.get("X-Forwarded-Proto") == "https" or (APP_URL and APP_URL.startswith("https://") and "localhost" not in host)) else "http"
+                base_url = f"{proto}://{host}" if host else APP_URL
+                full_invite_url = f"{base_url}/invite/{invite_code}"
+
+                res_payload = {
+                    "success": True,
                     "invite_code": invite_code,
-                    "community_id": actual_community_id,
-                    "community_name": community["name"],
-                    "drop_id": drop_id,
-                    "moment_id": moment_id,
-                    "cluster_id": cluster_id,
-                    "invite_type": invite_type,
-                    "max_uses": max_uses,
-                    "accepted_count": 0,
-                    "expires_at": expires_at,
-                    "created_at": created_at
+                    "invite_url": f"/invite/{invite_code}",
+                    "full_invite_url": full_invite_url,
+                    "deep_link": f"kindid://invite/{invite_code}",
+                    "invite": {
+                        "id": invite_id,
+                        "invite_code": invite_code,
+                        "community_id": actual_community_id,
+                        "community_name": community["name"],
+                        "drop_id": drop_id,
+                        "moment_id": moment_id,
+                        "cluster_id": cluster_id,
+                        "invite_type": invite_type,
+                        "max_uses": max_uses,
+                        "accepted_count": 0,
+                        "expires_at": expires_at,
+                        "created_at": created_at
+                    }
                 }
-            }
-            if target_user:
-                res_payload["invited_user"] = {"id": target_user["id"], "handle": target_user["handle"]}
+                if target_user:
+                    res_payload["invited_user"] = {"id": target_user["id"], "handle": target_user["handle"]}
 
-            return self.send_json(201, res_payload)
+                return self.send_json(201, res_payload)
 
+            except Exception:
+                _rollback_and_close(conn)
+                raise
         if path == "/api/invite/accept":
             user = get_current_user(self.headers)
             if not user:
@@ -23877,30 +25120,105 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+            _begin_write_transaction(conn)
 
             cursor.execute("SELECT * FROM community_invites WHERE invite_code = ?", (invite_code,))
             inv_row = cursor.fetchone()
             if not inv_row:
+                conn.rollback()
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Invite not found"})
 
-            invite = dict(inv_row)
+            invite_initial = dict(inv_row)
+            comm_resolved = resolve_invite_community_canonical(cursor, invite_initial.get("community_id"))
+            if not comm_resolved or not comm_resolved.get("id"):
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Target community does not exist"})
 
-            # Check status & expiry
+            # Core lock order: all referenced user rows (sorted), then the
+            # community row, then the invite row. Locking the inviter before the
+            # community prevents the notification FK from waiting on a user row
+            # after this transaction already holds a community lock.
+            accept_lock_ids = [user["id"]]
+            if invite_initial.get("inviter_user_id"):
+                accept_lock_ids.append(invite_initial.get("inviter_user_id"))
+            locked_accept_users = _lock_user_rows(conn, cursor, accept_lock_ids)
+            if user["id"] not in locked_accept_users:
+                conn.rollback()
+                conn.close()
+                return self.send_json(401, {"success": False, "error": "Authentication required"})
+            locked_comms = _lock_community_rows(conn, cursor, [comm_resolved["id"]])
+            community = locked_comms.get(comm_resolved["id"])
+            if not community:
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Target community does not exist"})
+
+            locked_invites = _lock_invite_rows(conn, cursor, [invite_initial["id"]])
+            invite = locked_invites.get(invite_initial["id"])
+            if not invite:
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"success": False, "error": "Invite not found"})
+
+            admission_block = _community_admission_block_reason(community)
+            if admission_block:
+                try:
+                    _permanently_revoke_invite(cursor, invite, "revoked_inviter_ineligible", "")
+                    conn.commit()
+                except Exception:
+                    _rollback_and_close(conn)
+                    raise
+                conn.close()
+                if admission_block == "closed":
+                    return self.send_json(403, {
+                        "success": False,
+                        "error": "This community is closed or archived and no longer accepts new members.",
+                        "code": "COMMUNITY_CLOSED"
+                    })
+                return self.send_json(404, {
+                    "success": False,
+                    "error": "Community not found",
+                    "code": "COMMUNITY_NOT_FOUND"
+                })
+
+            # Recheck invite state after locks.
+            now_iso = datetime.now().isoformat()
             if invite.get("status") != "active":
+                conn.rollback()
                 conn.close()
                 return self.send_json(400, {"success": False, "error": "Invite is revoked or inactive", "code": "INVITE_INACTIVE"})
 
-            if invite.get("expires_at") and invite["expires_at"] < datetime.now().isoformat():
+            if invite.get("expires_at") and invite["expires_at"] < now_iso:
+                conn.rollback()
                 conn.close()
                 return self.send_json(400, {"success": False, "error": "Invite has expired", "code": "INVITE_EXPIRED"})
 
             if invite.get("accepted_count", 0) >= invite.get("max_uses", 50):
+                conn.rollback()
                 conn.close()
                 return self.send_json(400, {"success": False, "error": "Invite has reached maximum usage limit", "code": "INVITE_MAX_USES"})
 
+            # Inviter eligibility is rechecked under lock and persisted permanently.
+            if not _invite_inviter_is_eligible(cursor, community["id"], invite["inviter_user_id"]):
+                try:
+                    _permanently_revoke_invite(cursor, invite, "revoked_inviter_ineligible", "")
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    conn.close()
+                    raise
+                conn.close()
+                return self.send_json(403, {
+                    "success": False,
+                    "error": "Invite is no longer valid because the inviter is no longer eligible",
+                    "code": "INVITE_INVITER_INELIGIBLE"
+                })
+
             # Self-referral prevention
             if invite["inviter_user_id"] == user["id"]:
+                conn.rollback()
                 conn.close()
                 return self.send_json(400, {"success": False, "error": "Cannot accept your own invite", "code": "SELF_REFERRAL"})
 
@@ -23910,81 +25228,93 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
             """, (user["id"], invite["inviter_user_id"], invite["inviter_user_id"], user["id"]))
             if cursor.fetchone():
+                conn.rollback()
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "Cannot join via this invite due to block restrictions", "code": "BLOCKED"})
 
             # Suspension protection in community
-            cursor.execute("""
-                SELECT 1 FROM community_suspensions
-                WHERE user_id = ? AND community_id = ?
-            """, (user["id"], invite["community_id"]))
-            if cursor.fetchone():
+            if is_user_community_suspended(cursor, community["id"], user["id"]):
+                conn.rollback()
                 conn.close()
                 return self.send_json(403, {"success": False, "error": "You are suspended from joining this community", "code": "COMMUNITY_SUSPENDED"})
 
             # Check existing membership
-            cursor.execute("SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ?", (invite["community_id"], user["id"]))
+            cursor.execute("SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ?", (community["id"], user["id"]))
             if cursor.fetchone():
+                conn.rollback()
                 conn.close()
                 return self.send_json(200, {
                     "success": True,
                     "already_member": True,
-                    "community_id": invite["community_id"],
+                    "community_id": community["id"],
                     "message": "You are already a member of this community"
                 })
 
-            # Check if community exists
-            cursor.execute("SELECT * FROM communities WHERE id = ?", (invite["community_id"],))
-            comm_row = cursor.fetchone()
-            if not comm_row:
+            if not _community_creator_exists(cursor, community):
+                conn.rollback()
                 conn.close()
-                return self.send_json(404, {"success": False, "error": "Target community does not exist"})
-            
-            community = dict(comm_row)
+                return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
 
-            # Atomic increment with conditional guard
+            # Claim quota conditionally BEFORE inserting membership.
             cursor.execute("""
                 UPDATE community_invites
                 SET accepted_count = accepted_count + 1
-                WHERE id = ? AND accepted_count < max_uses AND status = 'active'
-            """, (invite["id"],))
+                WHERE id = ? AND status = 'active'
+                  AND accepted_count < max_uses
+                  AND (expires_at IS NULL OR expires_at = '' OR expires_at >= ?)
+            """, (invite["id"], now_iso))
             if cursor.rowcount == 0:
+                conn.rollback()
                 conn.close()
                 return self.send_json(400, {"success": False, "error": "Invite has reached maximum usage limit", "code": "INVITE_MAX_USES"})
 
-            # Add member
-            joined_at = datetime.now().isoformat()
-            cursor.execute("""
-                INSERT INTO community_members (community_id, user_id, joined_at)
-                VALUES (?, ?, ?)
-            """, (invite["community_id"], user["id"], joined_at))
+            joined_at = now_iso
+            try:
+                cursor.execute("""
+                    INSERT INTO community_members (community_id, user_id, joined_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(community_id, user_id) DO NOTHING
+                """, (community["id"], user["id"], joined_at))
+                if cursor.rowcount == 0:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(200, {
+                        "success": True,
+                        "already_member": True,
+                        "community_id": community["id"],
+                        "message": "You are already a member of this community"
+                    })
 
-            # Update community member count
-            cursor.execute("""
-                UPDATE communities 
-                SET members_count = (SELECT COUNT(*) FROM community_members WHERE community_id = ?) 
-                WHERE id = ?
-            """, (invite["community_id"], invite["community_id"]))
+                # Update community member count
+                cursor.execute("""
+                    UPDATE communities
+                    SET members_count = (SELECT COUNT(*) FROM community_members WHERE community_id = ?)
+                    WHERE id = ?
+                """, (community["id"], community["id"]))
 
-            # Record event
-            track_invite_event(conn, invite["id"], invite["invite_code"], "community_joined", user["id"])
-            if invite.get("cluster_id"):
-                record_viral_graph_event(conn, "CONTEXTUAL_INVITE_ACCEPTED", user["id"], target_user_id=invite["inviter_user_id"], cluster_id=invite["cluster_id"], community_id=invite.get("community_id", ""), invite_id=invite["id"])
+                # Record event atomically in the same transaction.
+                track_invite_event(conn, invite["id"], invite["invite_code"], "community_joined", user["id"], commit=False, cursor=cursor)
+                if invite.get("cluster_id"):
+                    record_viral_graph_event(conn, "CONTEXTUAL_INVITE_ACCEPTED", user["id"], target_user_id=invite["inviter_user_id"], cluster_id=invite["cluster_id"], community_id=invite.get("community_id", ""), invite_id=invite["id"], commit=False)
 
-            # Send notification to inviter
-            notif_id = f"notif_{uuid.uuid4().hex[:12]}"
-            joiner_name = user.get("name") or user.get("handle") or "Someone"
-            cursor.execute("""
-                INSERT INTO notifications (id, user_id, title, body, type, is_read, created_at)
-                VALUES (?, ?, 'New Community Member', ?, 'moment', 0, ?)
-            """, (notif_id, invite["inviter_user_id"], f"{joiner_name} joined {community['name']} through your invite.", joined_at))
+                # Send notification to inviter
+                notif_id = "notif_" + uuid.uuid4().hex[:12]
+                joiner_name = user.get("name") or user.get("handle") or "Someone"
+                cursor.execute("""
+                    INSERT INTO notifications (id, user_id, title, body, type, is_read, created_at)
+                    VALUES (?, ?, 'New Community Member', ?, 'moment', 0, ?)
+                """, (notif_id, invite["inviter_user_id"], f"{joiner_name} joined {community['name']} through your invite.", joined_at))
 
-            conn.commit()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                conn.close()
+                raise
             conn.close()
 
             return self.send_json(200, {
                 "success": True,
-                "community_id": invite["community_id"],
+                "community_id": community["id"],
                 "community_name": community["name"],
                 "role": "member",
                 "attributed_inviter_id": invite["inviter_user_id"],
@@ -24162,6 +25492,7 @@ if __name__ == "__main__":
     validate_environment()
     try:
         init_db()
+        cleanup_ineligible_invites()
     finally:
         # B1: deterministically drop any pooled connection init_db left open.
         try:
