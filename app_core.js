@@ -2636,46 +2636,97 @@ window.switchCommunity = switchCommunity;
 
 // ===================================================================
 // EXPLORE COMMUNITIES DIRECTORY CONTROLLER
+// Curated discovery: never dumps every space at once.
+// - Default ("All", no search): NEAR YOU (max 3) + SUGGESTED FOR YOU (max 4, +6 "Show more"),
+//   filtering out joined spaces and dormant/empty-description entries (with graceful fallback).
+// - Category pill: server-filtered top 6 (+6 "Show more").
+// - Search query: debounced server-side search (max 15) across all eligible communities.
 // ===================================================================
 var _exploreState = {
-  communities: [],
+  nearYou: [],
+  forYou: [],
+  all: [],
   query: '',
   category: 'All',
+  suggestedLimit: 4,
+  categoryLimit: 6,
+  reqSeq: 0,
+  searchTimer: null,
   loading: false
 };
+
+async function _fetchExploreCommunities() {
+  var listEl = document.getElementById('exploreCommunitiesList');
+  var seq = ++_exploreState.reqSeq;
+  var q = _exploreState.query.trim();
+  var cat = _exploreState.category || 'All';
+
+  var params = [];
+  if (q) {
+    params.push('q=' + encodeURIComponent(q));
+    params.push('limit=15');
+    if (cat !== 'All') params.push('type=' + encodeURIComponent(cat));
+  } else if (cat !== 'All') {
+    params.push('type=' + encodeURIComponent(cat));
+    params.push('limit=24');
+  } else {
+    params.push('limit=30');
+  }
+
+  _exploreState.loading = true;
+  if (listEl) {
+    listEl.innerHTML = '<div class="py-8 text-center text-xs text-zinc-500 font-mono-tag">Loading communities...</div>';
+  }
+
+  try {
+    var res = await apiRequest('/api/community/discover?' + params.join('&'));
+    if (seq !== _exploreState.reqSeq) return;
+    if (res && res.success) {
+      _exploreState.nearYou = Array.isArray(res.near_you) ? res.near_you : [];
+      _exploreState.forYou = Array.isArray(res.for_you) ? res.for_you : [];
+      _exploreState.all = Array.isArray(res.all) ? res.all : (Array.isArray(res.communities) ? res.communities : []);
+    } else {
+      _exploreState.nearYou = [];
+      _exploreState.forYou = [];
+      _exploreState.all = [];
+    }
+  } catch (e) {
+    if (seq !== _exploreState.reqSeq) return;
+    _exploreState.nearYou = [];
+    _exploreState.forYou = [];
+    _exploreState.all = [];
+  } finally {
+    if (seq === _exploreState.reqSeq) {
+      _exploreState.loading = false;
+      _renderExploreCommunitiesList();
+    }
+  }
+}
 
 async function openExploreCommunitiesScreen() {
   var el = document.getElementById('exploreCommunitiesScreen');
   if (!el) return;
   el.style.display = 'flex';
+  if (_exploreState.searchTimer) {
+    clearTimeout(_exploreState.searchTimer);
+    _exploreState.searchTimer = null;
+  }
   _exploreState.query = '';
   _exploreState.category = 'All';
+  _exploreState.suggestedLimit = 4;
+  _exploreState.categoryLimit = 6;
   var searchEl = document.getElementById('exploreSearchInput');
   if (searchEl) searchEl.value = '';
   _syncExploreCategoryPills();
-
-  var listEl = document.getElementById('exploreCommunitiesList');
-  if (listEl) {
-    listEl.innerHTML = '<div class="py-8 text-center text-xs text-zinc-500 font-mono-tag">Loading communities...</div>';
-  }
-  _exploreState.loading = true;
-  try {
-    var res = await apiRequest('/api/community/discover?limit=50');
-    if (res && res.success) {
-      _exploreState.communities = Array.isArray(res.all) ? res.all : (Array.isArray(res.communities) ? res.communities : []);
-    } else {
-      _exploreState.communities = [];
-    }
-  } catch (e) {
-    _exploreState.communities = [];
-  } finally {
-    _exploreState.loading = false;
-  }
-  _renderExploreCommunitiesList();
+  await _fetchExploreCommunities();
 }
 window.openExploreCommunitiesScreen = openExploreCommunitiesScreen;
 
 function closeExploreCommunitiesScreen() {
+  if (_exploreState.searchTimer) {
+    clearTimeout(_exploreState.searchTimer);
+    _exploreState.searchTimer = null;
+  }
   var el = document.getElementById('exploreCommunitiesScreen');
   if (el) el.style.display = 'none';
 }
@@ -2695,86 +2746,171 @@ function _syncExploreCategoryPills() {
 
 function setExploreCategory(cat) {
   _exploreState.category = cat || 'All';
+  _exploreState.suggestedLimit = 4;
+  _exploreState.categoryLimit = 6;
   _syncExploreCategoryPills();
-  _renderExploreCommunitiesList();
+  _fetchExploreCommunities();
 }
 window.setExploreCategory = setExploreCategory;
 
 function onExploreCommunitiesSearch(val) {
   _exploreState.query = String(val || '');
-  _renderExploreCommunitiesList();
+  _exploreState.suggestedLimit = 4;
+  _exploreState.categoryLimit = 6;
+  if (_exploreState.searchTimer) {
+    clearTimeout(_exploreState.searchTimer);
+    _exploreState.searchTimer = null;
+  }
+  _exploreState.searchTimer = setTimeout(function() {
+    _exploreState.searchTimer = null;
+    _fetchExploreCommunities();
+  }, 220);
 }
 window.onExploreCommunitiesSearch = onExploreCommunitiesSearch;
 
-function _matchesExploreCategory(commType, selectedCat) {
-  if (!selectedCat || selectedCat === 'All') return true;
-  var ct = String(commType || '').trim().toLowerCase();
-  var sc = String(selectedCat).trim().toLowerCase();
-  if (sc === 'place') return ct === 'place' || ct === 'neighborhood';
-  if (sc === 'interest') return ct === 'interest' || ct === 'local club';
-  return ct === sc;
+function loadMoreExploreSuggestions() {
+  if (_exploreState.category !== 'All' && !_exploreState.query.trim()) {
+    _exploreState.categoryLimit += 6;
+  } else {
+    _exploreState.suggestedLimit += 6;
+  }
+  _renderExploreCommunitiesList();
+}
+window.loadMoreExploreSuggestions = loadMoreExploreSuggestions;
+
+function _isHighSignalExploreCommunity(c) {
+  if (!c) return false;
+  var actState = String(c.activity_state || '').trim().toUpperCase();
+  var desc = String(c.description || '').trim();
+  if (actState === 'DORMANT') return false;
+  if (!desc) return false;
+  return true;
+}
+
+function _buildExploreCardHtml(c) {
+  var cid = String(c.id || '').trim();
+  var cname = String(c.name || 'Community').trim();
+  var ccity = String(c.city || 'Around you').trim();
+  var ctype = String(c.type || 'Interest').trim();
+  var cdesc = String(c.description || 'A calm Kindid community space.').trim();
+  var isJoined = Boolean(c.is_member);
+  var parts = cname.split(/\s+/).filter(Boolean);
+  var mono = parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : (cname.replace(/[^A-Za-z0-9]/g, '').slice(0, 2) || 'KD').toUpperCase();
+  var rawIcon = String(c.icon || '').trim();
+  var iconDisplay = (rawIcon && rawIcon.length <= 4 && !/^[A-Za-z0-9]+$/.test(rawIcon)) ? escapeHtml(rawIcon) : escapeHtml(mono);
+  var actionBtn = isJoined
+    ? ('<button type="button" class="explore-btn-amber joined" onclick="switchCommunity(\'' + jsAttr(cid) + '\', \'' + jsAttr(cname) + '\')">Open ✓</button>')
+    : ('<button type="button" class="explore-btn-amber" onclick="quickJoinFromExplore(\'' + jsAttr(cid) + '\', \'' + jsAttr(cname) + '\', this)">Join</button>');
+
+  return '<article class="explore-card">' +
+    '<div class="explore-card-top">' +
+      '<div class="flex items-center gap-2.5 min-w-0">' +
+        '<span class="explore-card-icon">' + iconDisplay + '</span>' +
+        '<div class="min-w-0">' +
+          '<h3 class="text-[14px] font-semibold text-white truncate">' + escapeHtml(cname) + '</h3>' +
+          '<p class="font-mono-tag text-[10px] text-zinc-400 mt-0.5 truncate">↳ ' + escapeHtml(ccity) + '</p>' +
+        '</div>' +
+      '</div>' +
+      '<span class="explore-cat-tag">' + escapeHtml(ctype) + '</span>' +
+    '</div>' +
+    '<p class="text-[12px] text-zinc-400 leading-relaxed line-clamp-1">' + escapeHtml(cdesc) + '</p>' +
+    '<div class="explore-card-actions">' +
+      '<button type="button" class="explore-btn-ghost" onclick="closeExploreCommunitiesScreen(); openCampusPage(\'' + jsAttr(cid || cname) + '\', \'moments\', { previewOnly: true });">Preview</button>' +
+      actionBtn +
+    '</div>' +
+  '</article>';
 }
 
 function _renderExploreCommunitiesList() {
   var listEl = document.getElementById('exploreCommunitiesList');
   if (!listEl) return;
-  var q = _exploreState.query.trim().toLowerCase();
-  var filtered = _exploreState.communities.filter(function(c) {
-    if (!c) return false;
-    if (!_matchesExploreCategory(c.type, _exploreState.category)) return false;
-    if (!q) return true;
-    var name = String(c.name || '').toLowerCase();
-    var city = String(c.city || '').toLowerCase();
-    var desc = String(c.description || '').toLowerCase();
-    var type = String(c.type || '').toLowerCase();
-    return name.indexOf(q) !== -1 || city.indexOf(q) !== -1 || desc.indexOf(q) !== -1 || type.indexOf(q) !== -1;
-  });
+  var q = _exploreState.query.trim();
+  var cat = _exploreState.category || 'All';
 
-  if (filtered.length === 0) {
-    var emptyMsg = q
-      ? ('No spaces match "' + escapeHtml(_exploreState.query.trim()) + '"')
-      : 'No spaces in this category yet.';
+  // Mode 1: Active Search (show matching eligible spaces including dormant/joined, capped by server limit=15)
+  if (q) {
+    var searchList = _exploreState.all;
+    if (searchList.length === 0) {
+      listEl.innerHTML =
+        '<div class="explore-card" style="text-align:center;padding:24px 16px;">' +
+          '<div class="text-[13.5px] font-semibold text-white">No spaces match "' + escapeHtml(q) + '"</div>' +
+          '<p class="text-[12px] text-zinc-400 mt-1">You can start one for your campus or area below.</p>' +
+        '</div>';
+      return;
+    }
     listEl.innerHTML =
-      '<div class="explore-card" style="text-align:center;padding:24px 16px;">' +
-        '<div class="text-[13.5px] font-semibold text-white">' + emptyMsg + '</div>' +
-        '<p class="text-[12px] text-zinc-400 mt-1">You can start one for your campus or area below.</p>' +
-      '</div>';
+      '<p class="explore-section-kicker">SEARCH RESULTS</p>' +
+      searchList.map(_buildExploreCardHtml).join('');
     return;
   }
 
-  listEl.innerHTML = filtered.map(function(c) {
-    var cid = String(c.id || '').trim();
-    var cname = String(c.name || 'Community').trim();
-    var ccity = String(c.city || 'Around you').trim();
-    var ctype = String(c.type || 'Interest').trim();
-    var cdesc = String(c.description || 'A calm Kindid community space.').trim();
-    var isJoined = Boolean(c.is_member);
-    var parts = cname.split(/\s+/).filter(Boolean);
-    var mono = parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : (cname.replace(/[^A-Za-z0-9]/g, '').slice(0, 2) || 'KD').toUpperCase();
-    var rawIcon = String(c.icon || '').trim();
-    var iconDisplay = (rawIcon && rawIcon.length <= 4 && !/^[A-Za-z0-9]+$/.test(rawIcon)) ? escapeHtml(rawIcon) : escapeHtml(mono);
-    var actionBtn = isJoined
-      ? ('<button type="button" class="explore-btn-amber joined" onclick="switchCommunity(\'' + jsAttr(cid) + '\', \'' + jsAttr(cname) + '\')">Open ✓</button>')
-      : ('<button type="button" class="explore-btn-amber" onclick="quickJoinFromExplore(\'' + jsAttr(cid) + '\', \'' + jsAttr(cname) + '\', this)">Join</button>');
+  // Mode 2: Category Pill (capped top 6 with "Show more" +6)
+  if (cat !== 'All') {
+    var unjoinedCat = _exploreState.all.filter(function(c) { return c && !c.is_member; });
+    var catPool = unjoinedCat.length > 0 ? unjoinedCat : _exploreState.all;
+    var activeCat = catPool.filter(_isHighSignalExploreCommunity);
+    var orderedCat = activeCat.length > 0
+      ? activeCat.concat(catPool.filter(function(c) { return !_isHighSignalExploreCommunity(c); }))
+      : catPool;
+    if (orderedCat.length === 0) {
+      listEl.innerHTML =
+        '<div class="explore-card" style="text-align:center;padding:24px 16px;">' +
+          '<div class="text-[13.5px] font-semibold text-white">No ' + escapeHtml(cat) + ' spaces yet</div>' +
+          '<p class="text-[12px] text-zinc-400 mt-1">You can start one for your campus or area below.</p>' +
+        '</div>';
+      return;
+    }
+    var visibleCat = orderedCat.slice(0, _exploreState.categoryLimit);
+    var catHtml = '<p class="explore-section-kicker">' + escapeHtml(cat.toUpperCase()) + ' SPACES</p>';
+    catHtml += visibleCat.map(_buildExploreCardHtml).join('');
+    if (orderedCat.length > visibleCat.length) {
+      var remainingCat = orderedCat.length - visibleCat.length;
+      catHtml += '<button type="button" class="explore-show-more-btn" onclick="loadMoreExploreSuggestions()">Show more (' + remainingCat + ')</button>';
+    }
+    listEl.innerHTML = catHtml;
+    return;
+  }
 
-    return '<article class="explore-card">' +
-      '<div class="explore-card-top">' +
-        '<div class="flex items-center gap-2.5 min-w-0">' +
-          '<span class="explore-card-icon">' + iconDisplay + '</span>' +
-          '<div class="min-w-0">' +
-            '<h3 class="text-[14px] font-semibold text-white truncate">' + escapeHtml(cname) + '</h3>' +
-            '<p class="font-mono-tag text-[10px] text-zinc-400 mt-0.5 truncate">↳ ' + escapeHtml(ccity) + '</p>' +
-          '</div>' +
-        '</div>' +
-        '<span class="explore-cat-tag">' + escapeHtml(ctype) + '</span>' +
-      '</div>' +
-      '<p class="text-[12px] text-zinc-400 leading-relaxed line-clamp-1">' + escapeHtml(cdesc) + '</p>' +
-      '<div class="explore-card-actions">' +
-        '<button type="button" class="explore-btn-ghost" onclick="closeExploreCommunitiesScreen(); openCampusPage(\'' + jsAttr(cid || cname) + '\', \'moments\', { previewOnly: true });">Preview</button>' +
-        actionBtn +
-      '</div>' +
-    '</article>';
-  }).join('');
+  // Mode 3: Default Curated Browse ("All", no search) — NEAR YOU (max 3) + SUGGESTED FOR YOU (max 4, +6)
+  var seenIds = {};
+  var unjoinedNear = _exploreState.nearYou.filter(function(c) { return c && !c.is_member && c.visibility === 'public'; });
+  var highNear = unjoinedNear.filter(_isHighSignalExploreCommunity);
+  var nearItems = (highNear.length > 0 ? highNear : unjoinedNear).slice(0, 3);
+  nearItems.forEach(function(c) { seenIds[c.id] = true; });
+
+  var unjoinedForYou = _exploreState.forYou.filter(function(c) { return c && !c.is_member && !seenIds[c.id]; });
+  var activeSuggested = unjoinedForYou.filter(_isHighSignalExploreCommunity);
+  var suggestedPool = activeSuggested;
+  if (nearItems.length === 0 && suggestedPool.length === 0 && unjoinedForYou.length > 0) {
+    // Graceful fallback for tiny/fresh environments with no active-this-week spaces yet
+    suggestedPool = unjoinedForYou;
+  }
+
+  var html = '';
+  if (nearItems.length > 0) {
+    html += '<p class="explore-section-kicker">NEAR YOU</p>';
+    html += nearItems.map(_buildExploreCardHtml).join('');
+  }
+
+  if (suggestedPool.length > 0) {
+    var visibleSuggested = suggestedPool.slice(0, _exploreState.suggestedLimit);
+    html += '<p class="explore-section-kicker"' + (nearItems.length > 0 ? ' style="margin-top:8px;"' : '') + '>SUGGESTED FOR YOU</p>';
+    html += visibleSuggested.map(_buildExploreCardHtml).join('');
+    if (suggestedPool.length > visibleSuggested.length) {
+      var remainingSug = suggestedPool.length - visibleSuggested.length;
+      html += '<button type="button" class="explore-show-more-btn" onclick="loadMoreExploreSuggestions()">Show more (' + remainingSug + ')</button>';
+    }
+  }
+
+  if (!html) {
+    html =
+      '<div class="explore-card" style="text-align:center;padding:24px 16px;">' +
+        '<div class="text-[13.5px] font-semibold text-white">You’re all caught up</div>' +
+        '<p class="text-[12px] text-zinc-400 mt-1">Search to find a specific space, or start a new one below.</p>' +
+      '</div>';
+  }
+
+  listEl.innerHTML = html;
 }
 
 async function quickJoinFromExplore(commId, commName, btnEl) {
@@ -2791,8 +2927,10 @@ async function quickJoinFromExplore(commId, commName, btnEl) {
       if (typeof _syncLocalJoinedCommunityMembership === 'function') {
         _syncLocalJoinedCommunityMembership(commId, commName, Boolean(res.is_joined !== false));
       }
-      _exploreState.communities.forEach(function(item) {
-        if (item && item.id === commId) item.is_member = true;
+      [_exploreState.nearYou, _exploreState.forYou, _exploreState.all].forEach(function(arr) {
+        arr.forEach(function(item) {
+          if (item && item.id === commId) item.is_member = true;
+        });
       });
       showToast('Joined ' + commName + ' ✦');
       switchCommunity(commId, commName);
