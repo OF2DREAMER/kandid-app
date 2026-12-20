@@ -12440,9 +12440,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if c.get("visibility") == "private" and not is_member:
                     continue
 
-                # 4. Type filter
-                if req_type and c.get("type", "").lower() != req_type.lower():
-                    continue
+                # 4. Type filter (map Explore canonical labels to existing Studio types too)
+                if req_type:
+                    req_type_l = req_type.lower()
+                    c_type_l = (c.get("type") or "").strip().lower()
+                    if req_type_l == "place":
+                        if c_type_l not in ("place", "neighborhood"):
+                            continue
+                    elif req_type_l == "interest":
+                        if c_type_l not in ("interest", "local club"):
+                            continue
+                    elif c_type_l != req_type_l:
+                        continue
 
                 # 5. Search query filter
                 if req_q:
@@ -13006,6 +13015,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             view = query.get("view", ["moments"])[0].strip().lower()
             cursor_param = query.get("cursor", [""])[0].strip()
+            target_comm_param = (
+                query.get("community_id", [""])[0].strip()
+                or query.get("community", [""])[0].strip()
+            )
+            if target_comm_param.lower() == "all":
+                target_comm_param = ""
             try:
                 limit_val = int(query.get("limit", ["20"])[0])
                 limit_val = max(1, min(50, limit_val))
@@ -13014,6 +13029,65 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
+
+            # Optional single-community scope with strict privacy/moderation enforcement
+            scoped_comm_id = ""
+            scoped_comm_vis = "public"
+            if target_comm_param:
+                cursor.execute(
+                    "SELECT id, name, visibility, creator_id, moderation_status FROM communities WHERE id = ? OR LOWER(name) = ? LIMIT 1",
+                    (target_comm_param, target_comm_param.lower()),
+                )
+                scoped_row = cursor.fetchone()
+                quiet_pulse = {
+                    "pulse_state": "QUIET RIGHT NOW",
+                    "has_live_activity": False,
+                    "active_count": 0,
+                    "live_moments": [],
+                }
+                if not scoped_row:
+                    conn.close()
+                    return self.send_json(200, {
+                        "success": True,
+                        "view": view,
+                        "moments": [],
+                        "pulse": quiet_pulse,
+                        "has_more": False,
+                        "next_cursor": "",
+                    })
+                scoped_dict = dict(scoped_row)
+                if (scoped_dict.get("moderation_status") or "").strip().lower() in ("hidden", "removed", "suspended"):
+                    conn.close()
+                    return self.send_json(200, {
+                        "success": True,
+                        "view": view,
+                        "moments": [],
+                        "pulse": quiet_pulse,
+                        "has_more": False,
+                        "next_cursor": "",
+                    })
+                scoped_comm_id = scoped_dict["id"]
+                scoped_comm_vis = (scoped_dict.get("visibility") or "public").strip().lower()
+                if scoped_comm_vis in ("private", "secret"):
+                    allowed_private = False
+                    if user_id:
+                        role = get_user_community_role(scoped_comm_id, user_id, cursor)
+                        if role or scoped_dict.get("creator_id") == user_id or (user and user.get("role") in ("admin", "founder")):
+                            cursor.execute(
+                                "SELECT 1 FROM community_suspensions WHERE user_id = ? AND community_id = ? LIMIT 1",
+                                (user_id, scoped_comm_id),
+                            )
+                            allowed_private = not bool(cursor.fetchone())
+                    if not allowed_private:
+                        conn.close()
+                        return self.send_json(200, {
+                            "success": True,
+                            "view": view,
+                            "moments": [],
+                            "pulse": quiet_pulse,
+                            "has_more": False,
+                            "next_cursor": "",
+                        })
 
             # 1. Exclude blocked users if authenticated
             blocked_user_ids = set()
@@ -13047,22 +13121,47 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 else:
                     return (now_utc - dt).total_seconds()
 
-            # Base conditions: strictly public communities, no private moments, no personal feed / open journal posts
+            # Base conditions: strictly public communities (or explicitly authorized single private community),
+            # no private moments, no personal feed / open journal posts.
             base_where = [
                 "(p.is_private = 0 OR p.is_private IS NULL)",
                 "(p.moderation_status IS NULL OR p.moderation_status NOT IN ('hidden', 'removed', 'suspended'))",
                 "p.id NOT IN (SELECT moment_id FROM moment_cluster_members WHERE participation_type = 'perspective')",
                 "( (p.primary_community_id != '' AND p.primary_community_id IS NOT NULL) OR (p.context_community_id != '' AND p.context_community_id IS NOT NULL) )",
                 "(p.circle IS NULL OR p.circle NOT IN ('foryou', 'personal', 'open_journal', 'open journal', 'journal'))",
-                "(c.visibility = 'public' OR c.visibility IS NULL OR c.visibility = '')",
-                "(c.visibility NOT IN ('private', 'secret'))",
                 "(c.moderation_status IS NULL OR c.moderation_status NOT IN ('hidden', 'removed', 'suspended'))",
-                """p.id NOT IN (
-                    SELECT p2.id FROM posts p2
-                    JOIN communities c2 ON (p2.primary_community_id = c2.id OR p2.context_community_id = c2.id OR p2.primary_community_id = c2.name)
-                    WHERE c2.visibility IN ('private', 'secret')
-                )"""
             ]
+            base_params = []
+            if scoped_comm_id:
+                base_where.append("c.id = ?")
+                base_params.append(scoped_comm_id)
+                if scoped_comm_vis not in ("private", "secret"):
+                    base_where.extend([
+                        "(c.visibility = 'public' OR c.visibility IS NULL OR c.visibility = '')",
+                        "(c.visibility NOT IN ('private', 'secret'))",
+                        """p.id NOT IN (
+                            SELECT p2.id FROM posts p2
+                            JOIN communities c2 ON (p2.primary_community_id = c2.id OR p2.context_community_id = c2.id OR p2.primary_community_id = c2.name)
+                            WHERE c2.visibility IN ('private', 'secret')
+                        )""",
+                    ])
+                else:
+                    base_where.append("""p.id NOT IN (
+                        SELECT p2.id FROM posts p2
+                        JOIN communities c2 ON (p2.primary_community_id = c2.id OR p2.context_community_id = c2.id OR p2.primary_community_id = c2.name)
+                        WHERE c2.visibility IN ('private', 'secret') AND c2.id != ?
+                    )""")
+                    base_params.append(scoped_comm_id)
+            else:
+                base_where.extend([
+                    "(c.visibility = 'public' OR c.visibility IS NULL OR c.visibility = '')",
+                    "(c.visibility NOT IN ('private', 'secret'))",
+                    """p.id NOT IN (
+                        SELECT p2.id FROM posts p2
+                        JOIN communities c2 ON (p2.primary_community_id = c2.id OR p2.context_community_id = c2.id OR p2.primary_community_id = c2.name)
+                        WHERE c2.visibility IN ('private', 'secret')
+                    )""",
+                ])
 
             # P0-A: a post may reference its primary and/or context community by
             # id or name (see the publish handler and legacy rows). The previous
@@ -13090,7 +13189,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                        c.icon as community_icon,
                        c.city as community_city,
                        c.type as community_type,
-                       'public' as community_visibility
+                       COALESCE(NULLIF(c.visibility, ''), 'public') as community_visibility
                 FROM posts p
                 JOIN communities c ON c.id = (
                     SELECT _resolved.id FROM (
@@ -13111,7 +13210,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # Compute Live Pulse across eligible public communities
             # Live activity window is strictly -60 <= age_seconds <= 7200 (last 2 hours)
             cursor.execute(
-                select_sql + " WHERE " + " AND ".join(base_where) + " ORDER BY p.created_at DESC LIMIT 50"
+                select_sql + " WHERE " + " AND ".join(base_where) + " ORDER BY p.created_at DESC LIMIT 50",
+                tuple(base_params),
             )
             pulse_candidates = [dict(r) for r in cursor.fetchall()]
             if blocked_user_ids:
@@ -13155,7 +13255,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             # For view == "moments" (or "recent"):
             moments_where = list(base_where)
-            moments_params = []
+            moments_params = list(base_params)
 
             if cursor_param:
                 moments_where.append("p.created_at < ?")

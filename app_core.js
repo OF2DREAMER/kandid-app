@@ -63,6 +63,8 @@ var state = {
   token: _bootToken || null,
   activeCircle: 'foryou',
   activeScreen: 'feed',
+  activeCommunityId: 'all',
+  activeCommunity: 'All Communities',
   _feedSessionEpoch: 0,
   _communityAuthoritativeWriterRev: 0,
   _activeFeedSessionOwnerKey: _bootToken ? 'auth_pending' : 'anon',
@@ -1588,6 +1590,64 @@ function switchScreenView(screenName) {
 window.switchScreenView = switchScreenView;
 
 // Community Stream Loader (Unified Public Communities Live Pulse & Recent Moments)
+function _isAllCommunitiesActive() {
+  if (typeof state === 'undefined' || !state) return true;
+  var cid = String(state.activeCommunityId || '').trim().toLowerCase();
+  return (!cid || cid === 'all');
+}
+
+function _syncCommunityTabHeaderUI(isAllMode, commName, commId, commLocation) {
+  var activeDot = document.getElementById('communityActiveDot');
+  var activeName = document.getElementById('communityActiveName');
+  var activeChevron = document.getElementById('communityActiveChevron');
+  var topActionLabel = document.getElementById('communityTopActionLabel');
+  var locRow = document.getElementById('communityActiveLocationRow');
+  var activeLoc = document.getElementById('communityActiveLocation');
+  var headingEl = document.getElementById('communityMomentsHeading');
+  var moreSection = document.getElementById('moreAroundYouSection');
+
+  if (isAllMode) {
+    if (activeDot) activeDot.style.display = 'inline-block';
+    if (activeName) {
+      activeName.textContent = 'All Communities';
+      activeName.dataset.communityId = 'all';
+    }
+    if (activeChevron) activeChevron.className = 'text-zinc-400 text-[11px] shrink-0';
+    if (topActionLabel) topActionLabel.textContent = 'EXPLORE →';
+    if (locRow) locRow.style.display = 'none';
+    if (headingEl) headingEl.textContent = 'RECENT ACROSS COMMUNITIES';
+    if (moreSection) moreSection.style.display = 'none';
+  } else {
+    if (activeDot) activeDot.style.display = 'none';
+    if (activeName) {
+      activeName.textContent = commName || 'Local Community';
+      activeName.dataset.communityId = commId || '';
+    }
+    if (activeChevron) activeChevron.className = 'text-amber-500 text-[11px] shrink-0';
+    if (topActionLabel) topActionLabel.textContent = 'VIEW COMMUNITY →';
+    if (locRow) locRow.style.display = 'flex';
+    if (activeLoc && commLocation) activeLoc.textContent = commLocation;
+    if (headingEl) headingEl.textContent = 'RECENT MOMENTS';
+    if (moreSection) moreSection.style.display = '';
+  }
+}
+window._syncCommunityTabHeaderUI = _syncCommunityTabHeaderUI;
+
+function handleCommunityTopAction() {
+  if (_isAllCommunitiesActive()) {
+    if (typeof openExploreCommunitiesScreen === 'function') openExploreCommunitiesScreen();
+  } else {
+    var nameEl = document.getElementById('communityActiveName');
+    var target = (nameEl && nameEl.dataset && nameEl.dataset.communityId) || state.activeCommunityId || state.activeCommunity || '';
+    if (target && String(target).toLowerCase() !== 'all') {
+      openCampusPage(target);
+    } else if (typeof openExploreCommunitiesScreen === 'function') {
+      openExploreCommunitiesScreen();
+    }
+  }
+}
+window.handleCommunityTopAction = handleCommunityTopAction;
+
 async function loadCommunityScreen(opts) {
   opts = opts || {};
   var isVisible = !(opts && opts.background === true) && (typeof _isCommunityStreamVisible === 'function' ? _isCommunityStreamVisible() : true);
@@ -1598,8 +1658,14 @@ async function loadCommunityScreen(opts) {
   var emptyEl = document.getElementById('campusMomentsEmpty');
   var paginationEl = document.getElementById('campusMomentsPagination');
 
-  var currentCommId = String(state.activeCommunityId || '').trim();
-  var currentCommName = _resolveActiveCommunityName();
+  var isAllMode = _isAllCommunitiesActive();
+  var rawStateCommId = String(state.activeCommunityId || '').trim();
+  var currentCommId = isAllMode ? 'all' : rawStateCommId;
+  var rawStateCommName = _resolveActiveCommunityName();
+  var currentCommName = isAllMode ? 'All Communities' : rawStateCommName;
+  var feedApiUrl = isAllMode
+    ? '/api/community/public-feed?view=moments&limit=20'
+    : '/api/community/public-feed?view=moments&limit=20&community_id=' + encodeURIComponent(currentCommId || currentCommName);
 
   function _applyDetailResponse(reqCtx, detailRes, updateDom) {
     if (!_isCommunityWriterCurrent(reqCtx)) return;
@@ -1665,8 +1731,8 @@ async function loadCommunityScreen(opts) {
     var bgCtx = _beginScopedAsyncRequest({
       bucket: 'scoped',
       channel: 'communityFeedBg',
-      commId: currentCommId,
-      commName: currentCommName,
+      commId: rawStateCommId,
+      commName: rawStateCommName,
       mode: 'background',
       writerRev: bgWriterRev
     });
@@ -1675,14 +1741,16 @@ async function loadCommunityScreen(opts) {
     state._activeCommunityBgToken = bgToken;
 
     var bgTargetParam = currentCommId || currentCommName;
-    apiRequest('/api/community/detail?id=' + encodeURIComponent(bgTargetParam) + '&campus=' + encodeURIComponent(bgTargetParam))
-      .then(function(detailRes) {
-        _applyDetailResponse(bgCtx, detailRes, false);
-      }).catch(function() {});
+    if (!isAllMode) {
+      apiRequest('/api/community/detail?id=' + encodeURIComponent(bgTargetParam) + '&campus=' + encodeURIComponent(bgTargetParam))
+        .then(function(detailRes) {
+          _applyDetailResponse(bgCtx, detailRes, false);
+        }).catch(function() {});
+    }
 
     var bgRes = null;
     try {
-      bgRes = await apiRequest('/api/community/public-feed?view=moments&limit=20');
+      bgRes = await apiRequest(feedApiUrl);
     } catch (bgErr) {
       bgRes = null;
     } finally {
@@ -1740,8 +1808,8 @@ async function loadCommunityScreen(opts) {
     channel: 'communityFeed',
     activeScreen: 'feed',
     activeCircles: ['campus', 'community'],
-    commId: currentCommId,
-    commName: currentCommName,
+    commId: rawStateCommId,
+    commName: rawStateCommName,
     loadedIds: loadedSet,
     mode: 'visible',
     writerRev: nextWriterRev
@@ -1752,18 +1820,21 @@ async function loadCommunityScreen(opts) {
   state._activeVisibleWriterCtx = feedCtx;
 
   // 1. Update Active Community Identity in Header
-  if (activeName) {
-    activeName.textContent = currentCommName;
-    activeName.dataset.communityId = currentCommId;
-  }
-  if (activeLoc) activeLoc.textContent = state.currentGeoApprox || 'New Delhi, India';
+  _syncCommunityTabHeaderUI(
+    isAllMode,
+    currentCommName,
+    currentCommId,
+    isAllMode ? '' : (state.activeCommunityLocation || state.currentGeoApprox || 'Around you')
+  );
 
-  // Fetch canonical community details in background
-  var targetParam = currentCommId || currentCommName;
-  apiRequest('/api/community/detail?id=' + encodeURIComponent(targetParam) + '&campus=' + encodeURIComponent(targetParam))
-    .then(function(detailRes) {
-      _applyDetailResponse(feedCtx, detailRes, true);
-    }).catch(function() {});
+  // Fetch canonical community details in background (only when a specific community is selected)
+  if (!isAllMode) {
+    var targetParam = currentCommId || currentCommName;
+    apiRequest('/api/community/detail?id=' + encodeURIComponent(targetParam) + '&campus=' + encodeURIComponent(targetParam))
+      .then(function(detailRes) {
+        _applyDetailResponse(feedCtx, detailRes, true);
+      }).catch(function() {});
+  }
 
   // 2. Load Public Communities Feed & Live Pulse
   state.campusFeedLoading = true;
@@ -1778,7 +1849,7 @@ async function loadCommunityScreen(opts) {
 
   var res = null;
   try {
-    res = await apiRequest('/api/community/public-feed?view=moments&limit=20');
+    res = await apiRequest(feedApiUrl);
   } catch (err) {
     res = null;
   } finally {
@@ -1823,7 +1894,7 @@ async function loadCommunityScreen(opts) {
     state.campusLastLoadedMoments = dedupedMoments;
     var currentMode = 'stream';
     state.campusMomentsViewMode = 'stream';
-    renderCommunityCards(dedupedMoments, momentsContainer, currentMode);
+    renderCommunityCards(dedupedMoments, momentsContainer, currentMode, { showOriginBar: isAllMode });
 
     var nextCur = res.next_cursor || '';
     state.campusFeedCursor = nextCur;
@@ -1834,8 +1905,8 @@ async function loadCommunityScreen(opts) {
     }
   }
 
-  // 5. Populate More Around You
-  if (typeof loadMoreAroundYou === 'function') {
+  // 5. Populate More Around You (Single Community mode only)
+  if (!isAllMode && typeof loadMoreAroundYou === 'function') {
     loadMoreAroundYou({ parentFeedCtx: feedCtx });
   }
 }
@@ -1924,8 +1995,11 @@ async function loadMoreCampusMoments() {
   var requestedCursor = state.campusFeedCursor;
   var expectedLoadedIds = state.campusFeedLoadedIds;
   var expectedWriterRev = (typeof state._communityAuthoritativeWriterRev === 'number') ? state._communityAuthoritativeWriterRev : 0;
-  var currentCommId = String(state.activeCommunityId || '').trim();
-  var currentCommName = _resolveActiveCommunityName();
+  var isAllMode = _isAllCommunitiesActive();
+  var rawStateCommId = String(state.activeCommunityId || '').trim();
+  var currentCommId = isAllMode ? 'all' : rawStateCommId;
+  var rawStateCommName = _resolveActiveCommunityName();
+  var currentCommName = isAllMode ? 'All Communities' : rawStateCommName;
 
   var moreCtx = _beginScopedAsyncRequest({
     bucket: 'tab',
@@ -1936,8 +2010,8 @@ async function loadMoreCampusMoments() {
     activeCircles: ['campus', 'community'],
     loadedIds: expectedLoadedIds,
     requestedCursor: requestedCursor,
-    commId: currentCommId,
-    commName: currentCommName,
+    commId: rawStateCommId,
+    commName: rawStateCommName,
     writerRev: expectedWriterRev
   });
   var moreToken = {};
@@ -1950,9 +2024,11 @@ async function loadMoreCampusMoments() {
     paginationBtn.disabled = true;
   }
 
+  var moreUrl = '/api/community/public-feed?view=moments&cursor=' + encodeURIComponent(requestedCursor) + '&limit=20' +
+    (isAllMode ? '' : ('&community_id=' + encodeURIComponent(currentCommId || currentCommName)));
   var res = null;
   try {
-    res = await apiRequest('/api/community/public-feed?view=moments&cursor=' + encodeURIComponent(requestedCursor) + '&limit=20');
+    res = await apiRequest(moreUrl);
   } catch (err) {
     res = null;
   } finally {
@@ -1994,7 +2070,7 @@ async function loadMoreCampusMoments() {
       state.campusLastLoadedMoments = state.campusLastLoadedMoments.concat(newMoments);
       var currentMode = 'stream';
       var tempDiv = document.createElement('div');
-      renderCommunityCards(newMoments, tempDiv, currentMode);
+      renderCommunityCards(newMoments, tempDiv, currentMode, { showOriginBar: isAllMode });
       while (tempDiv.firstChild) {
         container.appendChild(tempDiv.firstChild);
       }
@@ -2018,12 +2094,14 @@ window.setCommunityFeedScope = function() { loadCommunityScreen(); };
 window.setPublicFeedSubView = function() { loadCommunityScreen(); };
 
 function renderCommunityCards(moments, container, mode) {
+  var opts = arguments.length > 3 ? arguments[3] : null;
   if (!container) return;
   container.innerHTML = '';
   if (typeof _recordKnownClustersFromPosts === 'function') {
     _recordKnownClustersFromPosts(moments, { communityContext: true });
   }
   var isSequence = (mode === 'sequence');
+  var showOriginBar = Boolean(opts && opts.showOriginBar);
 
   moments.forEach(function(m) {
     var card = document.createElement('article');
@@ -2231,9 +2309,27 @@ function renderCommunityCards(moments, container, mode) {
           '<span style="display:none;" class="w-full h-full items-center justify-center text-[9px] font-mono-tag font-bold text-zinc-300">' + avatarLetter + '</span>'
         : '<span class="w-full h-full flex items-center justify-center text-[9px] font-mono-tag font-bold text-zinc-300">' + avatarLetter + '</span>';
 
+      var originBarHtml = '';
+      if (showOriginBar) {
+        var originCommId = m.community_id || m.primary_community_id || '';
+        var originCommName = m.community_name || m.primary_community_name || (m.campus ? String(m.campus).replace(/^Near\s+/i, '').trim() : '') || '';
+        var originTarget = originCommId || originCommName;
+        if (originCommName) {
+          originBarHtml =
+            '<div class="moment-origin-bar">' +
+              '<button type="button" class="moment-origin-btn" onclick="event.stopPropagation(); switchCommunity(\'' + jsAttr(originTarget) + '\', \'' + jsAttr(originCommName) + '\')">' +
+                '<span class="moment-origin-dot" aria-hidden="true"></span>' +
+                '<span class="truncate">' + escapeHtml(originCommName) + '</span>' +
+              '</button>' +
+              '<button type="button" class="moment-origin-cta" onclick="event.stopPropagation(); openCampusPage(\'' + jsAttr(originTarget) + '\', \'moments\', { previewOnly: true })">VIEW SPACE →</button>' +
+            '</div>';
+        }
+      }
+
       card.className = 'moment-article bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-2.5 flex flex-col gap-2 shadow-2xl relative select-none';
 
       card.innerHTML =
+        originBarHtml +
         '<div class="w-full aspect-[4/5] bg-black rounded-2xl relative overflow-hidden border border-zinc-800/80 shadow-inner group select-none moment-viewport-stage cursor-pointer">' +
           motionVideoHtml +
           '<img class="w-full h-full object-cover main-stage-img" src="' + escapeHtml(mainImgSrc) + '" alt="" onerror="this.style.opacity=\'0\';" loading="lazy" decoding="async">' +
@@ -2310,7 +2406,7 @@ function toggleAllCampusMomentsView() {
   }
 
   if (state.campusLastLoadedMoments && container) {
-    renderCommunityCards(state.campusLastLoadedMoments, container, state.campusMomentsViewMode);
+    renderCommunityCards(state.campusLastLoadedMoments, container, state.campusMomentsViewMode, { showOriginBar: _isAllCommunitiesActive() });
   }
 }
 window.toggleAllCampusMomentsView = toggleAllCampusMomentsView;
@@ -2319,7 +2415,17 @@ window.toggleAllCampusMomentsView = toggleAllCampusMomentsView;
 var activeTargetMomentId = null;
 
 async function openLivePulse(communityName) {
-  communityName = communityName || _resolveActiveCommunityName();
+  var isAllReq = false;
+  if (!communityName && _isAllCommunitiesActive()) {
+    isAllReq = true;
+    communityName = 'All Communities';
+  } else {
+    communityName = communityName || _resolveActiveCommunityName();
+    if (String(communityName).trim().toLowerCase() === 'all communities' || String(communityName).trim().toLowerCase() === 'all') {
+      isAllReq = true;
+      communityName = 'All Communities';
+    }
+  }
   var reqCommName = String(communityName || '').trim();
   state.previousScreen = state.activeScreen || 'feed';
   switchScreenView('live-pulse');
@@ -2338,11 +2444,26 @@ async function openLivePulse(communityName) {
 
   if (nameEl) nameEl.textContent = communityName;
 
-  var res = await apiRequest('/api/community/pulse?community=' + encodeURIComponent(communityName));
+  var res = await apiRequest(
+    isAllReq
+      ? '/api/community/public-feed?view=pulse'
+      : ('/api/community/pulse?community=' + encodeURIComponent(communityName))
+  );
   if (!_isScopedAsyncRequestCurrent(pulseCtx)) return;
 
   if (res && res.success) {
-    if (res.community) {
+    if (isAllReq) {
+      var pSum = res.pulse || {};
+      var activeCnt = pSum.active_count || (Array.isArray(res.moments) ? res.moments.length : 0);
+      if (nameEl) nameEl.textContent = 'All Communities';
+      if (locEl) locEl.textContent = 'Public community spaces';
+      if (taglineEl) taglineEl.textContent = "A living layer of what's happening across communities right now.";
+      if (badgeEl) {
+        badgeEl.textContent = activeCnt > 0
+          ? ('● ' + activeCnt + (activeCnt === 1 ? ' Moment captured recently' : ' Moments captured recently'))
+          : '○ No recent activity';
+      }
+    } else if (res.community) {
       var pCommName = String(res.community.name || '').trim();
       var pCommId = String(res.community.id || '').trim();
       if (reqCommName && (pCommName || pCommId)) {
@@ -2398,28 +2519,50 @@ async function openCommunitySwitcher() {
   if (!listEl) return;
   listEl.innerHTML = '<div class="py-4 text-center text-xs text-zinc-500 font-mono-tag">Loading your communities...</div>';
 
-  var res = await apiRequest('/api/community/my');
-  var activeCommId = state.activeCommunityId || '';
-  var activeCommName = state.activeCommunity || (state.currentUser ? state.currentUser.campus : 'North City University');
+  var isAllActive = _isAllCommunitiesActive();
+  var activeCommId = isAllActive ? 'all' : String(state.activeCommunityId || '').trim();
+  var activeCommName = isAllActive ? 'All Communities' : String(state.activeCommunity || '').trim();
 
+  var res = await apiRequest('/api/community/my');
   var commList = (res && res.success && Array.isArray(res.communities) && res.communities.length > 0) ? res.communities : [];
   if (commList.length === 0) {
     var discRes = await apiRequest('/api/community/discover');
     if (discRes && discRes.success && Array.isArray(discRes.communities)) {
       commList = discRes.communities;
+    } else if (discRes && discRes.success && Array.isArray(discRes.all)) {
+      commList = discRes.all;
     }
   }
 
+  var allRowBorder = isAllActive ? 'border-amber-500/45 bg-amber-500/10' : 'border-white/10 bg-[#09090b] hover:border-white/20';
+  var allRowBadge = isAllActive
+    ? '<span class="switch-cat-badge font-mono-tag text-[9.5px] text-amber-400 font-bold border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 uppercase tracking-[0.06em] shrink-0">● ACTIVE</span>'
+    : '<span class="switch-cat-badge font-mono-tag text-[9.5px] font-semibold text-zinc-400 bg-black px-2 py-0.5 border border-white/10 uppercase tracking-[0.06em] shrink-0">DEFAULT</span>';
+
+  var html =
+    '<div onclick="switchCommunity(\'all\', \'All Communities\')" class="p-3 rounded-2xl ' + allRowBorder + ' border flex items-center justify-between gap-2 cursor-pointer transition">' +
+      '<div class="flex items-center gap-2.5 min-w-0">' +
+        '<span class="switch-row-icon ' + (isAllActive ? 'is-active' : '') + '">◎</span>' +
+        '<div class="min-w-0">' +
+          '<h4 class="text-[13px] truncate ' + (isAllActive ? 'text-amber-400 font-bold' : 'text-zinc-100 font-semibold') + '">All Communities</h4>' +
+          '<p class="text-[10.5px] text-zinc-400 truncate">Posts across all spaces</p>' +
+        '</div>' +
+      '</div>' +
+      allRowBadge +
+    '</div>';
+
   if (commList.length > 0) {
-    listEl.innerHTML = commList.map(function(c) {
-      var isActive = (activeCommId && c.id === activeCommId) || (c.name.toLowerCase() === activeCommName.toLowerCase());
-      var borderClass = isActive ? 'border-amber-500/45 bg-[#111113]' : 'border-white/10 bg-[#09090b] hover:border-white/20';
-      var textClass = isActive ? 'text-white font-bold' : 'text-zinc-200 font-semibold';
+    html += commList.map(function(c) {
+      var isActive = !isAllActive && ((activeCommId && c.id === activeCommId) || (activeCommName && c.name && c.name.toLowerCase() === activeCommName.toLowerCase()));
+      var borderClass = isActive ? 'border-amber-500/45 bg-amber-500/10' : 'border-white/10 bg-[#09090b] hover:border-white/20';
+      var textClass = isActive ? 'text-amber-400 font-bold' : 'text-zinc-200 font-semibold';
       var parts = String(c.name || '').trim().split(/\s+/).filter(Boolean);
       var monoLetters = parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : (String(c.name || 'KD').replace(/[^A-Za-z0-9]/g, '').slice(0, 2) || 'KD').toUpperCase();
-      var badge = isActive ? '<span class="font-mono-tag text-[9.5px] text-amber-400 font-bold border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 uppercase tracking-[0.06em]">● ACTIVE</span>' : ('<span class="font-mono-tag text-[9.5px] font-semibold text-zinc-400 bg-black px-2 py-0.5 border border-white/10 uppercase tracking-[0.06em]">' + escapeHtml(c.type || 'Space') + '</span>');
+      var badge = isActive
+        ? '<span class="switch-cat-badge font-mono-tag text-[9.5px] text-amber-400 font-bold border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 uppercase tracking-[0.06em] shrink-0">● ACTIVE</span>'
+        : ('<span class="switch-cat-badge font-mono-tag text-[9.5px] font-semibold text-zinc-400 bg-black px-2 py-0.5 border border-white/10 uppercase tracking-[0.06em] shrink-0">' + escapeHtml(c.type || 'Space') + '</span>');
 
-      return '<div onclick="switchCommunity(\'' + jsAttr(c.id) + '\', \'' + jsAttr(c.name) + '\')" class="p-3 rounded-2xl ' + borderClass + ' border flex items-center justify-between cursor-pointer transition">' +
+      return '<div onclick="switchCommunity(\'' + jsAttr(c.id) + '\', \'' + jsAttr(c.name) + '\')" class="p-3 rounded-2xl ' + borderClass + ' border flex items-center justify-between gap-2 cursor-pointer transition">' +
         '<div class="flex items-center gap-2.5 min-w-0">' +
           '<span class="hub-owner-badge-monogram" style="width:30px;height:30px;font-size:10px;border-radius:10px;' + (isActive ? 'border-color:rgba(245,158,11,0.5);color:#f59e0b;' : '') + '">' + escapeHtml(monoLetters) + '</span>' +
           '<div class="min-w-0">' +
@@ -2430,12 +2573,23 @@ async function openCommunitySwitcher() {
         badge +
       '</div>';
     }).join('');
-  } else {
-    listEl.innerHTML =
-      '<div class="py-6 text-center text-xs text-zinc-400 font-mono-tag">You haven\'t found your world yet.</div>';
   }
+
+  listEl.innerHTML = html;
 }
 window.openCommunitySwitcher = openCommunitySwitcher;
+
+function handleSwitcherOpenFullPage() {
+  closeCommunitySwitcher();
+  if (_isAllCommunitiesActive()) {
+    openExploreCommunitiesScreen();
+    return;
+  }
+  var target = state.activeCommunityId || state.activeCommunity || '';
+  if (target) openCampusPage(target);
+  else openExploreCommunitiesScreen();
+}
+window.handleSwitcherOpenFullPage = handleSwitcherOpenFullPage;
 
 function closeCommunitySwitcher() {
   var modal = document.getElementById('switcherModal');
@@ -2444,8 +2598,13 @@ function closeCommunitySwitcher() {
 window.closeCommunitySwitcher = closeCommunitySwitcher;
 
 function switchCommunity(commId, commName) {
-  var targetId = commId || '';
-  var targetName = commName || commId || 'North City University';
+  var rawId = String(commId || '').trim();
+  var isAllTarget = (!rawId || rawId.toLowerCase() === 'all');
+  var targetId = isAllTarget ? 'all' : rawId;
+  var targetName = isAllTarget ? 'All Communities' : (commName || commId || 'Community');
+  state._communityTabRestoreAll = false;
+  state._communityTabRestorePrevId = null;
+  state._communityTabRestorePrevName = null;
   _nextScopedChannelGen('tab', 'communityFeed');
   _nextScopedChannelGen('tab', 'communityMore');
   _nextScopedChannelGen('tab', 'communityAround');
@@ -2463,16 +2622,223 @@ function switchCommunity(commId, commName) {
   state.activeCommunityId = targetId;
   state.activeCommunity = targetName;
   closeCommunitySwitcher();
+  if (typeof closeExploreCommunitiesScreen === 'function') closeExploreCommunitiesScreen();
   playTactileFeedback('click');
-  showToast('Switched to ' + targetName + ' ✦');
+  showToast(isAllTarget ? 'Showing All Communities' : ('Switched to ' + targetName + ' ✦'));
 
-  if (state.activeScreen === 'campus-page') {
+  if (!isAllTarget && state.activeScreen === 'campus-page') {
     openCampusPage(targetId || targetName);
   } else {
     selectSubTab('community');
   }
 }
 window.switchCommunity = switchCommunity;
+
+// ===================================================================
+// EXPLORE COMMUNITIES DIRECTORY CONTROLLER
+// ===================================================================
+var _exploreState = {
+  communities: [],
+  query: '',
+  category: 'All',
+  loading: false
+};
+
+async function openExploreCommunitiesScreen() {
+  var el = document.getElementById('exploreCommunitiesScreen');
+  if (!el) return;
+  el.style.display = 'flex';
+  _exploreState.query = '';
+  _exploreState.category = 'All';
+  var searchEl = document.getElementById('exploreSearchInput');
+  if (searchEl) searchEl.value = '';
+  _syncExploreCategoryPills();
+
+  var listEl = document.getElementById('exploreCommunitiesList');
+  if (listEl) {
+    listEl.innerHTML = '<div class="py-8 text-center text-xs text-zinc-500 font-mono-tag">Loading communities...</div>';
+  }
+  _exploreState.loading = true;
+  try {
+    var res = await apiRequest('/api/community/discover?limit=50');
+    if (res && res.success) {
+      _exploreState.communities = Array.isArray(res.all) ? res.all : (Array.isArray(res.communities) ? res.communities : []);
+    } else {
+      _exploreState.communities = [];
+    }
+  } catch (e) {
+    _exploreState.communities = [];
+  } finally {
+    _exploreState.loading = false;
+  }
+  _renderExploreCommunitiesList();
+}
+window.openExploreCommunitiesScreen = openExploreCommunitiesScreen;
+
+function closeExploreCommunitiesScreen() {
+  var el = document.getElementById('exploreCommunitiesScreen');
+  if (el) el.style.display = 'none';
+}
+window.closeExploreCommunitiesScreen = closeExploreCommunitiesScreen;
+
+function _syncExploreCategoryPills() {
+  var pills = document.querySelectorAll('#exploreCategoryPills .explore-cat-pill');
+  pills.forEach(function(btn) {
+    var cat = btn.getAttribute('data-explore-cat') || 'All';
+    if (cat === _exploreState.category) {
+      btn.classList.add('active');
+    } else {
+      btn.classList.remove('active');
+    }
+  });
+}
+
+function setExploreCategory(cat) {
+  _exploreState.category = cat || 'All';
+  _syncExploreCategoryPills();
+  _renderExploreCommunitiesList();
+}
+window.setExploreCategory = setExploreCategory;
+
+function onExploreCommunitiesSearch(val) {
+  _exploreState.query = String(val || '');
+  _renderExploreCommunitiesList();
+}
+window.onExploreCommunitiesSearch = onExploreCommunitiesSearch;
+
+function _matchesExploreCategory(commType, selectedCat) {
+  if (!selectedCat || selectedCat === 'All') return true;
+  var ct = String(commType || '').trim().toLowerCase();
+  var sc = String(selectedCat).trim().toLowerCase();
+  if (sc === 'place') return ct === 'place' || ct === 'neighborhood';
+  if (sc === 'interest') return ct === 'interest' || ct === 'local club';
+  return ct === sc;
+}
+
+function _renderExploreCommunitiesList() {
+  var listEl = document.getElementById('exploreCommunitiesList');
+  if (!listEl) return;
+  var q = _exploreState.query.trim().toLowerCase();
+  var filtered = _exploreState.communities.filter(function(c) {
+    if (!c) return false;
+    if (!_matchesExploreCategory(c.type, _exploreState.category)) return false;
+    if (!q) return true;
+    var name = String(c.name || '').toLowerCase();
+    var city = String(c.city || '').toLowerCase();
+    var desc = String(c.description || '').toLowerCase();
+    var type = String(c.type || '').toLowerCase();
+    return name.indexOf(q) !== -1 || city.indexOf(q) !== -1 || desc.indexOf(q) !== -1 || type.indexOf(q) !== -1;
+  });
+
+  if (filtered.length === 0) {
+    var emptyMsg = q
+      ? ('No spaces match "' + escapeHtml(_exploreState.query.trim()) + '"')
+      : 'No spaces in this category yet.';
+    listEl.innerHTML =
+      '<div class="explore-card" style="text-align:center;padding:24px 16px;">' +
+        '<div class="text-[13.5px] font-semibold text-white">' + emptyMsg + '</div>' +
+        '<p class="text-[12px] text-zinc-400 mt-1">You can start one for your campus or area below.</p>' +
+      '</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered.map(function(c) {
+    var cid = String(c.id || '').trim();
+    var cname = String(c.name || 'Community').trim();
+    var ccity = String(c.city || 'Around you').trim();
+    var ctype = String(c.type || 'Interest').trim();
+    var cdesc = String(c.description || 'A calm Kindid community space.').trim();
+    var isJoined = Boolean(c.is_member);
+    var parts = cname.split(/\s+/).filter(Boolean);
+    var mono = parts.length >= 2 ? (parts[0][0] + parts[1][0]).toUpperCase() : (cname.replace(/[^A-Za-z0-9]/g, '').slice(0, 2) || 'KD').toUpperCase();
+    var rawIcon = String(c.icon || '').trim();
+    var iconDisplay = (rawIcon && rawIcon.length <= 4 && !/^[A-Za-z0-9]+$/.test(rawIcon)) ? escapeHtml(rawIcon) : escapeHtml(mono);
+    var actionBtn = isJoined
+      ? ('<button type="button" class="explore-btn-amber joined" onclick="switchCommunity(\'' + jsAttr(cid) + '\', \'' + jsAttr(cname) + '\')">Open ✓</button>')
+      : ('<button type="button" class="explore-btn-amber" onclick="quickJoinFromExplore(\'' + jsAttr(cid) + '\', \'' + jsAttr(cname) + '\', this)">Join</button>');
+
+    return '<article class="explore-card">' +
+      '<div class="explore-card-top">' +
+        '<div class="flex items-center gap-2.5 min-w-0">' +
+          '<span class="explore-card-icon">' + iconDisplay + '</span>' +
+          '<div class="min-w-0">' +
+            '<h3 class="text-[14px] font-semibold text-white truncate">' + escapeHtml(cname) + '</h3>' +
+            '<p class="font-mono-tag text-[10px] text-zinc-400 mt-0.5 truncate">↳ ' + escapeHtml(ccity) + '</p>' +
+          '</div>' +
+        '</div>' +
+        '<span class="explore-cat-tag">' + escapeHtml(ctype) + '</span>' +
+      '</div>' +
+      '<p class="text-[12px] text-zinc-400 leading-relaxed line-clamp-1">' + escapeHtml(cdesc) + '</p>' +
+      '<div class="explore-card-actions">' +
+        '<button type="button" class="explore-btn-ghost" onclick="closeExploreCommunitiesScreen(); openCampusPage(\'' + jsAttr(cid || cname) + '\', \'moments\', { previewOnly: true });">Preview</button>' +
+        actionBtn +
+      '</div>' +
+    '</article>';
+  }).join('');
+}
+
+async function quickJoinFromExplore(commId, commName, btnEl) {
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = 'Joining...';
+  }
+  try {
+    var res = await apiRequest('/api/community/join', {
+      method: 'POST',
+      body: JSON.stringify({ community_id: commId, id: commId, name: commName })
+    });
+    if (res && res.success) {
+      if (typeof _syncLocalJoinedCommunityMembership === 'function') {
+        _syncLocalJoinedCommunityMembership(commId, commName, Boolean(res.is_joined !== false));
+      }
+      _exploreState.communities.forEach(function(item) {
+        if (item && item.id === commId) item.is_member = true;
+      });
+      showToast('Joined ' + commName + ' ✦');
+      switchCommunity(commId, commName);
+      return;
+    }
+    showToast((res && res.error) ? res.error : 'Could not join community.');
+  } catch (e) {
+    showToast('Could not join community.');
+  }
+  if (btnEl) {
+    btnEl.disabled = false;
+    btnEl.textContent = 'Join';
+  }
+}
+window.quickJoinFromExplore = quickJoinFromExplore;
+
+// ===================================================================
+// CHAT TOP-RIGHT "+" ACTION SHEET CONTROLLER
+// ===================================================================
+function openChatPlusSheet() {
+  var modal = document.getElementById('chatPlusActionSheetModal');
+  if (modal) modal.style.display = 'flex';
+}
+window.openChatPlusSheet = openChatPlusSheet;
+
+function closeChatPlusSheet() {
+  var modal = document.getElementById('chatPlusActionSheetModal');
+  if (modal) modal.style.display = 'none';
+}
+window.closeChatPlusSheet = closeChatPlusSheet;
+
+function startNewDirectChatFromSheet() {
+  closeChatPlusSheet();
+  if (state.activeScreen !== 'chat-home') {
+    switchScreenView('chat-home');
+  }
+  var inp = document.getElementById('chatSearchInput');
+  if (inp) {
+    inp.focus();
+    if (typeof inp.scrollIntoView === 'function') {
+      inp.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+  showToast('Search people to start a chat');
+}
+window.startNewDirectChatFromSheet = startNewDirectChatFromSheet;
 
 function openMomentMenu(postId) {
   activeTargetMomentId = postId;
@@ -2551,6 +2917,26 @@ function selectCampusTab(tabName) {
 window.selectCampusTab = selectCampusTab;
 
 async function openCampusPage(campusName, initialTab) {
+  var opts = arguments.length > 2 ? arguments[2] : null;
+  if (initialTab && typeof initialTab === 'object') {
+    opts = initialTab;
+    initialTab = 'moments';
+  }
+  var isPreviewOnly = Boolean(opts && opts.previewOnly);
+  if (isPreviewOnly) {
+    if (_isAllCommunitiesActive()) {
+      state._communityTabRestoreAll = true;
+      state._communityTabRestorePrevId = 'all';
+      state._communityTabRestorePrevName = 'All Communities';
+    } else if (!state._communityTabRestoreAll) {
+      state._communityTabRestorePrevId = state.activeCommunityId || '';
+      state._communityTabRestorePrevName = state.activeCommunity || '';
+    }
+  } else {
+    state._communityTabRestoreAll = false;
+    state._communityTabRestorePrevId = null;
+    state._communityTabRestorePrevName = null;
+  }
   function _isCommunityMomentEligible(campusObj) {
     return Boolean(
       (campusObj && campusObj.is_joined) ||
@@ -4712,6 +5098,21 @@ window.handleCollectiveMemoryBack = handleCollectiveMemoryBack;
 function handleCampusPageBack() {
   var prev = state.previousScreen || 'feed';
   if (prev === 'campus-page') prev = 'feed';
+  if (state._communityTabRestoreAll) {
+    state._communityTabRestoreAll = false;
+    state._communityTabRestorePrevId = null;
+    state._communityTabRestorePrevName = null;
+    state.activeCommunityId = 'all';
+    state.activeCommunity = 'All Communities';
+    state.activeCommunityData = null;
+    _syncCommunityTabHeaderUI(true, 'All Communities', 'all', '');
+  } else if (state._communityTabRestorePrevId) {
+    state.activeCommunityId = state._communityTabRestorePrevId;
+    state.activeCommunity = state._communityTabRestorePrevName || '';
+    state._communityTabRestorePrevId = null;
+    state._communityTabRestorePrevName = null;
+    _syncCommunityTabHeaderUI(false, state.activeCommunity, state.activeCommunityId, state.activeCommunityLocation || '');
+  }
   switchScreenView(prev);
 }
 window.handleCampusPageBack = handleCampusPageBack;
@@ -4941,6 +5342,9 @@ async function toggleJoinCommunity(inviteCode) {
 
     _syncLocalJoinedCommunityMembership(resolvedCommId, resolvedCommName, Boolean(res.is_joined));
     if (res.is_joined) {
+      state._communityTabRestoreAll = false;
+      state._communityTabRestorePrevId = null;
+      state._communityTabRestorePrevName = null;
       if (window.KandidObservability && typeof window.KandidObservability.captureEvent === 'function') {
         window.KandidObservability.captureEvent('community_joined', {
           community_id: String(commId || '')
@@ -5913,8 +6317,11 @@ function _resetFeedSessionState() {
     state._authPendingPromotedEpoch = -1;
     state._authPendingPromotedOwner = '';
     state._communityAuthoritativeWriterRev = (typeof state._communityAuthoritativeWriterRev === 'number' ? state._communityAuthoritativeWriterRev : 0) + 1;
-    state.activeCommunityId = '';
-    state.activeCommunity = '';
+    state.activeCommunityId = 'all';
+    state.activeCommunity = 'All Communities';
+    state._communityTabRestoreAll = false;
+    state._communityTabRestorePrevId = null;
+    state._communityTabRestorePrevName = null;
     state.activeCommunityData = null;
     state.activeDetailMoment = null;
     state.currentViewingCluster = null;
@@ -24231,6 +24638,8 @@ if (typeof window !== 'undefined' && !window._chatPhotoLifecycleBound) {
     { id: 'profileActionsOverlay', close: function() { safeCall('closeProfileActionsMenu'); } },
     { id: 'campusOptionsMenuModal', close: function() { safeCall('closeCampusOptions'); } },
     { id: 'livePulseModal', close: function() { safeCall('closeLivePulse'); } },
+    { id: 'exploreCommunitiesScreen', close: function() { safeCall('closeExploreCommunitiesScreen'); } },
+    { id: 'chatPlusActionSheetModal', close: function() { safeCall('closeChatPlusSheet'); } },
     { id: 'switcherModal', close: function() { safeCall('closeCommunitySwitcher'); } },
     { id: 'momentModal', close: function() { safeCall('closeMomentMenu'); } },
     { id: 'reactionModal', close: function() { safeCall('closeReactions'); } },
