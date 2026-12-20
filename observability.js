@@ -141,9 +141,13 @@
 
       // If PostHog API Key is configured but SDK is not loaded, use lightweight fetch
       if (state.enabled && state.posthogApiKey && typeof fetch === 'function') {
+        if (!state.distinctId) {
+          state.distinctId = 'anon_' + Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+        }
         var payload = {
           api_key: state.posthogApiKey,
           event: eventName,
+          distinct_id: state.distinctId,
           properties: properties,
           timestamp: new Date().toISOString()
         };

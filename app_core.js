@@ -1873,8 +1873,25 @@ async function loadCommunityScreen(opts) {
   state.campusLastPulse = res ? (res.pulse || null) : null;
   renderCommunityPulseWidget(state.campusLastPulse);
 
-  // 4. Populate Recent Moments Stream
-  if (!res || !res.success || !Array.isArray(res.moments) || res.moments.length === 0) {
+  // 4. Populate Recent Moments Stream (distinguish API/timeout failure from genuine empty)
+  if (!res || !res.success || !Array.isArray(res.moments)) {
+    state.campusLastLoadedMoments = [];
+    state.campusFeedCursor = '';
+    state.campusFeedHasMore = false;
+    if (paginationEl) paginationEl.style.display = 'none';
+    if (emptyEl) {
+      var errDetail = (res && res._timeout)
+        ? 'The connection timed out. Please check your internet and try again.'
+        : 'Could not reach the community feed right now. Please try again.';
+      emptyEl.style.display = 'block';
+      emptyEl.innerHTML =
+        '<div class="bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-6 text-center space-y-2.5 shadow-lg w-full">' +
+          '<h3 class="text-xs font-bold text-white uppercase font-mono-tag">COULDN\'T LOAD MOMENTS</h3>' +
+          '<p class="text-[11px] text-zinc-400 max-w-xs mx-auto leading-relaxed">' + errDetail + '</p>' +
+          '<button type="button" onclick="loadCommunityScreen()" class="mt-2 px-4 py-2 bg-amber-500 hover:bg-amber-400 text-black font-extrabold text-[10px] rounded-xl font-mono-tag tracking-wider uppercase cursor-pointer">RETRY</button>' +
+        '</div>';
+    }
+  } else if (res.moments.length === 0) {
     state.campusLastLoadedMoments = [];
     state.campusFeedCursor = '';
     state.campusFeedHasMore = false;
@@ -2652,7 +2669,9 @@ var _exploreState = {
   categoryLimit: 6,
   reqSeq: 0,
   searchTimer: null,
-  loading: false
+  loading: false,
+  error: false,
+  errorMsg: ''
 };
 
 async function _fetchExploreCommunities() {
@@ -2674,6 +2693,8 @@ async function _fetchExploreCommunities() {
   }
 
   _exploreState.loading = true;
+  _exploreState.error = false;
+  _exploreState.errorMsg = '';
   if (listEl) {
     listEl.innerHTML = '<div class="py-8 text-center text-xs text-zinc-500 font-mono-tag">Loading communities...</div>';
   }
@@ -2685,16 +2706,24 @@ async function _fetchExploreCommunities() {
       _exploreState.nearYou = Array.isArray(res.near_you) ? res.near_you : [];
       _exploreState.forYou = Array.isArray(res.for_you) ? res.for_you : [];
       _exploreState.all = Array.isArray(res.all) ? res.all : (Array.isArray(res.communities) ? res.communities : []);
+      _exploreState.error = false;
+      _exploreState.errorMsg = '';
     } else {
       _exploreState.nearYou = [];
       _exploreState.forYou = [];
       _exploreState.all = [];
+      _exploreState.error = true;
+      _exploreState.errorMsg = (res && res._timeout)
+        ? 'The connection timed out. Please try again.'
+        : 'Could not load communities right now.';
     }
   } catch (e) {
     if (seq !== _exploreState.reqSeq) return;
     _exploreState.nearYou = [];
     _exploreState.forYou = [];
     _exploreState.all = [];
+    _exploreState.error = true;
+    _exploreState.errorMsg = 'Could not load communities right now.';
   } finally {
     if (seq === _exploreState.reqSeq) {
       _exploreState.loading = false;
@@ -2702,6 +2731,7 @@ async function _fetchExploreCommunities() {
     }
   }
 }
+window._fetchExploreCommunities = _fetchExploreCommunities;
 
 async function openExploreCommunitiesScreen() {
   var el = document.getElementById('exploreCommunitiesScreen');
@@ -2824,6 +2854,15 @@ function _buildExploreCardHtml(c) {
 function _renderExploreCommunitiesList() {
   var listEl = document.getElementById('exploreCommunitiesList');
   if (!listEl) return;
+  if (_exploreState.error) {
+    listEl.innerHTML =
+      '<div class="explore-card" style="text-align:center;padding:24px 16px;">' +
+        '<div class="text-[13.5px] font-semibold text-white">Couldn’t load communities</div>' +
+        '<p class="text-[12px] text-zinc-400 mt-1 mb-3">' + escapeHtml(_exploreState.errorMsg || 'Please check your connection and try again.') + '</p>' +
+        '<button type="button" class="explore-btn-amber" style="width:auto;padding:0 18px;" onclick="_fetchExploreCommunities()">Retry</button>' +
+      '</div>';
+    return;
+  }
   var q = _exploreState.query.trim();
   var cat = _exploreState.category || 'All';
 
