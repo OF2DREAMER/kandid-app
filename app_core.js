@@ -17,6 +17,20 @@ function getStoredAuthToken() {
   }
 }
 
+function _setAuthBootClass(mode) {
+  try {
+    if (typeof document === 'undefined' || !document.documentElement || !document.documentElement.classList) return;
+    var cl = document.documentElement.classList;
+    cl.remove('kandid-auth-anon');
+    cl.remove('kandid-auth-checking');
+    cl.remove('kandid-auth-ok');
+    if (mode === 'anon') cl.add('kandid-auth-anon');
+    else if (mode === 'checking') cl.add('kandid-auth-checking');
+    else cl.add('kandid-auth-ok');
+  } catch (e) {}
+}
+window._setAuthBootClass = _setAuthBootClass;
+
 function _readBootAuthToken() {
   var keys = ['kindid_jwt_token', 'kandid_jwt_token', 'kandid_token'];
   var candidates = [typeof getStoredAuthToken === 'function' ? getStoredAuthToken() : ''];
@@ -4734,6 +4748,7 @@ async function checkIncomingInviteUrl() {
           obFlow.style.display = 'flex';
           if (typeof switchScreen === 'function') switchScreen('entry');
         }
+        if (typeof _setAuthBootClass === 'function') _setAuthBootClass('anon');
       } else {
         showToast('Viewing invite for ' + (comm.name || 'community') + '...');
         if (typeof openCampusPage === 'function') {
@@ -14585,10 +14600,13 @@ document.addEventListener('DOMContentLoaded', async function() {
   // Primary critical screen: render skeleton during auth_pending or public feed if anonymous
   var _bootStartEpoch = _getFeedSessionEpoch();
   var _bootAttempt = state._bootAuthAttempt;
+  var _bootHasToken = typeof _hasActiveAuthToken === 'function'
+    ? _hasActiveAuthToken()
+    : Boolean(typeof getStoredAuthToken === 'function' && getStoredAuthToken());
   var _bootYouPromise = (_bootAttempt || state._activeFeedSessionOwnerKey === 'auth_pending')
     ? loadYouScreen()
     : Promise.resolve();
-  await loadFeedMoments('foryou');
+  await (_bootHasToken ? loadFeedMoments('foryou') : Promise.resolve());
 
   var _authOutcome = {
     status: (state._activeFeedSessionOwnerKey && state._activeFeedSessionOwnerKey.indexOf('user:') === 0)
@@ -15201,6 +15219,7 @@ window.handleGoogleCredentialResponse = async function(response) {
 
                 var obFlow = document.getElementById('onboardingFlow');
                 if (obFlow) obFlow.style.display = 'none';
+                if (typeof _setAuthBootClass === 'function') _setAuthBootClass('ok');
 
                 showToast('Welcome back, @' + res.user.handle + '! ✨');
 
@@ -15962,6 +15981,7 @@ window.submitFinalOnboarding = async function() {
 
             var obFlow = document.getElementById('onboardingFlow');
             if (obFlow) obFlow.style.display = 'none';
+            if (typeof _setAuthBootClass === 'function') _setAuthBootClass('ok');
 
             showToast('Welcome to Kindid, @' + res.user.handle + '! 📷 Your world is active.');
 
@@ -16042,6 +16062,7 @@ async function checkOnboarding() {
             obFlow.style.display = 'flex';
             switchScreen('entry');
         }
+        if (typeof _setAuthBootClass === 'function') _setAuthBootClass('anon');
         return;
     }
 
@@ -16099,6 +16120,7 @@ async function checkOnboarding() {
             if (attempt && typeof _settleBootAuthAttempt === 'function') {
                 _settleBootAuthAttempt(attempt, { status: 'authenticated', attemptId: onbAttemptId, uid: _nextMeUid });
             }
+            if (typeof _setAuthBootClass === 'function') _setAuthBootClass('ok');
             if (wasPending && state._bootListenerWaitCompleted && typeof _runAuthenticatedBootFollowOn === 'function') {
                 _runAuthenticatedBootFollowOn({ reloadYouScreen: true });
             }
@@ -16122,13 +16144,16 @@ async function checkOnboarding() {
                 obFlow.style.display = 'flex';
                 switchScreen('entry');
             }
+            if (typeof _setAuthBootClass === 'function') _setAuthBootClass('anon');
         } else {
+            if (typeof _setAuthBootClass === 'function') _setAuthBootClass('ok');
             if (attempt && typeof _settleBootAuthAttempt === 'function') {
                 _settleBootAuthAttempt(attempt, { status: 'unresolved', attemptId: onbAttemptId, reason: 'transient_error' });
             }
         }
     } catch(e) {
         console.error('Auth check failed', e);
+        if (typeof _setAuthBootClass === 'function') _setAuthBootClass('ok');
         if (attempt && typeof _isBootAuthAttemptCurrent === 'function' && _isBootAuthAttemptCurrent(attempt) && typeof _settleBootAuthAttempt === 'function') {
             _settleBootAuthAttempt(attempt, { status: 'unresolved', attemptId: onbAttemptId, reason: 'exception' });
         }
@@ -16193,6 +16218,7 @@ window.submitUserLogin = async function() {
 
             var obFlow = document.getElementById('onboardingFlow');
             if (obFlow) obFlow.style.display = 'none';
+            if (typeof _setAuthBootClass === 'function') _setAuthBootClass('ok');
 
             switchScreenView('feed');
             if (typeof _prepareFeedTabForAuthTransition === 'function') {
@@ -16375,6 +16401,7 @@ window.submitResetPassword = async function() {
 
         var obFlow = document.getElementById('onboardingFlow');
         if (obFlow) obFlow.style.display = 'none';
+        if (typeof _setAuthBootClass === 'function') _setAuthBootClass('ok');
 
         switchScreenView('feed');
         if (typeof _prepareFeedTabForAuthTransition === 'function') {
