@@ -2,8 +2,8 @@
 """Policy 4 corrective Phase 4 deterministic lock-order race tests.
 
 Covers account deletion versus Community Room moderation/send/upload/delete,
-community join, sole-owner deletion guard, and acceptance versus admin
-suspension/role removal. Real route handlers run against disposable SQLite or
+community join, owner deletion preserving communities, and acceptance versus
+admin suspension/role removal. Real route handlers run against disposable SQLite or
 PostgreSQL 16 (set KANDID_AUDIT_PG_DSN). On PostgreSQL the barrier waits for
 the competing backend to block on a real database lock before releasing the
 first transaction.
@@ -532,8 +532,8 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 first_thread.join(timeout=30)
         return self._result(first_out), second_result
 
-    # --- 6. Sole-owner deletion guard race versus join --------------------
-    def test_06_sole_owner_deletion_guard_race_both_orders(self):
+    # --- 6. Owner deletion preserves community versus join ----------------
+    def test_06_owner_deletion_preserves_community_race_both_orders(self):
         for iteration in range(REPEATS):
             with self.subTest(iteration=iteration, order="join_first"):
                 suffix = f"solejoin_join_first_{iteration}_{secrets.token_hex(2)}"
@@ -548,24 +548,31 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 def delete_call(self=self, tok=owner_tok):
                     return self._delete_account(tok)
 
-                join_result, del_result = self._run_paused_first_call(
+                # Join holds the community lock. Deletion waits for that lock,
+                # then succeeds and clears the ownership references.
+                join_result, del_result = self._run_ordered_race(
                     join_call,
                     "_lock_community_rows",
                     delete_call,
                 )
                 self._assert_no_500(join_result, del_result)
                 self.assertEqual(join_result[0], 200, join_result)
-                self.assertEqual(del_result[0], 400, del_result)
-                self.assertEqual(del_result[1].get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
+                self.assertEqual(del_result[0], 200, del_result)
+                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(0,)])
                 self.assertEqual(
-                    self._all("SELECT creator_id FROM communities WHERE id = ?", (cid,)),
-                    [(owner,)],
+                    self._all(
+                        "SELECT creator_id, creator_handle, status, members_count FROM communities WHERE id = ?",
+                        (cid,),
+                    ),
+                    [(None, "", "active", 1)],
                 )
                 self.assertTrue(self._is_member(cid, joiner))
                 self.assertEqual(
-                    self._all("SELECT members_count FROM communities WHERE id = ?", (cid,)),
-                    [(2,)],
+                    self._all(
+                        "SELECT role FROM community_members WHERE community_id = ? AND user_id = ?",
+                        (cid, joiner),
+                    ),
+                    [("member",)],
                 )
 
             with self.subTest(iteration=iteration, order="deletion_first"):
@@ -577,21 +584,26 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
 
                 del_result = self._delete_account(owner_tok)
                 self._assert_no_500(del_result)
-                self.assertEqual(del_result[0], 400, del_result)
-                self.assertEqual(del_result[1].get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
+                self.assertEqual(del_result[0], 200, del_result)
+                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(0,)])
+                self.assertEqual(
+                    self._all(
+                        "SELECT creator_id, creator_handle, status, members_count FROM communities WHERE id = ?",
+                        (cid,),
+                    ),
+                    [(None, "", "active", 0)],
+                )
 
                 join_result = self._req("/api/community/join", "POST", joiner_tok, {"community_id": cid})
                 self._assert_no_500(join_result)
                 self.assertEqual(join_result[0], 200, join_result)
                 self.assertTrue(self._is_member(cid, joiner))
                 self.assertEqual(
-                    self._all("SELECT creator_id FROM communities WHERE id = ?", (cid,)),
-                    [(owner,)],
-                )
-                self.assertEqual(
-                    self._all("SELECT members_count FROM communities WHERE id = ?", (cid,)),
-                    [(2,)],
+                    self._all(
+                        "SELECT creator_id, creator_handle, status, members_count FROM communities WHERE id = ?",
+                        (cid,),
+                    ),
+                    [(None, "", "active", 1)],
                 )
 
     # --- 7/8. Acceptance versus admin suspension / role removal -----------
@@ -772,55 +784,58 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 self._acceptance_vs_admin_order("role", True, iteration)
                 self._acceptance_vs_admin_order("role", False, iteration)
 
-    # --- 9. Approved sole-owner deletion policy matrix --------------------
-    def test_09_sole_owner_deletion_policy_matrix(self):
-        # Sole owner with zero other active members: deletion must be rejected.
+    # --- 9. Account deletion ownership cleanup policy matrix --------------
+    def test_09_owner_deletion_policy_matrix(self):
+        # Sole owner with zero other active members: deletion succeeds, the
+        # community stays active and ownerless.
         owner, owner_tok = self._user(f"pol_zero_{secrets.token_hex(2)}")
         cid = self._community(f"Policy Zero {secrets.token_hex(2)}", owner, visibility="public")
         self._member(cid, owner, role="owner")
         status, body = self._delete_account(owner_tok)
-        self.assertEqual(status, 400, body)
-        self.assertEqual(body.get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-        self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
-        self.assertEqual(self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid,)), [(owner, "active")])
-        self.assertTrue(self._is_member(cid, owner))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(0,)])
         self.assertEqual(
-            self._all(
-                "SELECT COUNT(*) FROM communities c WHERE c.id = ? AND c.status != 'closed' "
-                "AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.creator_id)",
-                (cid,),
-            ),
-            [(0,)],
+            self._all("SELECT creator_id, creator_handle, status, members_count FROM communities WHERE id = ?", (cid,)),
+            [(None, "", "active", 0)],
         )
+        self.assertEqual(self._all("SELECT COUNT(*) FROM community_members WHERE community_id = ?", (cid,)), [(0,)])
+        self.assertEqual(self._all("SELECT COUNT(*) FROM communities WHERE creator_id = ?", (owner,)), [(0,)])
 
-        # Owner with one other active member: deletion must be rejected.
+        # Owner with one other ordinary member: the member remains unchanged and
+        # is not promoted to owner.
         owner_one, owner_one_tok = self._user(f"pol_one_{secrets.token_hex(2)}")
         other_one, _ = self._user(f"pol_one_other_{secrets.token_hex(2)}")
         cid_one = self._community(f"Policy One {secrets.token_hex(2)}", owner_one, visibility="public")
         self._member(cid_one, owner_one, role="owner")
         self._member(cid_one, other_one, role="member")
+        self._exec("UPDATE communities SET members_count = 2 WHERE id = ?", (cid_one,))
         status, body = self._delete_account(owner_one_tok)
-        self.assertEqual(status, 400, body)
-        self.assertEqual(body.get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-        self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner_one,)), [(1,)])
-        self.assertEqual(self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid_one,)), [(owner_one, "active")])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner_one,)), [(0,)])
+        self.assertEqual(
+            self._all("SELECT creator_id, creator_handle, status, members_count FROM communities WHERE id = ?", (cid_one,)),
+            [(None, "", "active", 1)],
+        )
+        self.assertEqual(
+            self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid_one, other_one)),
+            [("member", "active")],
+        )
 
-        # Owner of multiple sole-owned active communities: deletion must be rejected.
+        # Owner of multiple active communities: every ownership reference clears.
         owner_multi, owner_multi_tok = self._user(f"pol_multi_{secrets.token_hex(2)}")
         cid_multi_a = self._community(f"Policy Multi A {secrets.token_hex(2)}", owner_multi, visibility="public")
         cid_multi_b = self._community(f"Policy Multi B {secrets.token_hex(2)}", owner_multi, visibility="public")
         self._member(cid_multi_a, owner_multi, role="owner")
         self._member(cid_multi_b, owner_multi, role="owner")
         status, body = self._delete_account(owner_multi_tok)
-        self.assertEqual(status, 400, body)
-        self.assertEqual(body.get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-        self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner_multi,)), [(1,)])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner_multi,)), [(0,)])
         self.assertEqual(
-            self._all("SELECT id, creator_id, status FROM communities WHERE id IN (?, ?) ORDER BY id", (cid_multi_a, cid_multi_b)),
-            sorted([(cid_multi_a, owner_multi, "active"), (cid_multi_b, owner_multi, "active")]),
+            self._all("SELECT id, creator_id, creator_handle, status FROM communities WHERE id IN (?, ?) ORDER BY id", (cid_multi_a, cid_multi_b)),
+            sorted([(cid_multi_a, None, "", "active"), (cid_multi_b, None, "", "active")]),
         )
 
-        # Closed-only communities must not block deletion.
+        # Closed/archived communities are cleared too and keep their status.
         owner_closed, owner_closed_tok = self._user(f"pol_closed_{secrets.token_hex(2)}")
         cid_closed = self._community(f"Policy Closed {secrets.token_hex(2)}", owner_closed, visibility="public")
         self._member(cid_closed, owner_closed, role="owner")
@@ -828,9 +843,12 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
         status, body = self._delete_account(owner_closed_tok)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner_closed,)), [(0,)])
-        self.assertEqual(self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid_closed,)), [(owner_closed, "closed")])
+        self.assertEqual(
+            self._all("SELECT creator_id, creator_handle, status, moderation_status FROM communities WHERE id = ?", (cid_closed,)),
+            [(None, "", "closed", "archived")],
+        )
 
-        # Transfer ownership, then delete: allowed when no other active owned community remains.
+        # Transfer ownership, then delete: the new owner keeps ownership.
         owner_transfer, owner_transfer_tok = self._user(f"pol_transfer_{secrets.token_hex(2)}")
         new_owner, _ = self._user(f"pol_transfer_new_{secrets.token_hex(2)}")
         cid_transfer = self._community(f"Policy Transfer {secrets.token_hex(2)}", owner_transfer, visibility="public")
@@ -844,18 +862,19 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
         status, body = self._delete_account(owner_transfer_tok)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner_transfer,)), [(0,)])
-        self.assertEqual(self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid_transfer,)), [(new_owner, "active")])
+        self.assertEqual(self._all("SELECT creator_id, creator_handle, status FROM communities WHERE id = ?", (cid_transfer,)), [(new_owner, new_owner, "active")])
         self.assertEqual(
             self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid_transfer, new_owner)),
             [("owner", "active")],
         )
 
-        # Close community, then delete: allowed when no other active owned community remains.
+        # Close community, then delete: status stays closed/archived and ownership clears.
         owner_close, owner_close_tok = self._user(f"pol_close_{secrets.token_hex(2)}")
         other_close, _ = self._user(f"pol_close_other_{secrets.token_hex(2)}")
         cid_close = self._community(f"Policy Close {secrets.token_hex(2)}", owner_close, visibility="public")
         self._member(cid_close, owner_close, role="owner")
         self._member(cid_close, other_close, role="member")
+        self._exec("UPDATE communities SET members_count = 2 WHERE id = ?", (cid_close,))
         status, body = self._req(
             "/api/community/close", "POST", owner_close_tok,
             {"community_id": cid_close, "confirmation": "CLOSE"},
@@ -864,14 +883,13 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
         status, body = self._delete_account(owner_close_tok)
         self.assertEqual(status, 200, body)
         self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner_close,)), [(0,)])
-        self.assertEqual(self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid_close,)), [(owner_close, "closed")])
         self.assertEqual(
-            self._all(
-                "SELECT COUNT(*) FROM communities c WHERE c.id = ? AND c.status != 'closed' "
-                "AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.creator_id)",
-                (cid_close,),
-            ),
-            [(0,)],
+            self._all("SELECT creator_id, creator_handle, status, moderation_status, members_count FROM communities WHERE id = ?", (cid_close,)),
+            [(None, "", "closed", "archived", 1)],
+        )
+        self.assertEqual(
+            self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid_close, other_close)),
+            [("member", "active")],
         )
 
     # --- 10. Concurrent close versus deletion both orders -----------------
@@ -892,16 +910,18 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 def delete_call(self=self, tok=owner_tok):
                     return self._delete_account(tok)
 
-                # Close holds its community lock and is uncommitted. Deletion must
-                # reject early while the community is still active.
-                close_result, del_result = self._run_paused_first_call(
+                # Close holds its community lock. Deletion waits for it, then
+                # succeeds, clears ownership, and preserves the closed status.
+                close_result, del_result = self._run_ordered_race(
                     close_call, "_lock_community_rows", delete_call)
                 self._assert_no_500(close_result, del_result)
                 self.assertEqual(close_result[0], 200, close_result)
-                self.assertEqual(del_result[0], 400, del_result)
-                self.assertEqual(del_result[1].get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
-                self.assertEqual(self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid,)), [(owner, "closed")])
+                self.assertEqual(del_result[0], 200, del_result)
+                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(0,)])
+                self.assertEqual(
+                    self._all("SELECT creator_id, creator_handle, status, moderation_status FROM communities WHERE id = ?", (cid,)),
+                    [(None, "", "closed", "archived")],
+                )
 
             with self.subTest(iteration=iteration, order="deletion_first"):
                 suffix = f"closedel_del_first_{iteration}_{secrets.token_hex(2)}"
@@ -911,18 +931,25 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
 
                 del_result = self._delete_account(owner_tok)
                 self._assert_no_500(del_result)
-                self.assertEqual(del_result[0], 400, del_result)
-                self.assertEqual(del_result[1].get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
+                self.assertEqual(del_result[0], 200, del_result)
+                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(0,)])
+                self.assertEqual(
+                    self._all("SELECT creator_id, creator_handle, status FROM communities WHERE id = ?", (cid,)),
+                    [(None, "", "active")],
+                )
 
+                # The deleted owner's session is gone, so a later close request
+                # cannot authenticate and cannot change the community status.
                 close_result = self._req(
                     "/api/community/close", "POST", owner_tok,
                     {"community_id": cid, "confirmation": "CLOSE"},
                 )
                 self._assert_no_500(close_result)
-                self.assertEqual(close_result[0], 200, close_result)
-                self.assertEqual(self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid,)), [(owner, "closed")])
-                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
+                self.assertEqual(close_result[0], 401, close_result)
+                self.assertEqual(
+                    self._all("SELECT creator_id, creator_handle, status FROM communities WHERE id = ?", (cid,)),
+                    [(None, "", "active")],
+                )
 
     # --- 11. Concurrent transfer versus deletion both orders -------------
     def test_11_concurrent_transfer_versus_deletion_both_orders(self):
@@ -934,6 +961,7 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 cid = self._community(f"P4 {suffix}", owner, visibility="public")
                 self._member(cid, owner, role="owner")
                 self._member(cid, target, role="member")
+                self._exec("UPDATE communities SET members_count = 2 WHERE id = ?", (cid,))
 
                 def transfer_call():
                     return self._req(
@@ -944,16 +972,15 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 def delete_owner_call(self=self, tok=owner_tok):
                     return self._delete_account(tok)
 
-                # Transfer lock is held but uncommitted. Deletion by the old owner
-                # must reject while the transfer is not visible yet.
-                transfer_result, del_result = self._run_paused_first_call(
+                # Transfer holds the user and community locks. Deletion by the
+                # old owner waits, then succeeds without touching the new owner.
+                transfer_result, del_result = self._run_ordered_race(
                     transfer_call, "_lock_community_rows", delete_owner_call)
                 self._assert_no_500(transfer_result, del_result)
                 self.assertEqual(transfer_result[0], 200, transfer_result)
-                self.assertEqual(del_result[0], 400, del_result)
-                self.assertEqual(del_result[1].get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
-                self.assertEqual(self._all("SELECT creator_id FROM communities WHERE id = ?", (cid,)), [(target,)])
+                self.assertEqual(del_result[0], 200, del_result)
+                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(0,)])
+                self.assertEqual(self._all("SELECT creator_id, creator_handle, status FROM communities WHERE id = ?", (cid,)), [(target, target, "active")])
                 self.assertEqual(self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid, target)), [("owner", "active")])
 
             with self.subTest(iteration=iteration, order="owner_deletion_first"):
@@ -966,18 +993,22 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
 
                 del_result = self._delete_account(owner_tok)
                 self._assert_no_500(del_result)
-                self.assertEqual(del_result[0], 400, del_result)
-                self.assertEqual(del_result[1].get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
+                self.assertEqual(del_result[0], 200, del_result)
+                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(0,)])
+                self.assertEqual(
+                    self._all("SELECT creator_id, creator_handle, status FROM communities WHERE id = ?", (cid,)),
+                    [(None, "", "active")],
+                )
 
+                # The deleted owner's session is gone, so a later transfer fails.
                 transfer_result = self._req(
                     "/api/community/transfer-ownership", "POST", owner_tok,
                     {"community_id": cid, "new_owner_user_id": target, "confirmation": "TRANSFER"},
                 )
                 self._assert_no_500(transfer_result)
-                self.assertEqual(transfer_result[0], 200, transfer_result)
-                self.assertEqual(self._all("SELECT creator_id FROM communities WHERE id = ?", (cid,)), [(target,)])
-                self.assertEqual(self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid, target)), [("owner", "active")])
+                self.assertEqual(transfer_result[0], 401, transfer_result)
+                self.assertEqual(self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid,)), [(None, "active")])
+                self.assertEqual(self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid, target)), [("member", "active")])
 
             with self.subTest(iteration=iteration, order="target_transfer_first"):
                 suffix = f"transfer_target_first_{iteration}_{secrets.token_hex(2)}"
@@ -986,6 +1017,7 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 cid = self._community(f"P4 {suffix}", owner, visibility="public")
                 self._member(cid, owner, role="owner")
                 self._member(cid, target, role="member")
+                self._exec("UPDATE communities SET members_count = 2 WHERE id = ?", (cid,))
 
                 def transfer_call():
                     return self._req(
@@ -996,17 +1028,22 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 def delete_target_call():
                     return self._delete_account(target_tok)
 
-                # Transfer holds the community lock; target deletion waits on that
-                # real PostgreSQL lock, then sees the new ownership at recheck.
+                # Transfer holds the target user lock and community lock. Target
+                # deletion waits, then succeeds and clears the ownership it just
+                # received, leaving the community active and ownerless.
                 transfer_result, del_result = self._run_ordered_race(
                     transfer_call, "_lock_community_rows", delete_target_call)
                 self._assert_no_500(transfer_result, del_result)
                 self.assertEqual(transfer_result[0], 200, transfer_result)
-                self.assertEqual(del_result[0], 400, del_result)
-                self.assertEqual(del_result[1].get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (target,)), [(1,)])
-                self.assertEqual(self._all("SELECT creator_id FROM communities WHERE id = ?", (cid,)), [(target,)])
-                self.assertEqual(self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid, target)), [("owner", "active")])
+                self.assertEqual(del_result[0], 200, del_result)
+                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (target,)), [(0,)])
+                self.assertEqual(self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(1,)])
+                self.assertEqual(
+                    self._all("SELECT creator_id, creator_handle, status FROM communities WHERE id = ?", (cid,)),
+                    [(None, "", "active")],
+                )
+                self.assertEqual(self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid, target)), [])
+                self.assertEqual(self._all("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (cid, owner)), [("moderator", "active")])
 
             with self.subTest(iteration=iteration, order="target_deletion_first"):
                 suffix = f"transfer_target_del_first_{iteration}_{secrets.token_hex(2)}"
@@ -1025,8 +1062,8 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
                 def delete_target_call():
                     return self._delete_account(target_tok)
 
-                # Deletion holds the community lock; transfer waits on that real
-                # PostgreSQL lock, then rejects because the target user is gone.
+                # Deletion holds the target user and community locks; transfer
+                # waits and then rejects because the target user is gone.
                 del_result, transfer_result = self._run_ordered_race(
                     delete_target_call, "_lock_community_rows", transfer_call)
                 self._assert_no_500(del_result, transfer_result)
@@ -1112,17 +1149,20 @@ class Policy4CorrectiveP4Tests(_Policy4P4Harness, unittest.TestCase):
             [(1,)],
         )
 
-    def test_13_creator_guard_rejects_empty_and_invalid_creator_ids(self):
+    def test_13_creator_guard_accepts_ownerless_and_rejects_dangling_creator_ids(self):
         owner, _ = self._user(f"creator_guard_{secrets.token_hex(2)}")
         conn = server.get_db()
         cursor = conn.cursor()
         try:
             self.assertTrue(server._community_creator_exists(cursor, {"creator_id": owner}))
-            self.assertFalse(server._community_creator_exists(cursor, None))
-            self.assertFalse(server._community_creator_exists(cursor, {}))
-            self.assertFalse(server._community_creator_exists(cursor, {"creator_id": ""}))
-            self.assertFalse(server._community_creator_exists(cursor, {"creator_id": "   "}))
-            self.assertFalse(server._community_creator_exists(cursor, {"creator_id": None}))
+            # Ownerless communities (creator_id NULL/empty) are valid after
+            # account deletion and keep working for remaining members/admins.
+            self.assertTrue(server._community_creator_exists(cursor, None))
+            self.assertTrue(server._community_creator_exists(cursor, {}))
+            self.assertTrue(server._community_creator_exists(cursor, {"creator_id": ""}))
+            self.assertTrue(server._community_creator_exists(cursor, {"creator_id": "   "}))
+            self.assertTrue(server._community_creator_exists(cursor, {"creator_id": None}))
+            # A non-empty reference to a missing user is still rejected.
             self.assertFalse(server._community_creator_exists(cursor, {"creator_id": "missing_" + secrets.token_hex(4)}))
             self.assertFalse(server._community_creator_exists(cursor, {"creator_id": 123456789}))
         finally:

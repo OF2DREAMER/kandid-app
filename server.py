@@ -1096,10 +1096,14 @@ def _invite_inviter_is_eligible(cursor, community_ref, inviter_user_id):
 
 
 def _community_creator_exists(cursor, community):
-    """Return False when creator data is missing/invalid or the creator user is gone."""
+    """Return False only when a non-empty creator reference points to a missing user.
+
+    A community without an owner (creator_id NULL/empty) is valid after account
+    deletion and keeps its remaining admins, moderators, and members working.
+    """
     creator_id = str((community or {}).get("creator_id") or "").strip()
     if not creator_id:
-        return False
+        return True
     cursor.execute("SELECT 1 FROM users WHERE id = ? LIMIT 1", (creator_id,))
     return bool(cursor.fetchone())
 
@@ -19003,13 +19007,18 @@ class KandidHandler(SimpleHTTPRequestHandler):
             
             conn = get_db()
             cursor = conn.cursor()
+            _begin_write_transaction(conn)
 
-            # Phase 18: Server-authoritative Community Creation Eligibility Check
-            cursor.execute("SELECT is_creator, role FROM users WHERE id = ?", (user["id"],))
-            u_row = cursor.fetchone()
-            is_eligible = bool(u_row and (u_row["is_creator"] == 1 or (u_row["role"] or "").lower() in ("creator", "admin", "founder")))
+            # Serialize creation with account deletion: lock the creator user row
+            # first in the documented users -> communities lock order before the
+            # eligibility check or any insert.
+            u_row = _lock_user_row(conn, cursor, user["id"])
+            if not u_row:
+                _rollback_and_close(conn)
+                return self.send_json(401, {"error": "Authentication required", "success": False})
+            is_eligible = bool(u_row.get("is_creator") == 1 or (u_row.get("role") or "").lower() in ("creator", "admin", "founder"))
             if not is_eligible:
-                conn.close()
+                _rollback_and_close(conn)
                 return self.send_json(403, {
                     "success": False,
                     "error": "CREATOR_REQUIRED",
@@ -19027,12 +19036,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
             rules_stored = _serialize_community_rules_storage(body.get("rules")) if "rules" in body else ""
 
             if len(name) < 3:
-                conn.close()
+                _rollback_and_close(conn)
                 return self.send_json(400, {"error": "Community name must be at least 3 characters."})
             
             banned_words = ["test1234", "spam", "fake"]
             if any(bw in name.lower() for bw in banned_words):
-                conn.close()
+                _rollback_and_close(conn)
                 return self.send_json(400, {"error": "Please provide a valid authentic community name."})
 
             icon_map = {
@@ -19052,11 +19061,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.execute("""
                     INSERT INTO communities (id, name, type, description, city, location_context, creator_id, creator_handle, icon, visibility, members_count, status, rules, room_enabled, room_quiet_mode, room_pinned_notice)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?, 0, '')
-                """, (comm_id, name, comm_type, desc, city, city, user["id"], user.get("handle", "user"), icon, visibility, rules_stored, room_enabled))
+                """, (comm_id, name, comm_type, desc, city, city, user["id"], u_row.get("handle") or user.get("handle", "user"), icon, visibility, rules_stored, room_enabled))
                 
                 conn.execute("INSERT OR IGNORE INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'owner', 'active')", (comm_id, user["id"]))
+                award_xp(conn, user["id"], 50, "Created a community", commit=False)
                 conn.commit()
-                award_xp(conn, user["id"], 50, "Created a community")
                 
                 new_comm = {
                     "id": comm_id,
@@ -19065,7 +19074,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "description": desc,
                     "city": city,
                     "visibility": visibility,
-                    "creator_handle": user.get("handle", "user"),
+                    "creator_handle": u_row.get("handle") or user.get("handle", "user"),
                     "icon": icon,
                     "members_count": 1,
                     "rules": _get_community_room_guidelines({"rules": rules_stored}),
@@ -19078,7 +19087,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.close()
                 return self.send_json(201, {"success": True, "community": new_comm})
             except Exception as e:
-                conn.close()
+                _rollback_and_close(conn)
                 return self.send_json(400, {"error": f"Community '{name}' already exists or could not be created."})
 
         if path == "/api/community/memories/publish":
@@ -20697,45 +20706,62 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             comm_row = resolve_community_canonical(cursor, comm_id)
             if not comm_row:
-                conn.rollback()
-                conn.close()
+                _rollback_and_close(conn)
                 return self.send_json(404, {"error": "Community not found", "success": False})
 
             actual_cid = comm_row["id"]
-            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
-            comm = locked_comms.get(actual_cid) or dict(comm_row)
 
-            caller_role = get_user_community_role(actual_cid, user["id"], cursor)
-            if caller_role not in ("owner", "creator") and comm.get("creator_id") != user["id"] and user.get("role") != "admin":
-                conn.close()
-                return self.send_json(403, {"error": "Forbidden: Only the community owner can transfer ownership.", "code": "OWNER_REQUIRED", "success": False})
-
-            # Target user eligibility checks (accept user id or @handle)
+            # Acquire user row locks in sorted order before the community lock
+            # (users -> communities). This fences concurrent account deletion of
+            # either the caller or the transfer target.
             clean_target_handle = new_owner_id.lstrip("@")
             cursor.execute(
                 "SELECT id, handle, account_status, role FROM users WHERE id = ? OR LOWER(handle) = LOWER(?) LIMIT 1",
                 (new_owner_id, clean_target_handle),
             )
-            target_u = cursor.fetchone()
-            if not target_u or target_u["account_status"] != "active" or target_u["role"] == "banned":
-                conn.close()
+            target_lookup = cursor.fetchone()
+            lock_user_ids = [user["id"]]
+            if target_lookup:
+                lock_user_ids.append(target_lookup["id"])
+            locked_users = _lock_user_rows(conn, cursor, lock_user_ids)
+            locked_caller = locked_users.get(str(user["id"]).strip())
+            if not locked_caller:
+                _rollback_and_close(conn)
+                return self.send_json(401, {"error": "Authentication required", "success": False})
+            target_u = locked_users.get(str(target_lookup["id"]).strip()) if target_lookup else None
+
+            locked_comms = _lock_community_rows(conn, cursor, [actual_cid])
+            comm = locked_comms.get(actual_cid)
+            if not comm:
+                _rollback_and_close(conn)
+                return self.send_json(404, {"error": "Community not found", "success": False})
+            actual_cid = comm["id"]
+
+            caller_role = get_user_community_role(actual_cid, user["id"], cursor)
+            if caller_role not in ("owner", "creator") and comm.get("creator_id") != user["id"] and (locked_caller.get("role") or "") != "admin":
+                _rollback_and_close(conn)
+                return self.send_json(403, {"error": "Forbidden: Only the community owner can transfer ownership.", "code": "OWNER_REQUIRED", "success": False})
+
+            # Target user eligibility checks (accept user id or @handle)
+            if not target_u or target_u.get("account_status") != "active" or target_u.get("role") == "banned":
+                _rollback_and_close(conn)
                 return self.send_json(400, {"error": "Target user does not exist or has an inactive/banned account.", "code": "TARGET_USER_INELIGIBLE", "success": False})
 
             resolved_new_owner_id = target_u["id"]
             if resolved_new_owner_id == user["id"]:
-                conn.close()
+                _rollback_and_close(conn)
                 return self.send_json(400, {"error": "You are already the owner of this community.", "code": "CANNOT_TRANSFER_TO_SELF", "success": False})
 
             # Target user must be an active member of this community
             cursor.execute("SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?", (actual_cid, resolved_new_owner_id))
             target_mem = cursor.fetchone()
             if not target_mem or target_mem["status"] != "active":
-                conn.close()
+                _rollback_and_close(conn)
                 return self.send_json(400, {"error": "Target user must be an active member of this community before receiving ownership.", "code": "TARGET_NOT_ACTIVE_MEMBER", "success": False})
 
             # Target user must not be suspended in this community
             if is_user_community_suspended(cursor, actual_cid, resolved_new_owner_id):
-                conn.close()
+                _rollback_and_close(conn)
                 return self.send_json(400, {"error": "Target user is currently suspended in this community.", "code": "TARGET_USER_SUSPENDED", "success": False})
 
             # Transfer ownership
@@ -24623,25 +24649,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn = get_db()
             cursor = conn.cursor()
 
-            # Ownership Continuity Check: Cannot delete account while the caller owns
-            # any active community, even when no other active member exists.
-            cursor.execute("""
-                SELECT id, name FROM communities
-                WHERE creator_id = ? AND (status IS NULL OR status != 'closed')
-                ORDER BY id
-            """, (user_id,))
-            owned_active_comms = cursor.fetchall()
-            if owned_active_comms:
-                oc = owned_active_comms[0]
-                conn.close()
-                return self.send_json(400, {
-                    "success": False,
-                    "error": f"Cannot delete account while you own active community '{oc['name']}'. Please transfer ownership or close the community first.",
-                    "code": "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES",
-                    "community_id": oc["id"],
-                    "community_name": oc["name"]
-                })
-
             try:
                 is_pg = _is_postgres_connection(conn)
                 tx_committed = False
@@ -24761,10 +24768,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                             cursor = conn.cursor()
                             continue
 
-                    # Acquire the user row and affected community rows in the core
-                    # lock order (advisories -> user -> communities) before any
-                    # mutation. This fences invite creation, admin eligibility
-                    # changes, and membership writes from deadlocking deletion.
+                    # Acquire the user row and all affected community rows in the
+                    # core lock order (advisories -> user -> communities) before any
+                    # mutation. Lock every owned community, including closed and
+                    # archived ones, to fence creation, ownership transfer, closure,
+                    # invite creation, admin eligibility changes, and membership writes.
                     if not _lock_user_row(conn, cursor, user_id):
                         conn.rollback()
                         conn.close()
@@ -24775,33 +24783,23 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     )
                     membership_comm_ids = sorted({str(r[0]) for r in cursor.fetchall() if r[0]})
                     cursor.execute(
-                        "SELECT id FROM communities WHERE creator_id = ? AND (status IS NULL OR status != 'closed')",
+                        "SELECT id FROM communities WHERE creator_id = ? ORDER BY id",
                         (user_id,),
                     )
-                    owned_active_ids = sorted({str(r[0]) for r in cursor.fetchall() if r[0]})
-                    all_guard_comm_ids = sorted(set(membership_comm_ids) | set(owned_active_ids))
-                    if all_guard_comm_ids:
-                        _lock_community_rows(conn, cursor, all_guard_comm_ids)
+                    owned_comm_ids = sorted({str(r[0]) for r in cursor.fetchall() if r[0]})
+                    affected_comm_ids = sorted(set(membership_comm_ids) | set(owned_comm_ids))
+                    if affected_comm_ids:
+                        _lock_community_rows(conn, cursor, affected_comm_ids)
 
-                    # Revalidate the ownership guard while holding the user row
-                    # and every owned active community row. Any active community
-                    # owned here blocks deletion, regardless of member count.
-                    cursor.execute(
-                        "SELECT id, name FROM communities WHERE creator_id = ? AND (status IS NULL OR status != 'closed') ORDER BY id",
-                        (user_id,),
-                    )
-                    owned_active_locked = cursor.fetchall()
-                    if owned_active_locked:
-                        oc = owned_active_locked[0]
-                        conn.rollback()
-                        conn.close()
-                        return self.send_json(400, {
-                            "success": False,
-                            "error": f"Cannot delete account while you own active community '{oc['name']}'. Please transfer ownership or close the community first.",
-                            "code": "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES",
-                            "community_id": oc["id"],
-                            "community_name": oc["name"]
-                        })
+                    # Clear ownership references for every community owned by the
+                    # deleted account in the same transaction, including closed or
+                    # archived communities. Roles and community status are preserved
+                    # and no member is promoted.
+                    if owned_comm_ids:
+                        cursor.execute(
+                            "UPDATE communities SET creator_id = NULL, creator_handle = '' WHERE creator_id = ?",
+                            (user_id,),
+                        )
 
                     # 1. Invalidate all active sessions
                     cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
