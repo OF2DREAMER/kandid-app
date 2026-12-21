@@ -1481,7 +1481,7 @@ function switchScreenView(screenName) {
     var dotClass = "w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse";
 
     if (screenName === "settings") {
-      if (settingsHeader) settingsHeader.style.display = "block";
+      if (settingsHeader) settingsHeader.style.display = "flex";
       statusText = "SETTINGS";
     } else if (screenName === "empty-search") {
       if (headerEmptySearch) headerEmptySearch.style.display = "flex";
