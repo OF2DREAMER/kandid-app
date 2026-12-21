@@ -131,8 +131,10 @@ class YouProfileMarkupAndCssTests(unittest.TestCase):
         self.assertIn("h-[120px]", you_html)
         self.assertNotIn("Edit Cover", you_html)
 
-        # Profile header has only Edit Profile and Settings (no header Share button, no stats pills)
-        self.assertNotIn('aria-label="Share Profile"', you_html)
+        # Profile header has Share, Edit Profile, and Settings (no stats pills)
+        self.assertIn('id="youShareProfileBtn"', you_html)
+        self.assertIn('aria-label="Share Profile"', you_html)
+        self.assertIn('onclick="shareUserProfile()"', you_html)
         self.assertIn('aria-label="Edit Profile"', you_html)
         self.assertIn('id="youSettingsBtn"', you_html)
 
@@ -148,11 +150,16 @@ class YouProfileMarkupAndCssTests(unittest.TestCase):
         # Dock bottom clearance in YOUR WORLD
         self.assertIn('<section class="px-5 mt-6 pb-28" aria-labelledby="your-world-heading">', you_html)
 
-        # Settings contains Share Profile inside ACCOUNT & SECURITY
+        # Settings no longer duplicates Share Profile, fake toggles, or dev jargon
         settings_start = html.index('id="screen-settings"')
-        settings_html = html[settings_start:settings_start + 5000]
-        self.assertIn('id="settingsShareProfileBtn"', settings_html)
-        self.assertIn('onclick="shareUserProfile()"', settings_html)
+        settings_end = html.index('id="screen-empty-search"')
+        settings_html = html[settings_start:settings_end]
+        self.assertNotIn('id="settingsShareProfileBtn"', settings_html)
+        self.assertNotIn('PBKDF2 hashed', settings_html)
+        self.assertNotIn('V2 LOCKED', settings_html)
+        self.assertNotIn('toggleTrack_', settings_html)
+        self.assertIn('PRIVACY &amp; DATA', settings_html)
+        self.assertIn('onclick="downloadUserData()"', settings_html)
 
     def test_02_style_css_and_tailwind_coverage(self):
         css = _read("style.css")
