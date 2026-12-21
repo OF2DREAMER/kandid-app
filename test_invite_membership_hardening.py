@@ -726,52 +726,72 @@ class TestInviteMembershipHardening(unittest.TestCase):
         )
         self.assertEqual(status, 404, body)
 
-    def test_10_owner_deletion_guard_blocks_sole_owner_orphan(self):
+    def test_10_owner_deletion_preserves_community_without_owner(self):
+        # Deleting an owner must preserve the community, its members, roles, and
+        # status while clearing the ownership references.
         owner = self._user("owner")
         other = self._user("other")
         cid = self._community("Owner Delete", owner, visibility="public")
+        self._exec("UPDATE communities SET moderation_status = 'active' WHERE id = ?", (cid,))
         self._member(cid, owner, "owner")
-        self._member(cid, other, "member")
+        self._member(cid, other, "moderator")
+        self._exec("UPDATE communities SET members_count = 2 WHERE id = ?", (cid,))
 
         status, body = self._req(
             "/api/user/delete-account", "POST", "tok_" + owner,
             {"confirmation": "DELETE"},
         )
-        self.assertEqual(status, 400, body)
-        self.assertEqual(body.get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
-        self.assertTrue(
-            self._all("SELECT 1 FROM users WHERE id = ?", (owner,))
-        )
-
-        # With no other active member, deletion must still be rejected while the
-        # community is active. No silent transfer or closure is allowed.
-        self._exec(
-            "DELETE FROM community_members WHERE community_id = ? AND user_id = ?",
-            (cid, other),
-        )
-        status, body = self._req(
-            "/api/user/delete-account", "POST", "tok_" + owner,
-            {"confirmation": "DELETE"},
-        )
-        self.assertEqual(status, 400, body)
-        self.assertEqual(body.get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
+        self.assertEqual(status, 200, body)
         self.assertEqual(
-            self._all("SELECT creator_id, status FROM communities WHERE id = ?", (cid,)),
-            [(owner, "active")],
+            self._all("SELECT COUNT(*) FROM users WHERE id = ?", (owner,)), [(0,)]
+        )
+        self.assertEqual(
+            self._all(
+                "SELECT creator_id, creator_handle, status, moderation_status, members_count "
+                "FROM communities WHERE id = ?",
+                (cid,),
+            ),
+            [(None, "", "active", "active", 1)],
         )
         self.assertEqual(
             self._all(
                 "SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?",
-                (cid, owner),
+                (cid, other),
             ),
-            [("owner", "active")],
+            [("moderator", "active")],
         )
-        self.assertTrue(self._all("SELECT 1 FROM users WHERE id = ?", (owner,)))
         self.assertEqual(
             self._all(
-                "SELECT COUNT(*) FROM communities c WHERE c.id = ? AND c.status != 'closed' "
-                "AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.creator_id)",
+                "SELECT COUNT(*) FROM community_members WHERE community_id = ?",
                 (cid,),
+            ),
+            [(1,)],
+        )
+
+        # A sole owner with no other members can also delete. The community
+        # remains active with no owner and no member is promoted.
+        sole_owner = self._user("sole_owner")
+        sole_cid = self._community("Sole Owner Delete", sole_owner, visibility="public")
+        self._member(sole_cid, sole_owner, "owner")
+        status, body = self._req(
+            "/api/user/delete-account", "POST", "tok_" + sole_owner,
+            {"confirmation": "DELETE"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual(
+            self._all("SELECT COUNT(*) FROM users WHERE id = ?", (sole_owner,)), [(0,)]
+        )
+        self.assertEqual(
+            self._all(
+                "SELECT creator_id, creator_handle, status, members_count FROM communities WHERE id = ?",
+                (sole_cid,),
+            ),
+            [(None, "", "active", 0)],
+        )
+        self.assertEqual(
+            self._all(
+                "SELECT COUNT(*) FROM community_members WHERE community_id = ?",
+                (sole_cid,),
             ),
             [(0,)],
         )

@@ -23,7 +23,7 @@ Verifies:
 6. Ownership Continuity:
    - POST /api/community/transfer-ownership (eligibility checks: target active member, not suspended; confirmation 'TRANSFER').
    - POST /api/community/close (archival with confirmation 'CLOSE').
-   - POST /api/user/delete-account (safeguard preventing owner deletion when owning community with members).
+   - POST /api/user/delete-account (preserves owned communities and clears ownership references).
 """
 
 import os
@@ -772,16 +772,72 @@ class TestCommunityArchitectureGaps(unittest.TestCase):
         self.assertEqual(row[0], "closed")
         self.assertEqual(row[1], "archived")
 
-    def test_safe_account_deletion_blocks_if_active_owner(self):
-        # u_owner_gap owns active community comm_pub_gap which has other members
+    def test_account_deletion_preserves_owned_community(self):
+        # Self-contained fixtures so deleting the owner does not disturb the
+        # shared class-level community used by other tests.
+        conn = server.get_db()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "INSERT INTO users (id, email, handle, name, password_hash, salt, campus, role, email_verified, is_onboarded, account_status) VALUES (?, ?, ?, ?, 'h', 's', 'Campus Gap', 'student', 1, 1, 'active')",
+                ("u_owner_del_gap", "owner_del_gap@test.com", "owner_del_gap", "Owner Del Gap"),
+            )
+            cursor.execute(
+                "INSERT INTO users (id, email, handle, name, password_hash, salt, campus, role, email_verified, is_onboarded, account_status) VALUES (?, ?, ?, ?, 'h', 's', 'Campus Gap', 'student', 1, 1, 'active')",
+                ("u_admin_del_gap", "admin_del_gap@test.com", "admin_del_gap", "Admin Del Gap"),
+            )
+            cursor.execute(
+                "INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
+                ("s_owner_del_gap", "u_owner_del_gap", "tok_owner_del_gap", "2099-01-01T00:00:00Z"),
+            )
+            cursor.execute(
+                "INSERT INTO communities (id, name, type, description, city, creator_id, creator_handle, icon, visibility, members_count, status, moderation_status) VALUES (?, ?, 'Interest', 'Deleted owner community', 'City Gap', ?, ?, '🌟', 'public', 2, 'active', 'active')",
+                ("comm_owner_del_gap", "Owner Delete Gap", "u_owner_del_gap", "owner_del_gap"),
+            )
+            cursor.execute(
+                "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'owner', 'active')",
+                ("comm_owner_del_gap", "u_owner_del_gap"),
+            )
+            cursor.execute(
+                "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'admin', 'active')",
+                ("comm_owner_del_gap", "u_admin_del_gap"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
         status, data = self._req(
             "/api/user/delete-account",
             method="POST",
-            token=TOKEN_OWNER,
-            body={"confirmation": "DELETE"}
+            token="tok_owner_del_gap",
+            body={"confirmation": "DELETE"},
         )
-        self.assertEqual(status, 400)
-        self.assertEqual(data.get("code"), "CANNOT_DELETE_ACCOUNT_OWNS_COMMUNITIES")
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data.get("success"))
+
+        conn = server.get_db()
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT COUNT(*) FROM users WHERE id = 'u_owner_del_gap'")
+            self.assertEqual(cur.fetchone()[0], 0)
+            cur.execute(
+                "SELECT creator_id, creator_handle, status, moderation_status, members_count "
+                "FROM communities WHERE id = 'comm_owner_del_gap'"
+            )
+            row = cur.fetchone()
+            self.assertEqual(row[0], None)
+            self.assertEqual(row[1], "")
+            self.assertEqual(row[2], "active")
+            self.assertEqual(row[3], "active")
+            self.assertEqual(row[4], 1)
+            cur.execute(
+                "SELECT role, status FROM community_members WHERE community_id = 'comm_owner_del_gap' AND user_id = 'u_admin_del_gap'"
+            )
+            row = cur.fetchone()
+            self.assertEqual(row[0], "admin")
+            self.assertEqual(row[1], "active")
+        finally:
+            conn.close()
 
 
 TOKEN_INV_OWNER = "tok_inv_owner_sec"
