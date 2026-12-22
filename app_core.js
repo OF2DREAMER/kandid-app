@@ -1564,7 +1564,7 @@ function switchScreenView(screenName) {
   var composerShared = document.getElementById("chatComposerShared");
 
   if (unifiedDock) {
-    if (screenName === "collective-memory" || screenName === "live-pulse" || screenName === "chat-conversation" || screenName === "chat-shared" || screenName === "chat-privacy" || screenName === "community-room" || screenName === "community-room-info") {
+    if (screenName === "settings" || screenName === "collective-memory" || screenName === "live-pulse" || screenName === "chat-conversation" || screenName === "chat-shared" || screenName === "chat-privacy" || screenName === "community-room" || screenName === "community-room-info") {
       unifiedDock.style.display = "none";
     } else {
       unifiedDock.style.display = "flex";
@@ -17155,10 +17155,10 @@ async function loadSettingsScreen() {
       var isVerified = u.email_verified || (state.currentUser && state.currentUser.email_verified);
       if (isVerified) {
         emailVerEl.textContent = 'VERIFIED ✓';
-        emailVerEl.className = 'text-[9px] text-emerald-400 font-mono-tag font-bold';
+        emailVerEl.className = 'text-[9px] text-emerald-400 font-mono-tag font-bold bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/30 shrink-0 whitespace-nowrap';
       } else {
         emailVerEl.textContent = 'UNVERIFIED';
-        emailVerEl.className = 'text-[9px] text-zinc-500 font-mono-tag font-bold';
+        emailVerEl.className = 'text-[9px] text-zinc-400 font-mono-tag font-bold bg-zinc-800/80 px-1.5 py-0.5 rounded border border-zinc-700/80 shrink-0 whitespace-nowrap';
       }
     }
   }

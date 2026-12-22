@@ -148,11 +148,17 @@ class YouProfileMarkupAndCssTests(unittest.TestCase):
         # Dock bottom clearance in YOUR WORLD
         self.assertIn('<section class="px-5 mt-6 pb-28" aria-labelledby="your-world-heading">', you_html)
 
-        # Settings contains Share Profile inside ACCOUNT & SECURITY
+        # Settings keeps Share Profile inside ACCOUNT and removes fake toggles and dev jargon
         settings_start = html.index('id="screen-settings"')
-        settings_html = html[settings_start:settings_start + 5000]
+        settings_end = html.index('id="screen-empty-search"')
+        settings_html = html[settings_start:settings_end]
         self.assertIn('id="settingsShareProfileBtn"', settings_html)
         self.assertIn('onclick="shareUserProfile()"', settings_html)
+        self.assertNotIn('PBKDF2 hashed', settings_html)
+        self.assertNotIn('V2 LOCKED', settings_html)
+        self.assertNotIn('toggleTrack_', settings_html)
+        self.assertIn('PRIVACY &amp; DATA', settings_html)
+        self.assertIn('onclick="downloadUserData()"', settings_html)
 
     def test_02_style_css_and_tailwind_coverage(self):
         css = _read("style.css")
