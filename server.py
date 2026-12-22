@@ -9100,6 +9100,76 @@ def _query_nearby_feed(cursor, where_sql, base_params, viewer_location, cursor_p
 _LAST_ACTIVE_THROTTLE_SECONDS = 30
 
 
+def _extract_request_session_token(headers):
+    auth = headers.get("Authorization", "")
+    token = None
+    if auth.startswith("Bearer "):
+        token = auth[7:].strip()
+    if not token:
+        cookie = headers.get("Cookie", "")
+        for item in cookie.split(";"):
+            item_s = item.strip()
+            if item_s.startswith("kandid_token="):
+                token = item_s.split("=", 1)[1].strip()
+                break
+            elif item_s.startswith("kandid_session="):
+                token = item_s.split("=", 1)[1].strip()
+                break
+    if not token or token in ("null", "undefined", ""):
+        return None
+    return token
+
+
+def _summarize_user_agent(ua):
+    raw = str(ua or "").strip()
+    if not raw:
+        return "Unknown device"
+    low = raw.lower()
+    if "edg/" in low:
+        browser = "Edge"
+    elif "opr/" in low or "opera" in low:
+        browser = "Opera"
+    elif "chrome/" in low or "crios/" in low:
+        browser = "Chrome"
+    elif "firefox/" in low or "fxios/" in low:
+        browser = "Firefox"
+    elif "safari/" in low:
+        browser = "Safari"
+    else:
+        browser = "Browser"
+
+    if "iphone" in low:
+        os_name = "iPhone"
+    elif "ipad" in low:
+        os_name = "iPad"
+    elif "android" in low:
+        os_name = "Android"
+    elif "mac os x" in low or "macintosh" in low:
+        os_name = "macOS"
+    elif "windows" in low:
+        os_name = "Windows"
+    elif "linux" in low:
+        os_name = "Linux"
+    else:
+        os_name = "Device"
+    return f"{browser} · {os_name}"
+
+
+def _mask_ip_address(ip):
+    raw = str(ip or "").strip()
+    if not raw:
+        return ""
+    if "." in raw and ":" not in raw:
+        parts = raw.split(".")
+        if len(parts) == 4:
+            return f"{parts[0]}.{parts[1]}.{parts[2]}.x"
+    if ":" in raw:
+        parts = [p for p in raw.split(":") if p]
+        if len(parts) >= 2:
+            return f"{parts[0]}:{parts[1]}::…"
+    return ""
+
+
 def get_current_user(headers, body=None, query=None, require_session=False, force_last_active=False):
     auth = headers.get("Authorization", "")
     token = None
@@ -12433,6 +12503,38 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if not user:
                 return self.send_json(401, {"error": "Unauthenticated"})
             return self.send_json(200, {"user": user})
+
+        if path == "/api/auth/sessions":
+            user = get_current_user(self.headers, query=query, require_session=True)
+            if not user:
+                return self.send_json(401, {"error": "Authentication required", "success": False})
+            current_token = _extract_request_session_token(self.headers) or ""
+            now_iso = datetime.now().isoformat()
+            conn = get_db()
+            rows = conn.execute("""
+                SELECT id, token, user_agent, ip_address, created_at, expires_at
+                FROM sessions
+                WHERE user_id = ? AND (expires_at IS NULL OR expires_at > ?)
+                ORDER BY created_at DESC
+                LIMIT 50
+            """, (user["id"], now_iso)).fetchall()
+            conn.close()
+            sessions_out = []
+            for r in rows:
+                rd = dict(r)
+                tok_val = str(rd.get("token") or "")
+                is_current = bool(current_token and tok_val and hmac.compare_digest(tok_val, current_token))
+                sessions_out.append({
+                    "id": rd.get("id"),
+                    "device_label": _summarize_user_agent(rd.get("user_agent")),
+                    "ip_masked": _mask_ip_address(rd.get("ip_address")),
+                    "created_at": rd.get("created_at"),
+                    "expires_at": rd.get("expires_at"),
+                    "is_current": is_current,
+                })
+            # Show current device first, preserving recency order for the rest.
+            sessions_out.sort(key=lambda s: 0 if s["is_current"] else 1)
+            return self.send_json(200, {"success": True, "sessions": sessions_out})
 
         if path in ["/api/auth/google/config", "/api/auth/google-config"]:
             return self.send_json(200, {
@@ -23550,26 +23652,56 @@ class KandidHandler(SimpleHTTPRequestHandler):
             user = get_current_user(self.headers, body, require_session=True)
             if not user:
                 return self.send_json(401, {"error": "Authentication required", "success": False})
-            
-            auth = self.headers.get("Authorization", "")
-            token = None
-            if auth.startswith("Bearer "):
-                token = auth[7:].strip()
-            if not token:
-                cookie = self.headers.get("Cookie", "")
-                for item in cookie.split(";"):
-                    item_s = item.strip()
-                    if item_s.startswith("kandid_token="):
-                        token = item_s.split("=")[1].strip()
-                    elif item_s.startswith("kandid_session="):
-                        token = item_s.split("=")[1].strip()
+
+            current_token = _extract_request_session_token(self.headers)
+            target_session_id = str((body or {}).get("session_id") or "").strip()
 
             conn = get_db()
-            if token:
-                conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            revoked_current = False
+            if target_session_id:
+                row = conn.execute(
+                    "SELECT id, token FROM sessions WHERE id = ? AND user_id = ?",
+                    (target_session_id, user["id"]),
+                ).fetchone()
+                if not row:
+                    conn.close()
+                    return self.send_json(404, {"error": "Session not found", "success": False})
+                row_tok = str(dict(row).get("token") or "")
+                revoked_current = bool(current_token and row_tok and hmac.compare_digest(row_tok, current_token))
+                conn.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?", (target_session_id, user["id"]))
+            elif current_token:
+                conn.execute("DELETE FROM sessions WHERE token = ? AND user_id = ?", (current_token, user["id"]))
+                revoked_current = True
             conn.commit()
             conn.close()
-            return self.send_json(200, {"success": True, "message": "Session revoked successfully"})
+            return self.send_json(200, {
+                "success": True,
+                "revoked_current": revoked_current,
+                "message": "Session revoked successfully",
+            })
+
+        if path == "/api/auth/revoke-other-sessions":
+            user = get_current_user(self.headers, body, require_session=True)
+            if not user:
+                return self.send_json(401, {"error": "Authentication required", "success": False})
+
+            current_token = _extract_request_session_token(self.headers)
+            if not current_token:
+                return self.send_json(401, {"error": "Authentication required", "success": False})
+
+            conn = get_db()
+            cur = conn.execute(
+                "DELETE FROM sessions WHERE user_id = ? AND token != ?",
+                (user["id"], current_token),
+            )
+            revoked_count = max(0, int(cur.rowcount or 0)) if cur is not None and getattr(cur, "rowcount", None) is not None else 0
+            conn.commit()
+            conn.close()
+            return self.send_json(200, {
+                "success": True,
+                "revoked_count": revoked_count,
+                "message": "Signed out of other devices",
+            })
 
         if path == "/api/chat/attachments":
             user = get_current_user(self.headers, body, require_session=True)
