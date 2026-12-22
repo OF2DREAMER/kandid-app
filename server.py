@@ -9120,10 +9120,19 @@ def _extract_request_session_token(headers):
     return token
 
 
+def _session_client_meta(handler):
+    headers = getattr(handler, "headers", None)
+    ua = ""
+    if headers is not None:
+        ua = str(headers.get("User-Agent") or "").strip()[:512]
+    ip = str(_client_ip_for_rate_limit(handler) or "").strip()[:128]
+    return ua, ip
+
+
 def _summarize_user_agent(ua):
     raw = str(ua or "").strip()
     if not raw:
-        return "Unknown device"
+        return "Earlier session"
     low = raw.lower()
     if "edg/" in low:
         browser = "Edge"
@@ -12509,6 +12518,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if not user:
                 return self.send_json(401, {"error": "Authentication required", "success": False})
             current_token = _extract_request_session_token(self.headers) or ""
+            req_ua, req_ip = _session_client_meta(self)
             now_iso = datetime.now().isoformat()
             conn = get_db()
             rows = conn.execute("""
@@ -12518,20 +12528,35 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 ORDER BY created_at DESC
                 LIMIT 50
             """, (user["id"], now_iso)).fetchall()
-            conn.close()
             sessions_out = []
+            did_backfill = False
             for r in rows:
                 rd = dict(r)
                 tok_val = str(rd.get("token") or "")
                 is_current = bool(current_token and tok_val and hmac.compare_digest(tok_val, current_token))
+                row_ua = str(rd.get("user_agent") or "").strip()
+                row_ip = str(rd.get("ip_address") or "").strip()
+                if is_current and ((not row_ua and req_ua) or (not row_ip and req_ip)):
+                    new_ua = row_ua or req_ua
+                    new_ip = row_ip or req_ip
+                    conn.execute(
+                        "UPDATE sessions SET user_agent = ?, ip_address = ? WHERE id = ? AND user_id = ?",
+                        (new_ua or None, new_ip or None, rd.get("id"), user["id"]),
+                    )
+                    row_ua = new_ua
+                    row_ip = new_ip
+                    did_backfill = True
                 sessions_out.append({
                     "id": rd.get("id"),
-                    "device_label": _summarize_user_agent(rd.get("user_agent")),
-                    "ip_masked": _mask_ip_address(rd.get("ip_address")),
+                    "device_label": _summarize_user_agent(row_ua),
+                    "ip_masked": _mask_ip_address(row_ip),
                     "created_at": rd.get("created_at"),
                     "expires_at": rd.get("expires_at"),
                     "is_current": is_current,
                 })
+            if did_backfill:
+                conn.commit()
+            conn.close()
             # Show current device first, preserving recency order for the rest.
             sessions_out.sort(key=lambda s: 0 if s["is_current"] else 1)
             return self.send_json(200, {"success": True, "sessions": sessions_out})
@@ -21886,8 +21911,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 u = dict(row)
                 token = "token_" + u["handle"] + "_" + secrets.token_hex(6)
                 expires = (datetime.now() + timedelta(days=365)).isoformat()
-                conn.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-                             ("sess_" + secrets.token_hex(6), u["id"], token, expires))
+                sess_ua, sess_ip = _session_client_meta(self)
+                conn.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, user_agent, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                             ("sess_" + secrets.token_hex(6), u["id"], token, sess_ua or None, sess_ip or None, expires))
                 conn.commit()
                 avatar_url = u.get("avatar_url") or ""
                 user_obj = {
@@ -22105,9 +22131,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
             
             token = "token_" + u["handle"] + "_" + secrets.token_hex(24)
             expires = (datetime.now() + timedelta(days=90)).isoformat()
-            
-            conn.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-                         ("sess_" + secrets.token_hex(16), u["id"], token, expires))
+            sess_ua, sess_ip = _session_client_meta(self)
+            conn.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, user_agent, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                         ("sess_" + secrets.token_hex(16), u["id"], token, sess_ua or None, sess_ip or None, expires))
             conn.commit()
             
             avatar_url = u.get("avatar_url") or ""
@@ -22316,8 +22342,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 
                 token = "token_" + u["handle"] + "_" + secrets.token_hex(24)
                 expires = (datetime.now() + timedelta(days=90)).isoformat()
-                cursor.execute("INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-                             ("sess_" + secrets.token_hex(16), u["id"], token, expires))
+                sess_ua, sess_ip = _session_client_meta(self)
+                cursor.execute("INSERT INTO sessions (id, user_id, token, user_agent, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                             ("sess_" + secrets.token_hex(16), u["id"], token, sess_ua or None, sess_ip or None, expires))
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -22372,8 +22399,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
                 token = "token_" + u["handle"] + "_" + secrets.token_hex(6)
                 expires = (datetime.now() + timedelta(days=365)).isoformat()
-                conn.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-                             ("sess_" + secrets.token_hex(6), u["id"], token, expires))
+                sess_ua, sess_ip = _session_client_meta(self)
+                conn.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, user_agent, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                             ("sess_" + secrets.token_hex(6), u["id"], token, sess_ua or None, sess_ip or None, expires))
                 # Ensure identity is linked
                 cursor.execute("""
                     INSERT OR REPLACE INTO auth_identities (id, user_id, provider, provider_subject, email, last_login_at)
@@ -22620,8 +22648,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # Create session (onboarding only captures profile campus context; do not auto-join or create communities)
             token = "token_" + handle + "_" + secrets.token_hex(6)
             expires = (datetime.now() + timedelta(days=365)).isoformat()
-            cursor.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-                           ("sess_" + secrets.token_hex(6), user_id, token, expires))
+            sess_ua, sess_ip = _session_client_meta(self)
+            cursor.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, user_agent, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                           ("sess_" + secrets.token_hex(6), user_id, token, sess_ua or None, sess_ip or None, expires))
 
             # Remove temporary onboarding session
             cursor.execute("DELETE FROM onboarding_sessions WHERE id = ?", (session_id,))
@@ -23544,9 +23573,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 
                 token = "token_" + handle + "_" + secrets.token_hex(6)
                 expires = (datetime.now() + timedelta(days=365)).isoformat()
-                
-                conn.execute("INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-                             ("sess_" + secrets.token_hex(4), user_id, token, expires))
+                sess_ua, sess_ip = _session_client_meta(self)
+                conn.execute("INSERT INTO sessions (id, user_id, token, user_agent, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                             ("sess_" + secrets.token_hex(4), user_id, token, sess_ua or None, sess_ip or None, expires))
                 conn.commit()
                 
                 user_obj = {
@@ -25096,8 +25125,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
             u = dict(row)
             token = secrets.token_urlsafe(32)
             expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
-            conn.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-                         (f"sess_{u['id']}", u["id"], token, expires))
+            sess_ua, sess_ip = _session_client_meta(self)
+            conn.execute("INSERT OR REPLACE INTO sessions (id, user_id, token, user_agent, ip_address, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                         (f"sess_{u['id']}", u["id"], token, sess_ua or None, sess_ip or None, expires))
             conn.commit()
             conn.close()
             return self.send_json(200, {"success": True, "token": token, "user": u})
