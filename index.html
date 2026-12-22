@@ -1132,14 +1132,8 @@ html.kandid-auth-checking #appContainer {
                         </div>
                     </div>
 
-                    <!-- Profile Controls (Share, Edit Profile & Settings) -->
-                    <div class="pt-6 flex items-center space-x-1.5 flex-shrink-0">
-                        <button type="button" id="youShareProfileBtn" onclick="shareUserProfile()" aria-label="Share Profile" class="w-8 h-8 bg-transparent border border-neutral-700 hover:border-amber-500/60 rounded-full text-xs text-gray-200 transition flex items-center justify-center cursor-pointer">
-                            <svg aria-hidden="true" focusable="false" class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 12v8a2 2 0 002 2h12a2 2 0 002-2v-8M16 6l-4-4-4 4M12 2v13"></path></svg>
-                        </button>
-                        <button type="button" onclick="openEditProfileModal()" aria-label="Edit Profile" class="w-8 h-8 bg-transparent border border-neutral-700 hover:border-amber-500/60 rounded-full text-xs text-gray-200 transition flex items-center justify-center cursor-pointer">
-                            <i class="fa-solid fa-pen text-[10px]" aria-hidden="true"></i>
-                        </button>
+                    <!-- Profile Controls (Settings) -->
+                    <div class="pt-6 flex items-center flex-shrink-0">
                         <button type="button" id="youSettingsBtn" onclick="openSettings()" aria-label="Settings" class="w-8 h-8 bg-transparent border border-neutral-700 hover:border-amber-500/60 rounded-full text-xs text-gray-200 transition flex items-center justify-center cursor-pointer">
                             <i class="fa-solid fa-gear text-[11px]" aria-hidden="true"></i>
                         </button>
@@ -1160,6 +1154,16 @@ html.kandid-auth-checking #appContainer {
 
                 <!-- Bio (only rendered when the user added it) -->
                 <div class="text-[11px] text-gray-300 mt-2.5 leading-relaxed font-normal" id="youProfileBio" aria-label="User biography" style="display:none;"></div>
+
+                <!-- Profile Actions -->
+                <div class="mt-3.5 grid grid-cols-2 gap-2" aria-label="Profile actions">
+                    <button type="button" onclick="openEditProfileModal()" aria-label="Edit Profile" class="py-2 bg-[#121215] border border-neutral-800 hover:border-amber-500/60 rounded-xl text-[11px] font-semibold text-gray-200 tracking-wide flex items-center justify-center gap-1.5 transition cursor-pointer">
+                        <span>Edit Profile</span>
+                    </button>
+                    <button type="button" id="youShareProfileBtn" onclick="shareUserProfile()" aria-label="Share Profile" class="py-2 bg-[#121215] border border-neutral-800 hover:border-amber-500/60 rounded-xl text-[11px] font-semibold text-gray-200 tracking-wide flex items-center justify-center gap-1.5 transition cursor-pointer">
+                        <span>Share Profile</span>
+                    </button>
+                </div>
             </section>
 
             <!-- Your Journal Section -->
