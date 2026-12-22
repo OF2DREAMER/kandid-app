@@ -2035,6 +2035,18 @@ html.kandid-auth-checking #appContainer {
                           </div>
                           <span class="text-zinc-600 font-mono-tag text-xs">&rsaquo;</span>
                       </div>
+                      <button type="button" id="settingsActiveSessionsBtn" class="w-full p-3.5 flex justify-between items-center text-left hover:bg-zinc-900/50 transition-colors cursor-pointer active:scale-[0.99]" onclick="openActiveSessionsModal()">
+                          <div class="flex items-center space-x-3.5 min-w-0">
+                              <div class="w-8 h-8 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 flex items-center justify-center shrink-0">
+                                  <svg aria-hidden="true" focusable="false" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"></path></svg>
+                              </div>
+                              <div class="min-w-0">
+                                  <h3 class="text-xs font-bold text-white tracking-wide">Active Sessions</h3>
+                                  <p class="text-[10px] text-zinc-500 truncate">Manage signed-in devices</p>
+                              </div>
+                          </div>
+                          <span class="text-zinc-600 font-mono-tag text-xs shrink-0">&rsaquo;</span>
+                      </button>
                   </div>
               </div>
 
@@ -3922,7 +3934,14 @@ html.kandid-auth-checking #appContainer {
             </svg>
           </button>
           <span class="text-xl sm:text-2xl font-black text-white tracking-tight font-sans select-none">Kindid.</span>
-          <div class="w-10 h-10 pointer-events-none"></div>
+          <button type="button" id="cameraPreviewMicBtn" class="w-10 h-10 rounded-full bg-amber-500/20 border border-amber-400/50 flex items-center justify-center text-amber-400 active:scale-95 transition-all cursor-pointer" onclick="toggleCaptureMic()" title="Ambient Audio: On" aria-label="Toggle Ambient Audio" aria-pressed="true">
+            <svg class="w-4 h-4 stroke-current fill-none stroke-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="22"></line>
+              <line x1="3" y1="3" x2="21" y2="21" id="cameraMicSlashLine" style="display:none;"></line>
+            </svg>
+          </button>
         </header>
 
         <!-- Center Viewfinder (Tall Portrait, Rounded Corners, Edge-to-Edge Feed, Overlaid Controls) -->
@@ -5194,6 +5213,25 @@ html.kandid-auth-checking #appContainer {
                     </button>
                 </div>
             </form>
+        </div>
+    </div>
+    <!-- ===================================================================
+         ACTIVE SESSIONS / DEVICES MODAL
+         =================================================================== -->
+    <div id="activeSessionsModal" class="fixed inset-0 z-50 bg-black/85 apple-blur flex items-center justify-center p-4" style="display:none;" role="dialog" aria-modal="true" aria-label="Active Sessions" onclick="if(event.target === this) closeActiveSessionsModal()">
+        <div class="w-full max-w-sm bg-zinc-950 border border-zinc-800 rounded-3xl p-5 space-y-4 shadow-2xl">
+            <div class="flex justify-between items-center border-b border-zinc-900 pb-3">
+                <h3 class="text-xs font-black text-white tracking-wider uppercase font-mono-tag">Active Sessions</h3>
+                <button type="button" class="text-zinc-400 hover:text-white text-xs cursor-pointer" onclick="closeActiveSessionsModal()" aria-label="Close Active Sessions">✕</button>
+            </div>
+            <div id="activeSessionsList" class="space-y-2.5 max-h-[60vh] overflow-y-auto">
+                <p class="text-[11px] text-zinc-400 font-mono-tag text-center py-4">Loading devices...</p>
+            </div>
+            <div id="activeSessionsFooter" class="pt-1" style="display:none;">
+                <button type="button" id="btnRevokeOtherSessions" onclick="revokeAllOtherSessions()" class="w-full py-2.5 bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 font-bold text-[11px] rounded-xl tracking-wider uppercase font-mono-tag transition cursor-pointer">
+                    Log out of other devices
+                </button>
+            </div>
         </div>
     </div>
     <!-- ===================================================================

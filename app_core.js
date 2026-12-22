@@ -8490,7 +8490,54 @@ function audioBufferToWav(buffer) {
 }
 
 // Robust Dual-Engine 3.0s Ambient Audio Recorder
+function isCaptureMicEnabled() {
+  try {
+    var stored = localStorage.getItem('kandid_capture_mic_enabled');
+    if (stored !== null) return stored === 'true';
+  } catch (e) {}
+  return true;
+}
+
+function syncCameraMicUI(enabled) {
+  var active = (enabled === undefined) ? isCaptureMicEnabled() : Boolean(enabled);
+  var btn = document.getElementById('cameraPreviewMicBtn');
+  var slash = document.getElementById('cameraMicSlashLine');
+  if (slash) slash.style.display = active ? 'none' : 'block';
+  if (btn) {
+    if (active) {
+      btn.classList.add('text-amber-400', 'border-amber-400/50', 'bg-amber-500/20');
+      btn.classList.remove('text-zinc-400', 'border-white/15', 'bg-black/50');
+    } else {
+      btn.classList.remove('text-amber-400', 'border-amber-400/50', 'bg-amber-500/20');
+      btn.classList.add('text-zinc-400', 'border-white/15', 'bg-black/50');
+    }
+    if (btn.setAttribute) btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.title = active ? 'Ambient Audio: On' : 'Ambient Audio: Muted';
+  }
+  var statusSub = document.getElementById('cameraDualStatusSub');
+  if (statusSub) {
+    statusSub.textContent = active ? '🎙️ Recording 3.0s Ambient Sound...' : '🔇 Ambient audio muted';
+  }
+}
+
+function toggleCaptureMic() {
+  var next = !isCaptureMicEnabled();
+  try {
+    localStorage.setItem('kandid_capture_mic_enabled', next ? 'true' : 'false');
+  } catch (e) {}
+  syncCameraMicUI(next);
+  if (typeof showToast === 'function') {
+    showToast(next ? 'Ambient audio ON' : 'Ambient audio muted');
+  }
+}
+window.isCaptureMicEnabled = isCaptureMicEnabled;
+window.syncCameraMicUI = syncCameraMicUI;
+window.toggleCaptureMic = toggleCaptureMic;
+
 function record3SecAmbientAudio() {
+  if (!isCaptureMicEnabled()) {
+    return Promise.resolve('');
+  }
   return new Promise(async function(resolve) {
     var micStream = null;
     var activeAudioCtx = null;
@@ -9456,6 +9503,10 @@ const KandidCameraEngine = {
     if (state.capturedMomentData) {
       state.capturedMomentData.audioData = '';
     }
+    if (!isCaptureMicEnabled()) {
+      this.pendingAudioPromise = Promise.resolve('');
+      return this.pendingAudioPromise;
+    }
     var previous = this.pendingAudioPromise || Promise.resolve('');
     var next = previous.catch(function() {}).then(function() {
       return record3SecAmbientAudio();
@@ -10213,6 +10264,7 @@ function resetCameraControlsUI() {
     state.cameraZoom = 1.0;
   }
   syncCameraFlashUI(false);
+  syncCameraMicUI();
   var flash = document.getElementById('cameraFlashOverlay');
   if (flash) flash.style.opacity = '0';
   var zoomEl = document.getElementById('cameraZoomIndicator');
@@ -17192,6 +17244,120 @@ async function downloadUserData() {
   }
 }
 window.downloadUserData = downloadUserData;
+
+function _formatSessionTimestamp(isoStr) {
+  if (!isoStr) return '';
+  var d = new Date(isoStr);
+  if (isNaN(d.getTime())) return String(isoStr).slice(0, 16);
+  try {
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  } catch (e) {
+    return d.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+function openActiveSessionsModal() {
+  var modal = document.getElementById('activeSessionsModal');
+  if (modal) modal.style.display = 'flex';
+  loadActiveSessions();
+}
+window.openActiveSessionsModal = openActiveSessionsModal;
+
+function closeActiveSessionsModal() {
+  var modal = document.getElementById('activeSessionsModal');
+  if (modal) modal.style.display = 'none';
+}
+window.closeActiveSessionsModal = closeActiveSessionsModal;
+
+async function loadActiveSessions() {
+  var listEl = document.getElementById('activeSessionsList');
+  var footerEl = document.getElementById('activeSessionsFooter');
+  if (!listEl) return;
+  listEl.innerHTML = '<p class="text-[11px] text-zinc-400 font-mono-tag text-center py-4">Loading devices...</p>';
+  if (footerEl) footerEl.style.display = 'none';
+
+  var res = await apiRequest('/api/auth/sessions');
+  if (!res || !res.success || !Array.isArray(res.sessions)) {
+    listEl.innerHTML = '<div class="text-center py-4 space-y-2"><p class="text-[11px] text-zinc-400">Could not load active sessions.</p><button type="button" onclick="loadActiveSessions()" class="px-3 py-1.5 bg-zinc-900 border border-zinc-800 rounded-xl text-[10px] font-mono-tag text-amber-400 cursor-pointer">Retry</button></div>';
+    return;
+  }
+
+  if (res.sessions.length === 0) {
+    listEl.innerHTML = '<p class="text-[11px] text-zinc-400 text-center py-4">No active sessions found.</p>';
+    return;
+  }
+
+  var otherCount = 0;
+  listEl.innerHTML = res.sessions.map(function(s) {
+    var label = escapeHtml(s.device_label || 'Unknown device');
+    var metaParts = [];
+    if (s.ip_masked) metaParts.push(escapeHtml(s.ip_masked));
+    var ts = _formatSessionTimestamp(s.created_at);
+    if (ts) metaParts.push(escapeHtml(ts));
+    var meta = metaParts.join(' · ');
+    if (s.is_current) {
+      return '<div class="p-3 rounded-2xl bg-zinc-900/70 border border-emerald-500/30 flex items-center justify-between gap-3">' +
+        '<div class="min-w-0">' +
+          '<div class="flex items-center gap-2">' +
+            '<span class="text-xs font-bold text-white truncate">' + label + '</span>' +
+            '<span class="text-[9px] text-emerald-400 font-mono-tag font-bold bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/30 shrink-0 whitespace-nowrap">THIS DEVICE</span>' +
+          '</div>' +
+          (meta ? '<p class="text-[10px] text-zinc-400 font-mono-tag mt-0.5 truncate">' + meta + '</p>' : '') +
+        '</div>' +
+      '</div>';
+    }
+    otherCount++;
+    var sid = escapeHtml(String(s.id || '').replace(/[^a-zA-Z0-9._:-]/g, ''));
+    return '<div class="p-3 rounded-2xl bg-zinc-900/40 border border-zinc-800/80 flex items-center justify-between gap-3">' +
+      '<div class="min-w-0">' +
+        '<p class="text-xs font-bold text-white truncate">' + label + '</p>' +
+        (meta ? '<p class="text-[10px] text-zinc-500 font-mono-tag mt-0.5 truncate">' + meta + '</p>' : '') +
+      '</div>' +
+      '<button type="button" data-session-id="' + sid + '" onclick="revokeDeviceSession(this.getAttribute(\'data-session-id\'))" class="px-2.5 py-1 bg-zinc-900 hover:bg-red-500/10 border border-zinc-800 hover:border-red-500/30 rounded-xl text-[10px] font-mono-tag font-bold text-zinc-300 hover:text-red-400 shrink-0 transition cursor-pointer">Log out</button>' +
+    '</div>';
+  }).join('');
+
+  if (footerEl) {
+    footerEl.style.display = otherCount > 0 ? 'block' : 'none';
+  }
+}
+window.loadActiveSessions = loadActiveSessions;
+
+async function revokeDeviceSession(sessionId) {
+  if (!sessionId) return;
+  var res = await apiRequest('/api/auth/revoke-session', {
+    method: 'POST',
+    body: JSON.stringify({ session_id: sessionId })
+  });
+  if (res && res.success) {
+    showToast('Device signed out');
+    loadActiveSessions();
+  } else {
+    showToast((res && res.error) ? res.error : 'Could not sign out device');
+  }
+}
+window.revokeDeviceSession = revokeDeviceSession;
+
+async function revokeAllOtherSessions() {
+  var btn = document.getElementById('btnRevokeOtherSessions');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Signing out...';
+  }
+  var res = await apiRequest('/api/auth/revoke-other-sessions', { method: 'POST', body: '{}' });
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = 'Log out of other devices';
+  }
+  if (res && res.success) {
+    var count = Number(res.revoked_count || 0);
+    showToast(count > 0 ? ('Signed out of ' + count + ' other device' + (count === 1 ? '' : 's')) : 'No other active devices');
+    loadActiveSessions();
+  } else {
+    showToast((res && res.error) ? res.error : 'Could not sign out other devices');
+  }
+}
+window.revokeAllOtherSessions = revokeAllOtherSessions;
 
 function logoutUser() {
   if (typeof handleNewUserFeedExit === 'function') {
