@@ -94,6 +94,8 @@ class TestForgotPasswordSafeCleanup(unittest.TestCase):
                 id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
                 token TEXT UNIQUE NOT NULL,
+                user_agent TEXT,
+                ip_address TEXT,
                 expires_at TEXT NOT NULL
             );
         """)

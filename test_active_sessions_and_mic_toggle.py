@@ -151,6 +151,36 @@ class ActiveSessionsBackendTests(unittest.TestCase):
         st_b, list_b = self._req("GET", "/api/auth/sessions", token="tok_b_cur")
         self.assertEqual([s["id"] for s in list_b["sessions"]], ["sess_b_cur"])
 
+    def test_04_backfills_current_session_only_and_labels_old_null_honestly(self):
+        conn = sqlite3.connect(self._tmp.name)
+        now = datetime.now()
+        exp = (now + timedelta(days=7)).isoformat()
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, token, user_agent, ip_address, expires_at, created_at) VALUES (?, ?, ?, NULL, NULL, ?, ?)",
+            ("sess_a_null_cur", "u_a", "tok_a_null_cur", exp, now.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, token, user_agent, ip_address, expires_at, created_at) VALUES (?, ?, ?, NULL, NULL, ?, ?)",
+            ("sess_a_null_old", "u_a", "tok_a_null_old", exp, (now - timedelta(hours=3)).isoformat()),
+        )
+        conn.commit()
+        conn.close()
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self._port}/api/auth/sessions",
+            headers={
+                "Authorization": "Bearer tok_a_null_cur",
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        by_id = {s["id"]: s for s in data["sessions"]}
+        self.assertEqual(by_id["sess_a_null_cur"]["device_label"], "Safari · macOS")
+        self.assertEqual(by_id["sess_a_null_cur"]["ip_masked"], "127.0.0.x")
+        self.assertEqual(by_id["sess_a_null_old"]["device_label"], "Earlier session")
+        self.assertEqual(by_id["sess_a_null_old"]["ip_masked"], "")
+
 
 class CaptureMicAndMarkupTests(unittest.TestCase):
     def test_01_markup_present(self):
