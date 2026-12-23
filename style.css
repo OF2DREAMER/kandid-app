@@ -4679,3 +4679,339 @@ video,
 .pl-1 { padding-left: 0.25rem; }
 .text-\[14px\] { font-size: 14px; }
 .text-\[16px\] { font-size: 16px; }
+
+/* Missing utility classes used across Active Sessions, Modals, Explore & Map */
+.bg-zinc-900\/70 { background-color: rgba(24, 24, 27, 0.7); }
+.hover\:text-red-400:hover { color: #f87171; }
+.hover\:border-red-500\/30:hover { border-color: rgba(239, 68, 68, 0.3); }
+.z-\[9990\] { z-index: 9990; }
+.border-white\/18 { border-color: rgba(255, 255, 255, 0.18); }
+.max-h-44 { max-height: 11rem; }
+.max-h-80 { max-height: 20rem; }
+.py-0\.2 { padding-top: 1px; padding-bottom: 1px; }
+.text-\[13\.5px\] { font-size: 13.5px; }
+
+/* =====================================================================
+   Full Community & Studio Rounded-Square Unification (For You Match)
+   Aligns Community Hub, Room, Room Info, Create/Stewardship Studio,
+   Publish Memory Modal, and Community Toast to Kindid's #09090b / #0b0b0d
+   rounded-square geometry (20-24px cards, 14-16px inner, 10-12px ctrls).
+   ===================================================================== */
+
+/* Community Toast Pill */
+#appContainer.is-community-surface .toast-banner {
+  background: #18181b;
+  border-color: rgba(255, 255, 255, 0.16);
+  border-radius: 9999px;
+  padding: 8px 16px;
+}
+
+/* Community Hub (#headerCampusPage & #screen-campus-page) */
+#headerCampusPage,
+#screen-campus-page {
+  background-color: #09090b;
+}
+
+#headerCampusPage .campus-hub-back-btn,
+#headerCampusPage .campus-hub-more-btn {
+  border-radius: 10px;
+}
+
+#headerCampusPage .hub-owner-badge-monogram,
+.hub-owner-badge-monogram {
+  border-radius: 10px;
+}
+
+#campusRoomDoorway {
+  margin: 12px 16px 0;
+  width: calc(100% - 32px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 16px;
+  background-color: #111114;
+}
+
+#campusRoomDoorway:hover {
+  background-color: #17171a;
+}
+
+#screen-campus-page .campus-hub-header,
+#screen-campus-page .campus-surface-card,
+#screen-campus-page .campus-empty-card {
+  background: #0b0b0d;
+  border-radius: 20px;
+}
+
+#screen-campus-page .campus-connection-strip {
+  background: #0b0b0d;
+  border-radius: 14px;
+}
+
+#screen-campus-page .campus-join-btn.is-primary,
+#screen-campus-page .campus-join-btn.is-secondary,
+#screen-campus-page .campus-join-btn.is-pending,
+#screen-campus-page .campus-empty-cta,
+#screen-campus-page .hub-ctrl-btn {
+  border-radius: 10px;
+}
+
+#screen-campus-page .campus-join-btn.is-badge {
+  border-radius: 8px;
+}
+
+#screen-campus-page .hub-lock-box {
+  border-radius: 12px;
+}
+
+#screen-campus-page .hub-pulse-tile,
+#screen-campus-page .hub-area-row {
+  border-radius: 14px;
+}
+
+/* Segmented Tab Tray matching For You | Nearby | Community */
+#screen-campus-page .community-tab-bar {
+  margin: 12px 16px 0;
+  padding: 3px;
+  background: #111113;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  gap: 3px;
+}
+
+#screen-campus-page .hub-tab-line {
+  display: none;
+}
+
+#screen-campus-page .community-tab-btn {
+  height: 34px;
+  min-height: 34px;
+  font-size: 9px;
+  letter-spacing: 0.03em;
+  border-radius: 10px;
+  border-bottom: none;
+  margin-bottom: 0;
+}
+
+#screen-campus-page .community-tab-btn.active {
+  background: #252529;
+  color: #f5f5f7;
+}
+
+/* Community Room & Room Info */
+#headerCommunityRoom,
+#headerCommunityRoomInfo,
+#screen-community-room,
+#screen-community-room-info {
+  background-color: #09090b;
+}
+
+#headerCommunityRoom .cr-hit-btn,
+#headerCommunityRoomInfo .cr-hit-btn {
+  border-radius: 10px;
+}
+
+#screen-community-room .monogram,
+#screen-community-room-info .monogram {
+  border-radius: 10px;
+}
+
+#screen-community-room .room-pinned-notice {
+  margin: 10px 12px 0;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-left: 3px solid #f59e0b;
+  border-radius: 14px;
+  background-color: #111114;
+}
+
+#screen-community-room .room-quiet-banner {
+  margin: 8px 12px 0;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  border-radius: 12px;
+}
+
+#screen-community-room .entry {
+  border-radius: 12px;
+  margin: 0 6px;
+}
+
+#screen-community-room .entry.is-self {
+  border-radius: 14px;
+}
+
+#screen-community-room .steward-tag {
+  border-radius: 9999px;
+  padding: 1px 7px;
+}
+
+#screen-community-room .flagged-strip {
+  border-radius: 12px;
+}
+
+#screen-community-room .contact-plate {
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+#screen-community-room .instrument,
+#screen-community-room .offline-retry,
+#screen-community-room .state-cta {
+  border-radius: 10px;
+}
+
+#screen-community-room .jump-latest {
+  border-radius: 9999px;
+}
+
+#communityRoomComposer .img-preview-thumb {
+  border-radius: 8px;
+}
+
+#communityRoomComposer .room-img-caption-input,
+#communityRoomComposer .tray-btn {
+  border-radius: 10px;
+}
+
+#communityRoomComposer .attach-btn,
+#communityRoomComposer .post-btn {
+  border-radius: 12px;
+}
+
+#communityRoomComposer .composer-input {
+  background: #111114;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  padding: 10px 12px;
+}
+
+#communityRoomComposer .composer-input:focus {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+#screen-community-room-info .notif-options {
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+#screen-community-room-info .member-role-badge {
+  border-radius: 8px;
+}
+
+#screen-community-room-info .member-btn {
+  border-radius: 10px;
+}
+
+#communityRoomLightbox img {
+  border-radius: 14px;
+}
+
+#communityRoomModal .modal-card,
+#studioConfirmModal .modal-card {
+  border-radius: 24px;
+  background-color: #0b0b0d;
+}
+
+#communityRoomModal .reason-btn,
+#communityRoomModal .modal-btn,
+#studioConfirmModal .modal-btn {
+  border-radius: 12px;
+}
+
+#communityRoomToast {
+  border-radius: 9999px;
+}
+
+/* Create Community Studio & Stewardship Console (.studio-*) */
+.studio-overlay,
+.studio-shell,
+.studio-top-bar {
+  background-color: #09090b;
+}
+
+.studio-top-bar .cr-hit-btn {
+  border-radius: 10px;
+}
+
+.hairline-btn {
+  border-radius: 10px;
+}
+
+.monogram.xl {
+  border-radius: 14px;
+}
+
+.studio-preview-card,
+.studio-console-box,
+.studio-danger-zone {
+  border-radius: 20px;
+  background-color: #0b0b0d;
+}
+
+.studio-field-input,
+.studio-field-textarea,
+.studio-select,
+.studio-invite-bar,
+.studio-details,
+.studio-invite-ready {
+  border-radius: 12px;
+}
+
+.studio-seg-grid,
+.rule-editor-list {
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.studio-toggle-row {
+  border-radius: 14px;
+}
+
+.studio-toggle-row + .studio-toggle-row {
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  margin-top: 8px;
+}
+
+/* Pill switches matching Settings toggles */
+.studio-switch {
+  border-radius: 9999px;
+  height: 24px;
+  width: 42px;
+  background-color: #27272a;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.studio-switch::after {
+  border-radius: 9999px;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  background-color: #71717a;
+}
+
+.studio-switch.on {
+  background-color: #f59e0b;
+  border-color: #f59e0b;
+}
+
+.studio-switch.on::after {
+  transform: translateX(18px);
+  background-color: #09090b;
+}
+
+.studio-primary-submit {
+  border-radius: 14px;
+}
+
+.area-chip {
+  border-radius: 9999px;
+}
+
+.memory-item {
+  border-radius: 14px;
+}
+
+/* Publish Collective Memory Modal inputs & controls */
+#publishCollectiveMemoryModal .studio-field-input,
+#publishCollectiveMemoryModal .studio-field-textarea,
+#publishCollectiveMemoryModal .hairline-btn {
+  border-radius: 12px;
+}
