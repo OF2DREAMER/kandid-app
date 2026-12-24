@@ -347,7 +347,7 @@ vm.runInContext(code, ctx);
   assert.strictEqual(byId.youJournalThumbnailsStrip.children[4].textContent, '+5');
   assert.ok(!byId.youJournalThumbnailsStrip.children[0].innerHTML.includes('javascript:'));
   assert.ok(byId.youJournalThumbnailsStrip.children[0].innerHTML.includes('you-moment-fallback'));
-  assert.ok(byId.youJournalThumbnailsStrip.children[1].innerHTML.includes('you-journal-pip'));
+  assert.ok(!byId.youJournalThumbnailsStrip.children[1].innerHTML.includes('you-journal-pip'));
   // Tapping thumbnail opens specific moment; tapping +5 opens archive
   byId.youJournalThumbnailsStrip.children[1].onclick();
   assert.deepStrictEqual(openedDetails, ['n1']);

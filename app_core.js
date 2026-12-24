@@ -13147,7 +13147,7 @@ async function loadYouJournalThumbnails() {
     thumb.className = 'you-journal-tile';
     var imgUrl = _safeYouMediaUrl(m.mediaUrl || m.main_img || m.media_url || m.mainImg || '');
     var pipUrl = _safeYouMediaUrl(m.pipUrl || m.pip_img || m.pipImg || '');
-    thumb.innerHTML = _buildYouMomentMediaHtml(imgUrl, pipUrl, 'Memory preview', { isThumb: true });
+    thumb.innerHTML = _buildYouMomentMediaHtml(imgUrl, pipUrl, 'Memory preview', { isThumb: true, hidePip: true });
     thumb.onclick = function() {
       if (typeof openMomentDetail === 'function') {
         openMomentDetail(m);
@@ -13181,6 +13181,7 @@ function _safeYouMediaUrl(raw) {
 
 function _buildYouMomentMediaHtml(mainUrl, pipUrl, altText, opts) {
   var isThumb = !!(opts && opts.isThumb);
+  var hidePip = !!(opts && opts.hidePip);
   var mainClass = isThumb
     ? 'w-full h-full object-cover'
     : 'you-moment-main';
@@ -13199,7 +13200,7 @@ function _buildYouMomentMediaHtml(mainUrl, pipUrl, altText, opts) {
       fallbackMarkup
     : fallbackMarkup;
 
-  var pipMarkup = pipUrl
+  var pipMarkup = (!hidePip && pipUrl)
     ? '<img src="' + escapeHtml(pipUrl) + '" class="' + pipClass + '" alt="" loading="lazy" decoding="async" onerror="this.onerror=null;this.style.display=\'none\';">'
     : '';
 
