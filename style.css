@@ -1855,6 +1855,126 @@ video,
   color: #71717a;
 }
 
+/* ==========================================================================
+   YOU SCREEN SHORT-VIEWPORT FIT
+   On shorter phones (<= 795px Chrome Custom Tab / browser bar, <= 690px iPhone SE
+   & compact Android) and short desktop frames, gently tighten vertical rhythm so
+   YOUR JOURNAL and RECENT MOMENTS stay cleanly visible above #unifiedDock without
+   altering taller phones (>= 796px) or desktop monitors.
+   ========================================================================== */
+@media screen and (max-height: 795px) {
+  #screen-you #youCoverContainer {
+    height: 92px;
+  }
+  #screen-you #youCoverContainer + section {
+    margin-top: -36px;
+  }
+  #screen-you #youProfileAvatarBox {
+    border-width: 2px;
+  }
+  #screen-you #youCoverContainer + section .w-\[82px\].h-\[82px\] {
+    width: 74px;
+    height: 74px;
+  }
+  #screen-you #youCoverContainer + section .pt-6 {
+    padding-top: 18px;
+  }
+  #screen-you #youProfileLocationRow {
+    margin-top: 6px;
+  }
+  #screen-you #youProfileBio {
+    margin-top: 6px;
+  }
+  #screen-you > main > section[aria-labelledby="journal-heading"] {
+    margin-top: 12px;
+  }
+  #screen-you #youJournalCard {
+    padding: 12px;
+  }
+  #screen-you .you-journal-title {
+    font-size: 16px;
+    margin-top: 4px;
+  }
+  #screen-you #youJournalCard p {
+    margin-top: 2px;
+  }
+  #screen-you .you-journal-strip {
+    margin-top: 10px;
+  }
+  #screen-you #youJournalCard button[aria-label="Open full journal"] {
+    margin-top: 10px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+  #screen-you #youMomentsSection {
+    margin-top: 14px;
+  }
+  #screen-you #youMomentsSection + div {
+    margin-top: 8px;
+  }
+  #screen-you .you-moment-card {
+    height: 150px;
+  }
+}
+
+@media screen and (max-height: 690px) {
+  #screen-you #youCoverContainer {
+    height: 68px;
+  }
+  #screen-you #youCoverContainer + section {
+    margin-top: -30px;
+  }
+  #screen-you #youCoverContainer + section .w-\[82px\].h-\[82px\] {
+    width: 62px;
+    height: 62px;
+  }
+  #screen-you #youCoverContainer + section .pt-6 {
+    padding-top: 12px;
+  }
+  #screen-you #youProfileLocationRow {
+    margin-top: 4px;
+  }
+  #screen-you #youProfileLocationRow > div + div {
+    margin-top: 2px;
+  }
+  #screen-you #youProfileBio {
+    margin-top: 4px;
+    line-height: 1.3;
+  }
+  #screen-you > main > section[aria-labelledby="journal-heading"] {
+    margin-top: 10px;
+  }
+  #screen-you #youJournalCard {
+    padding: 10px 12px;
+  }
+  #screen-you .you-journal-title {
+    font-size: 15px;
+    margin-top: 2px;
+  }
+  #screen-you #youJournalCard p {
+    margin-top: 2px;
+    line-height: 1.3;
+  }
+  #screen-you .you-journal-strip {
+    margin-top: 8px;
+    gap: 6px;
+  }
+  #screen-you #youJournalCard button[aria-label="Open full journal"] {
+    margin-top: 8px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+  }
+  #screen-you #youMomentsSection {
+    margin-top: 10px;
+  }
+  #screen-you #youMomentsSection + div {
+    margin-top: 6px;
+  }
+  #screen-you .you-moment-card {
+    height: 132px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .you-journal-tile,
   .you-moment-card { transition: none; }
