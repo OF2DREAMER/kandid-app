@@ -4271,26 +4271,33 @@ import threading
 
 class RateLimiter:
     """Thread-safe sliding-window in-memory rate limiter for abuse mitigation"""
-    # D4-04: amortized selective TTL cleanup with exact per-key deadlines and
-    # a hard bucket cap. When MAX_BUCKETS is reached with all active buckets,
-    # new keys fail closed (return False) rather than evicting active lockouts.
+    # D4-04: amortized selective TTL cleanup with exact per-key deadlines, a
+    # hard bucket cap, and a sweep cooldown. When max_buckets is reached with
+    # all active buckets, new keys fail closed (return False) rather than
+    # evicting active lockouts. Cooldown trades up to SWEEP_COOLDOWN_SECONDS of
+    # delayed reclamation for immunity against O(N) sweep amplification under
+    # lock contention during capacity-exhaustion floods.
     # MAX_WINDOW_SECONDS remains the conservative fallback for unrecorded keys.
     MAX_WINDOW_SECONDS = 60
     MAX_BUCKETS = 10000
+    SWEEP_COOLDOWN_SECONDS = 1.0
     CLEANUP_INTERVAL = 512  # sweep at most once per 512 checks (amortized)
 
-    def __init__(self):
+    def __init__(self, max_buckets: int = None):
         self.lock = threading.Lock()
+        self.max_buckets = self.MAX_BUCKETS if max_buckets is None else max(1, int(max_buckets))
         self.buckets = {}
         self._expires = {}
         self._ops = 0
+        self._last_sweep_at = None
 
     def clear(self):
-        """Clear all rate-limit buckets and deadline metadata under the lock."""
+        """Clear all rate-limit buckets, deadlines, and sweep state under the lock."""
         with self.lock:
             self.buckets.clear()
             self._expires.clear()
             self._ops = 0
+            self._last_sweep_at = None
 
     def check_rate_limit(self, key: str, max_requests: int, window_seconds: int) -> bool:
         now = time.time()
@@ -4300,10 +4307,12 @@ class RateLimiter:
             self._ops += 1
             if self._ops % self.CLEANUP_INTERVAL == 0:
                 self._sweep_expired(now)
-            if key not in self.buckets and len(self.buckets) >= self.MAX_BUCKETS:
-                # Reclaim expired entries first before enforcing capacity.
-                self._sweep_expired(now)
-                if len(self.buckets) >= self.MAX_BUCKETS:
+            if key not in self.buckets and len(self.buckets) >= self.max_buckets:
+                # Reclaim expired entries at most once per SWEEP_COOLDOWN_SECONDS
+                # to prevent O(N) global-lock CPU amplification at capacity.
+                if self._last_sweep_at is None or (now - self._last_sweep_at) >= self.SWEEP_COOLDOWN_SECONDS:
+                    self._sweep_expired(now)
+                if len(self.buckets) >= self.max_buckets:
                     # Fail closed for new keys rather than evicting active lockouts.
                     return False
             history = self.buckets.get(key, [])
@@ -4329,6 +4338,7 @@ class RateLimiter:
         deadline was recorded), so active short- and long-window rate limits
         can never be reset by a sweep. Orphan deadline entries are also pruned.
         """
+        self._last_sweep_at = now
         for key in list(self.buckets.keys()):
             history = self.buckets.get(key)
             deadline = self._expires.get(key)
@@ -4342,6 +4352,9 @@ class RateLimiter:
                 del self._expires[key]
 
 rate_limiter = RateLimiter()
+# Isolate unauthenticated 900s identifier-keyed forgot-password limits so
+# attacker-controlled identifier churn cannot starve login, OTP, capture, or chat.
+forgot_pw_id_rate_limiter = RateLimiter(max_buckets=5000)
 
 ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/jpg"}
 ALLOWED_AUDIO_MIMES = {"audio/webm", "audio/mp4", "audio/mpeg", "audio/ogg", "audio/wav", "audio/x-m4a", "video/webm"}
@@ -22362,7 +22375,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             # Rate limit reset requests per identifier (3 requests per 15 minutes) uniformly
             # for both existing and non-existing accounts, preventing rate-limit based account enumeration.
-            if not rate_limiter.check_rate_limit(f"forgot_pw_id:{normalized_id}", max_requests=3, window_seconds=900):
+            if not forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:{normalized_id}", max_requests=3, window_seconds=900):
                 return self.send_json(429, {
                     "success": False,
                     "error_code": "OTP_RATE_LIMITED",

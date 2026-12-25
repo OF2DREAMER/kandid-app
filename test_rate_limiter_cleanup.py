@@ -334,10 +334,12 @@ class TestLongWindowPreservation(LimiterTestBase):
         self.assertTrue(self.rl.check_rate_limit("k1", 5, 900))
         self.assertTrue(self.rl.check_rate_limit("k2", 5, 60))
         self.rl._ops = 123
+        self.rl._last_sweep_at = self.clock.t
         self.rl.clear()
         self.assertEqual(self.rl.buckets, {})
         self.assertEqual(self.rl._expires, {})
         self.assertEqual(self.rl._ops, 0)
+        self.assertIsNone(self.rl._last_sweep_at)
 
     def test_20_orphan_expires_entries_pruned_on_sweep(self):
         self.assertTrue(self.rl.check_rate_limit("orphan_a", 3, 900))
@@ -354,9 +356,7 @@ class TestLongWindowPreservation(LimiterTestBase):
         self.assertIn("live", self.rl._expires)
 
     def test_21_capacity_cap_reclaims_expired_and_never_evicts_active_lockouts(self):
-        orig_cap = RateLimiter.MAX_BUCKETS
-        self.addCleanup(setattr, RateLimiter, "MAX_BUCKETS", orig_cap)
-        RateLimiter.MAX_BUCKETS = 50
+        self.rl = RateLimiter(max_buckets=50)
 
         # Active security lockout key
         locked = "admin_login_1.2.3.4_root"
@@ -417,6 +417,78 @@ class TestLongWindowPreservation(LimiterTestBase):
         self.force_sweep()
         self.assertNotIn(key, self.rl.buckets)
         self.assertNotIn(key, self.rl._expires)
+
+
+class TestNamespaceIsolationAndCooldown(LimiterTestBase):
+    """Namespace isolation for forgot_pw_id and sweep cooldown at capacity."""
+
+    def test_24_forgot_pw_id_exhaustion_does_not_block_login_or_capture(self):
+        fp_rl = server.RateLimiter(max_buckets=50)
+        main_rl = server.RateLimiter(max_buckets=50)
+        with mock.patch.object(server, "forgot_pw_id_rate_limiter", fp_rl), \
+             mock.patch.object(server, "rate_limiter", main_rl):
+            for i in range(50):
+                self.assertTrue(server.forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:u{i}", 3, 900))
+            # Exhausted forgot-password limiter denies new churn keys
+            self.assertFalse(server.forgot_pw_id_rate_limiter.check_rate_limit("forgot_pw_id:overflow", 3, 900))
+            # Unrelated endpoints on main rate_limiter remain completely unaffected
+            self.assertTrue(server.rate_limiter.check_rate_limit("login:203.0.113.5", 10, 60))
+            self.assertTrue(server.rate_limiter.check_rate_limit("moments_capture:u_legit", 15, 60))
+            self.assertEqual(len(main_rl.buckets), 2)
+
+    def test_25_server_routes_forgot_pw_id_to_dedicated_limiter(self):
+        with open(SERVER_PY, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("forgot_pw_id_rate_limiter = RateLimiter(max_buckets=5000)", src)
+        self.assertIn('forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:{normalized_id}", max_requests=3, window_seconds=900)', src)
+        self.assertNotIn('rate_limiter.check_rate_limit(f"forgot_pw_id:', src.replace("forgot_pw_id_rate_limiter.check_rate_limit", ""))
+
+    def test_26_capacity_sweep_cooldown_prevents_repeated_full_sweeps(self):
+        rl = RateLimiter(max_buckets=20)
+        for i in range(20):
+            self.assertTrue(rl.check_rate_limit(f"login:ip{i}", 10, 60))
+
+        sweep_calls = [0]
+        orig_sweep = rl._sweep_expired
+
+        def counting_sweep(now_val):
+            sweep_calls[0] += 1
+            return orig_sweep(now_val)
+
+        rl._sweep_expired = counting_sweep
+        # 200 rejected new keys inside the 1.0s cooldown must run AT MOST 1 sweep
+        for i in range(200):
+            self.assertFalse(rl.check_rate_limit(f"login:flood{i}", 10, 60))
+            self.clock.advance(0.002)  # 0.4s total elapsed < 1.0s cooldown
+        self.assertEqual(sweep_calls[0], 1)
+
+        # Once expired AND cooldown elapsed, next new key reclaims expired entries
+        self.clock.advance(61.0)
+        self.assertTrue(rl.check_rate_limit("login:recovered", 10, 60))
+        self.assertEqual(sweep_calls[0], 2)
+        self.assertEqual(len(rl.buckets), 1)
+
+    def test_27_concurrent_new_key_burst_never_exceeds_max_buckets_or_evicts_lockout(self):
+        rl = RateLimiter(max_buckets=40)
+        locked = "admin_login_1.2.3.4_root"
+        for _ in range(5):
+            self.assertTrue(rl.check_rate_limit(locked, 5, 900))
+        self.assertFalse(rl.check_rate_limit(locked, 5, 900))
+
+        def worker(tid):
+            for i in range(100):
+                rl.check_rate_limit(f"churn:{tid}:{i}", 3, 900)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+        self.assertFalse(any(th.is_alive() for th in threads))
+        self.assertLessEqual(len(rl.buckets), 40)
+        self.assertLessEqual(len(rl._expires), 40)
+        self.assertIn(locked, rl.buckets)
+        self.assertFalse(rl.check_rate_limit(locked, 5, 900))
 
 
 if __name__ == "__main__":
