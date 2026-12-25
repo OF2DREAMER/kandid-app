@@ -22207,27 +22207,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.close()
             return self.send_json(200, {"success": True, "community_id": actual_cid, "notification_mode": mode})
 
-        if path == "/api/auth/signup":
-            email = body.get("email", "").strip().lower()
-            handle = body.get("handle", "").strip().lower()
-            name = body.get("name", "Student")
-            password = body.get("password", "pass123")
-
-            pw, salt = hash_password(password)
-            uid = "u_" + secrets.token_hex(6)
-            conn = get_db()
-            try:
-                conn.execute("""
-                    INSERT INTO users (id, email, handle, name, password_hash, salt, role)
-                    VALUES (?, ?, ?, ?, ?, ?, 'student')
-                """, (uid, email, handle, name, pw, salt))
-                conn.commit()
-                conn.close()
-                return self.send_json(201, {"success": True, "userId": uid})
-            except Exception as e:
-                conn.close()
-                return self.send_json(400, {"error": str(e)})
-
         if path == "/api/auth/send-otp":
             email = (body.get("email") or "").strip().lower()
             if not email or "@" not in email:
