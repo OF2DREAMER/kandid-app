@@ -286,5 +286,50 @@ class TestConcurrency(LimiterTestBase):
         self.assertLessEqual(sum(1 for r in results if r), 4 * 10 + 16)
 
 
+class TestLongWindowPreservation(LimiterTestBase):
+    """Long-window limiters (e.g. 900s admin login / forgot-password OTP) must not reset after 60s."""
+
+    def test_17_long_window_bucket_survives_sweep_until_window_expires(self):
+        fp_key = "forgot_pw_id:user@example.com"
+        admin_key = "admin_login_1.2.3.4_admin"
+        for _ in range(3):
+            self.assertTrue(self.rl.check_rate_limit(fp_key, 3, 900))
+        self.assertFalse(self.rl.check_rate_limit(fp_key, 3, 900))
+        for _ in range(5):
+            self.assertTrue(self.rl.check_rate_limit(admin_key, 5, 900))
+        self.assertFalse(self.rl.check_rate_limit(admin_key, 5, 900))
+
+        for delta in (61, 240, 598):  # cumulative 61s, 301s, 899s
+            self.clock.advance(delta)
+            self.force_sweep()
+            self.assertIn(fp_key, self.rl.buckets)
+            self.assertIn(admin_key, self.rl.buckets)
+            self.assertFalse(self.rl.check_rate_limit(fp_key, 3, 900))
+            self.assertFalse(self.rl.check_rate_limit(admin_key, 5, 900))
+
+        self.clock.advance(2)  # cumulative 901s -> window expired
+        self.force_sweep()
+        self.assertNotIn(fp_key, self.rl.buckets)
+        self.assertNotIn(admin_key, self.rl.buckets)
+        self.assertNotIn(fp_key, self.rl._windows)
+        self.assertNotIn(admin_key, self.rl._windows)
+        self.assertTrue(self.rl.check_rate_limit(fp_key, 3, 900))
+        self.assertTrue(self.rl.check_rate_limit(admin_key, 5, 900))
+
+    def test_18_short_window_swept_while_long_window_kept(self):
+        short_key = "login:1.2.3.4"
+        long_key = "forgot_pw_id:alice"
+        self.assertTrue(self.rl.check_rate_limit(short_key, 10, 60))
+        for _ in range(3):
+            self.assertTrue(self.rl.check_rate_limit(long_key, 3, 900))
+
+        self.clock.advance(61)
+        self.trigger_amortized_sweep(probe_key="__probe__")
+        self.assertNotIn(short_key, self.rl.buckets)
+        self.assertNotIn(short_key, self.rl._windows)
+        self.assertIn(long_key, self.rl.buckets)
+        self.assertFalse(self.rl.check_rate_limit(long_key, 3, 900))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

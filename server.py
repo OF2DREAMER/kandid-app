@@ -4271,17 +4271,17 @@ import threading
 
 class RateLimiter:
     """Thread-safe sliding-window in-memory rate limiter for abuse mitigation"""
-    # D4-04: amortized selective TTL cleanup. Every current call site uses a
-    # 60-second window, so a bucket whose newest timestamp is older than
-    # MAX_WINDOW_SECONDS can never become active again and is safe to delete.
-    # Active buckets (recent timestamps) are never touched, so a sweep can
-    # never reset an in-flight rate limit.
+    # D4-04: amortized selective TTL cleanup. Tracks each key's configured
+    # window so long-window limiters (e.g. 900s admin login / forgot-password)
+    # are never swept prematurely, while short-window keys still expire promptly.
+    # MAX_WINDOW_SECONDS remains the conservative fallback for unrecorded keys.
     MAX_WINDOW_SECONDS = 60
     CLEANUP_INTERVAL = 512  # sweep at most once per 512 checks (amortized)
 
     def __init__(self):
         self.lock = threading.Lock()
         self.buckets = {}
+        self._windows = {}
         self._ops = 0
 
     def check_rate_limit(self, key: str, max_requests: int, window_seconds: int) -> bool:
@@ -4292,6 +4292,9 @@ class RateLimiter:
             self._ops += 1
             if self._ops % self.CLEANUP_INTERVAL == 0:
                 self._sweep_expired(now)
+            prev_window = self._windows.get(key, 0)
+            if window_seconds > prev_window:
+                self._windows[key] = window_seconds
             history = self.buckets.get(key, [])
             valid_history = [t for t in history if now - t < window_seconds]
             if len(valid_history) >= max_requests:
@@ -4305,17 +4308,16 @@ class RateLimiter:
         """D4-04: delete only buckets that can never be active again.
 
         Caller must hold self.lock. A bucket is deleted only when it is empty
-        or its newest timestamp is older than MAX_WINDOW_SECONDS (the maximum
-        window any call site configures). Such a bucket can never contribute a
-        valid timestamp to any future check, so deleting it cannot reset an
-        active rate limit. Per-key deletion only — self.buckets is never
-        cleared or rebuilt.
+        or its newest timestamp is older than that key's configured window
+        (falling back to MAX_WINDOW_SECONDS if unset), so active short- and
+        long-window rate limits can never be reset by a sweep.
         """
-        cutoff = now - self.MAX_WINDOW_SECONDS
         for key in list(self.buckets.keys()):
             history = self.buckets.get(key)
-            if not history or history[-1] < cutoff:
+            bucket_window = self._windows.get(key, self.MAX_WINDOW_SECONDS)
+            if not history or history[-1] < (now - bucket_window):
                 del self.buckets[key]
+                self._windows.pop(key, None)
 
 rate_limiter = RateLimiter()
 
