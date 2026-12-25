@@ -4271,18 +4271,26 @@ import threading
 
 class RateLimiter:
     """Thread-safe sliding-window in-memory rate limiter for abuse mitigation"""
-    # D4-04: amortized selective TTL cleanup. Tracks each key's configured
-    # window so long-window limiters (e.g. 900s admin login / forgot-password)
-    # are never swept prematurely, while short-window keys still expire promptly.
+    # D4-04: amortized selective TTL cleanup with exact per-key deadlines and
+    # a hard bucket cap. When MAX_BUCKETS is reached with all active buckets,
+    # new keys fail closed (return False) rather than evicting active lockouts.
     # MAX_WINDOW_SECONDS remains the conservative fallback for unrecorded keys.
     MAX_WINDOW_SECONDS = 60
+    MAX_BUCKETS = 10000
     CLEANUP_INTERVAL = 512  # sweep at most once per 512 checks (amortized)
 
     def __init__(self):
         self.lock = threading.Lock()
         self.buckets = {}
-        self._windows = {}
+        self._expires = {}
         self._ops = 0
+
+    def clear(self):
+        """Clear all rate-limit buckets and deadline metadata under the lock."""
+        with self.lock:
+            self.buckets.clear()
+            self._expires.clear()
+            self._ops = 0
 
     def check_rate_limit(self, key: str, max_requests: int, window_seconds: int) -> bool:
         now = time.time()
@@ -4292,9 +4300,12 @@ class RateLimiter:
             self._ops += 1
             if self._ops % self.CLEANUP_INTERVAL == 0:
                 self._sweep_expired(now)
-            prev_window = self._windows.get(key, 0)
-            if window_seconds > prev_window:
-                self._windows[key] = window_seconds
+            if key not in self.buckets and len(self.buckets) >= self.MAX_BUCKETS:
+                # Reclaim expired entries first before enforcing capacity.
+                self._sweep_expired(now)
+                if len(self.buckets) >= self.MAX_BUCKETS:
+                    # Fail closed for new keys rather than evicting active lockouts.
+                    return False
             history = self.buckets.get(key, [])
             valid_history = [t for t in history if now - t < window_seconds]
             if len(valid_history) >= max_requests:
@@ -4302,22 +4313,33 @@ class RateLimiter:
                 return False
             valid_history.append(now)
             self.buckets[key] = valid_history
+            # Track exact deadline over admitted timestamps: cannot shorten an
+            # active longer lockout and never pins a reused key at the old max.
+            prev_exp = self._expires.get(key, 0.0)
+            cand_exp = now + window_seconds
+            if cand_exp > prev_exp:
+                self._expires[key] = cand_exp
             return True
 
     def _sweep_expired(self, now: float):
         """D4-04: delete only buckets that can never be active again.
 
         Caller must hold self.lock. A bucket is deleted only when it is empty
-        or its newest timestamp is older than that key's configured window
-        (falling back to MAX_WINDOW_SECONDS if unset), so active short- and
-        long-window rate limits can never be reset by a sweep.
+        or past its exact deadline (falling back to MAX_WINDOW_SECONDS if no
+        deadline was recorded), so active short- and long-window rate limits
+        can never be reset by a sweep. Orphan deadline entries are also pruned.
         """
         for key in list(self.buckets.keys()):
             history = self.buckets.get(key)
-            bucket_window = self._windows.get(key, self.MAX_WINDOW_SECONDS)
-            if not history or history[-1] < (now - bucket_window):
+            deadline = self._expires.get(key)
+            if not history or (
+                now > deadline if deadline is not None else history[-1] < (now - self.MAX_WINDOW_SECONDS)
+            ):
                 del self.buckets[key]
-                self._windows.pop(key, None)
+                self._expires.pop(key, None)
+        for key in list(self._expires.keys()):
+            if key not in self.buckets:
+                del self._expires[key]
 
 rate_limiter = RateLimiter()
 

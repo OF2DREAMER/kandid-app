@@ -311,8 +311,8 @@ class TestLongWindowPreservation(LimiterTestBase):
         self.force_sweep()
         self.assertNotIn(fp_key, self.rl.buckets)
         self.assertNotIn(admin_key, self.rl.buckets)
-        self.assertNotIn(fp_key, self.rl._windows)
-        self.assertNotIn(admin_key, self.rl._windows)
+        self.assertNotIn(fp_key, self.rl._expires)
+        self.assertNotIn(admin_key, self.rl._expires)
         self.assertTrue(self.rl.check_rate_limit(fp_key, 3, 900))
         self.assertTrue(self.rl.check_rate_limit(admin_key, 5, 900))
 
@@ -326,9 +326,97 @@ class TestLongWindowPreservation(LimiterTestBase):
         self.clock.advance(61)
         self.trigger_amortized_sweep(probe_key="__probe__")
         self.assertNotIn(short_key, self.rl.buckets)
-        self.assertNotIn(short_key, self.rl._windows)
+        self.assertNotIn(short_key, self.rl._expires)
         self.assertIn(long_key, self.rl.buckets)
         self.assertFalse(self.rl.check_rate_limit(long_key, 3, 900))
+
+    def test_19_clear_resets_buckets_and_deadlines(self):
+        self.assertTrue(self.rl.check_rate_limit("k1", 5, 900))
+        self.assertTrue(self.rl.check_rate_limit("k2", 5, 60))
+        self.rl._ops = 123
+        self.rl.clear()
+        self.assertEqual(self.rl.buckets, {})
+        self.assertEqual(self.rl._expires, {})
+        self.assertEqual(self.rl._ops, 0)
+
+    def test_20_orphan_expires_entries_pruned_on_sweep(self):
+        self.assertTrue(self.rl.check_rate_limit("orphan_a", 3, 900))
+        self.assertTrue(self.rl.check_rate_limit("orphan_b", 3, 60))
+        self.assertTrue(self.rl.check_rate_limit("live", 3, 900))
+        # Simulate external direct deletion/mutation of buckets
+        del self.rl.buckets["orphan_a"]
+        del self.rl.buckets["orphan_b"]
+        self.assertIn("orphan_a", self.rl._expires)
+        self.force_sweep()
+        self.assertNotIn("orphan_a", self.rl._expires)
+        self.assertNotIn("orphan_b", self.rl._expires)
+        self.assertIn("live", self.rl.buckets)
+        self.assertIn("live", self.rl._expires)
+
+    def test_21_capacity_cap_reclaims_expired_and_never_evicts_active_lockouts(self):
+        orig_cap = RateLimiter.MAX_BUCKETS
+        self.addCleanup(setattr, RateLimiter, "MAX_BUCKETS", orig_cap)
+        RateLimiter.MAX_BUCKETS = 50
+
+        # Active security lockout key
+        locked = "admin_login_1.2.3.4_root"
+        for _ in range(5):
+            self.assertTrue(self.rl.check_rate_limit(locked, 5, 900))
+        self.assertFalse(self.rl.check_rate_limit(locked, 5, 900))
+
+        # Fill remaining 49 slots with active keys
+        for i in range(49):
+            self.assertTrue(self.rl.check_rate_limit(f"forgot_pw_id:u{i}", 3, 900))
+        self.assertEqual(len(self.rl.buckets), 50)
+
+        # New key under full active capacity fails closed and never evicts lockout
+        self.assertFalse(self.rl.check_rate_limit("forgot_pw_id:overflow", 3, 900))
+        self.assertEqual(len(self.rl.buckets), 50)
+        self.assertIn(locked, self.rl.buckets)
+        self.assertFalse(self.rl.check_rate_limit(locked, 5, 900))
+
+        # Advance 61s with one short-window key added after clearing 1 slot:
+        # verify expired slots are reclaimed before denying new keys.
+        self.rl.clear()
+        for i in range(50):
+            self.assertTrue(self.rl.check_rate_limit(f"login:old{i}", 10, 60))
+        self.assertFalse(self.rl.check_rate_limit("login:while_full", 10, 60))
+        self.clock.advance(61)
+        self.assertTrue(self.rl.check_rate_limit("login:after_expiry", 10, 60))
+        self.assertEqual(len(self.rl.buckets), 1)
+
+    def test_22_shorter_window_reuse_neither_shortens_lockout_nor_repins_to_900s(self):
+        key = "mixed:user"
+        # At t=0: admit with 900s -> deadline t=900
+        self.assertTrue(self.rl.check_rate_limit(key, 5, 900))
+        # At t=10: shorter 60s window must NOT shorten the t=900 deadline
+        self.clock.advance(10)
+        self.assertTrue(self.rl.check_rate_limit(key, 5, 60))
+        self.clock.advance(70)  # t=80 (past 10+60=70, before 900)
+        self.force_sweep()
+        self.assertIn(key, self.rl.buckets)
+
+        # At t=890: reuse with 60s -> deadline should be 890+60=950 (NOT 890+900=1790)
+        self.clock.advance(810)  # t=890
+        self.assertTrue(self.rl.check_rate_limit(key, 5, 60))
+        self.clock.advance(59)  # t=949 -> still kept
+        self.force_sweep()
+        self.assertIn(key, self.rl.buckets)
+        self.clock.advance(2)  # t=951 -> expired cleanly without 900s re-pinning
+        self.force_sweep()
+        self.assertNotIn(key, self.rl.buckets)
+        self.assertNotIn(key, self.rl._expires)
+
+    def test_23_boundary_exact_deadline_kept_and_one_second_later_swept(self):
+        key = "edge:900"
+        self.assertTrue(self.rl.check_rate_limit(key, 3, 900))
+        self.clock.advance(900)  # now == deadline -> conservative keep
+        self.force_sweep()
+        self.assertIn(key, self.rl.buckets)
+        self.clock.advance(1)  # now > deadline -> swept
+        self.force_sweep()
+        self.assertNotIn(key, self.rl.buckets)
+        self.assertNotIn(key, self.rl._expires)
 
 
 if __name__ == "__main__":
