@@ -40,7 +40,6 @@ jobs:
 
       - name: Run core regression suites
         env:
-          ENVIRONMENT: development
           DATABASE_URL: ""
         run: |
           python test_rate_limiter_cleanup.py
