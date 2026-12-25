@@ -228,6 +228,50 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
         offenders = _find_raw_forwarding_header_reads(rogue)
         self.assertTrue(any("rogue_handler" in item and "X-Forwarded-For" in item for item in offenders), offenders)
 
+    def test_ast_scanner_rejects_invalid_proxy_gates(self):
+        cases = [
+            ("negated", 'def f(headers, _trusted_proxy_req):\n    if not _trusted_proxy_req:\n        return headers.get("CF-Region", "")\n'),
+            ("tautology_or_true", 'def f(headers, _trusted_proxy_req):\n    if True or _trusted_proxy_req:\n        return headers.get("CF-Region", "")\n'),
+            ("unsafe_or_false", 'def f(headers, _trusted_proxy_req):\n    if False or _trusted_proxy_req:\n        return headers.get("CF-Region", "")\n'),
+            ("unsafe_or_var", 'def f(headers, flag, _trusted_proxy_req):\n    return headers.get("CF-Region", "") if (flag or _trusted_proxy_req) else ""\n'),
+            ("else_branch", 'def f(headers, _trusted_proxy_req):\n    if _trusted_proxy_req:\n        return ""\n    else:\n        return headers.get("CF-Region", "")\n'),
+            ("ifexp_else", 'def f(headers, _trusted_proxy_req):\n    return "" if _trusted_proxy_req else headers.get("CF-Region", "")\n'),
+            ("same_func_unrelated_branch", 'def f(headers, _trusted_proxy_req):\n    if _trusted_proxy_req:\n        pass\n    return headers.get("CF-Region", "")\n'),
+            ("nested_def_does_not_inherit_gate", 'def f(headers, _trusted_proxy_req):\n    if _trusted_proxy_req:\n        def inner():\n            return headers.get("CF-Region", "")\n        return inner\n'),
+        ]
+        for label, code in cases:
+            with self.subTest(label=label):
+                offenders = _find_raw_forwarding_header_reads(code)
+                self.assertTrue(offenders, f"Expected scanner to reject {label}")
+                self.assertTrue(any("CF-Region" in item for item in offenders), offenders)
+
+        # Positive AND guard remains accepted
+        valid_and = 'def f(headers, extra_ok, _trusted_proxy_req):\n    if extra_ok and _trusted_proxy_req:\n        return headers.get("CF-Region", "")\n'
+        self.assertEqual(_find_raw_forwarding_header_reads(valid_and), [])
+
+    def test_ast_scanner_catches_case_indirection_getattr_and_cf_connecting_ip(self):
+        cases = [
+            ("lower_xff", 'def f(h):\n    return h.get("x-forwarded-for", "")\n', "f", "x-forwarded-for"),
+            ("mixed_xff", 'def f(h):\n    return h.get("X-fOrWaRdEd-FoR", "")\n', "f", "X-fOrWaRdEd-FoR"),
+            ("lower_city", 'def f(h):\n    return h.get("cf-ipcity", "")\n', "f", "cf-ipcity"),
+            ("lower_region", 'def f(h):\n    return h.get("cf-region", "")\n', "f", "cf-region"),
+            ("lower_region_code", 'def f(h):\n    return h.get("cf-region-code", "")\n', "f", "cf-region-code"),
+            ("mixed_cf_conn_in_helper", 'def _client_ip_for_rate_limit(h):\n    return h.get("Cf-CoNnEcTiNg-Ip", "")\n', "_client_ip_for_rate_limit", "Cf-CoNnEcTiNg-Ip"),
+            ("local_const_get", 'def f(h):\n    hdr = "X-Forwarded-For"\n    return h.get(hdr, "")\n', "f", "X-Forwarded-For"),
+            ("module_const_get", 'HDR = "x-forwarded-for"\ndef f(h):\n    return h.get(HDR, "")\n', "f", "x-forwarded-for"),
+            ("const_subscript", 'def f(headers):\n    hdr = "X-Forwarded-For"\n    return headers[hdr]\n', "f", "X-Forwarded-For"),
+            ("aliased_obj_get", 'def f(headers):\n    h = headers\n    return h.get("X-Forwarded-For", "")\n', "f", "X-Forwarded-For"),
+            ("getattr_get", 'def f(h):\n    return getattr(h, "get")("X-Forwarded-For", "")\n', "f", "X-Forwarded-For"),
+            ("getattr_const_method", 'def f(h):\n    m = "get_all"\n    hdr = "X-Forwarded-For"\n    return getattr(h, m)(hdr)\n', "f", "X-Forwarded-For"),
+        ]
+        for label, code, expected_fn, expected_hdr in cases:
+            with self.subTest(label=label):
+                offenders = _find_raw_forwarding_header_reads(code)
+                self.assertTrue(
+                    any(expected_fn in item and expected_hdr in item for item in offenders),
+                    f"{label}: expected ({expected_fn}, {expected_hdr}) in {offenders}",
+                )
+
     def test_trusted_proxy_admin_audit_and_capture_use_right_to_left_xff_not_cf_connecting_ip(self):
         # Controlled synthetic test CIDRs only. Production Render/Cloudflare
         # edge topology remains UNVERIFIED; do not assume Cloudflare always
@@ -367,69 +411,122 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
 
 
 def _find_raw_forwarding_header_reads(source):
-    """AST-based check for raw forwarding-header reads regardless of line numbers."""
+    """AST-based check for raw forwarding-header reads regardless of line numbers.
+
+    Intentionally limited to statically resolvable string literals, simple
+    module/local constant bindings, aliased header objects via method/subscript
+    calls, and getattr(obj, "get"|"get_all")(header). Arbitrary dynamic runtime
+    expressions (e.g. string assembly or cross-module constants) are outside
+    static AST analysis.
+    """
     tree = ast.parse(source)
     watched_headers = {
-        "X-Forwarded-For",
-        "CF-Connecting-IP",
-        "CF-IPCity",
-        "CF-Region",
-        "CF-Region-Code",
+        "x-forwarded-for",
+        "cf-connecting-ip",
+        "cf-ipcity",
+        "cf-region",
+        "cf-region-code",
     }
     offenders = []
 
-    def _is_trusted_proxy_test(expr):
-        for sub in ast.walk(expr):
-            if isinstance(sub, ast.Name) and sub.id == "_trusted_proxy_req":
-                return True
-            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "_request_came_through_trusted_proxy":
-                return True
+    def _is_positive_trusted_proxy_test(expr):
+        if isinstance(expr, ast.Name) and expr.id == "_trusted_proxy_req":
+            return True
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "_request_came_through_trusted_proxy":
+            return True
+        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+            return any(_is_positive_trusted_proxy_test(v) for v in expr.values)
+        # Reject UnaryOp(Not), BoolOp(Or), and arbitrary expressions.
         return False
 
-    def _header_name_from_node(node):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr in ("get", "get_all") and node.args:
-                arg0 = node.args[0]
-                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and arg0.value in watched_headers:
-                    return arg0.value
-        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-            if node.slice.value in watched_headers:
-                return node.slice.value
+    def _resolve_str(expr, consts):
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.Name) and expr.id in consts:
+            return consts[expr.id]
         return None
 
-    def _visit(node, func_name, gated_by_proxy):
-        next_func = func_name
+    def _record_binding(target, value, consts):
+        if not isinstance(target, ast.Name):
+            return
+        resolved = _resolve_str(value, consts)
+        if resolved is not None:
+            consts[target.id] = resolved
+        else:
+            consts.pop(target.id, None)
+
+    def _header_name_from_node(node, consts):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in ("get", "get_all") and node.args:
+                resolved = _resolve_str(node.args[0], consts)
+                if resolved is not None and resolved.lower() in watched_headers:
+                    return resolved
+            if (
+                isinstance(node.func, ast.Call)
+                and isinstance(node.func.func, ast.Name)
+                and node.func.func.id == "getattr"
+                and len(node.func.args) >= 2
+                and node.args
+            ):
+                method_name = _resolve_str(node.func.args[1], consts)
+                if method_name in ("get", "get_all"):
+                    resolved = _resolve_str(node.args[0], consts)
+                    if resolved is not None and resolved.lower() in watched_headers:
+                        return resolved
+        if isinstance(node, ast.Subscript):
+            resolved = _resolve_str(node.slice, consts)
+            if resolved is not None and resolved.lower() in watched_headers:
+                return resolved
+        return None
+
+    def _visit(node, func_name, gated_by_proxy, consts):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            next_func = node.name
+            # New function scope never inherits an enclosing branch's proxy gate.
+            local_consts = dict(consts)
+            for stmt in node.body:
+                _visit(stmt, node.name, False, local_consts)
+            return
+        if isinstance(node, ast.Assign):
+            _visit(node.value, func_name, gated_by_proxy, consts)
+            for tgt in node.targets:
+                _record_binding(tgt, node.value, consts)
+            return
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            _visit(node.value, func_name, gated_by_proxy, consts)
+            _record_binding(node.target, node.value, consts)
+            return
         if isinstance(node, ast.IfExp):
-            body_gated = gated_by_proxy or _is_trusted_proxy_test(node.test)
-            _visit(node.test, next_func, gated_by_proxy)
-            _visit(node.body, next_func, body_gated)
-            _visit(node.orelse, next_func, gated_by_proxy)
+            body_gated = gated_by_proxy or _is_positive_trusted_proxy_test(node.test)
+            _visit(node.test, func_name, gated_by_proxy, consts)
+            _visit(node.body, func_name, body_gated, dict(consts))
+            _visit(node.orelse, func_name, gated_by_proxy, dict(consts))
             return
         if isinstance(node, ast.If):
-            body_gated = gated_by_proxy or _is_trusted_proxy_test(node.test)
-            _visit(node.test, next_func, gated_by_proxy)
+            body_gated = gated_by_proxy or _is_positive_trusted_proxy_test(node.test)
+            _visit(node.test, func_name, gated_by_proxy, consts)
+            body_consts = dict(consts)
             for stmt in node.body:
-                _visit(stmt, next_func, body_gated)
+                _visit(stmt, func_name, body_gated, body_consts)
+            else_consts = dict(consts)
             for stmt in node.orelse:
-                _visit(stmt, next_func, gated_by_proxy)
+                _visit(stmt, func_name, gated_by_proxy, else_consts)
             return
 
-        hdr = _header_name_from_node(node)
+        hdr = _header_name_from_node(node, consts)
         if hdr is not None:
+            hdr_low = hdr.lower()
             allowed = (
-                (hdr == "X-Forwarded-For" and next_func == "_client_ip_for_rate_limit")
-                or (hdr == "CF-IPCity" and next_func == "_verified_viewer_city")
-                or (hdr in ("CF-Region", "CF-Region-Code") and gated_by_proxy)
+                (hdr_low == "x-forwarded-for" and func_name == "_client_ip_for_rate_limit")
+                or (hdr_low == "cf-ipcity" and func_name == "_verified_viewer_city")
+                or (hdr_low in ("cf-region", "cf-region-code") and gated_by_proxy)
             )
             if not allowed:
-                offenders.append(f"{next_func}:{getattr(node, 'lineno', '?')}: raw {hdr} read")
+                offenders.append(f"{func_name}:{getattr(node, 'lineno', '?')}: raw {hdr} read")
 
         for child in ast.iter_child_nodes(node):
-            _visit(child, next_func, gated_by_proxy)
+            _visit(child, func_name, gated_by_proxy, consts)
 
-    _visit(tree, "<module>", False)
+    _visit(tree, "<module>", False, {})
     return offenders
 
 
