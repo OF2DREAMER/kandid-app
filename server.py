@@ -4271,18 +4271,33 @@ import threading
 
 class RateLimiter:
     """Thread-safe sliding-window in-memory rate limiter for abuse mitigation"""
-    # D4-04: amortized selective TTL cleanup. Every current call site uses a
-    # 60-second window, so a bucket whose newest timestamp is older than
-    # MAX_WINDOW_SECONDS can never become active again and is safe to delete.
-    # Active buckets (recent timestamps) are never touched, so a sweep can
-    # never reset an in-flight rate limit.
+    # D4-04: amortized selective TTL cleanup with exact per-key deadlines, a
+    # hard bucket cap, and a sweep cooldown. When max_buckets is reached with
+    # all active buckets, new keys fail closed (return False) rather than
+    # evicting active lockouts. Cooldown trades up to SWEEP_COOLDOWN_SECONDS of
+    # delayed reclamation for immunity against O(N) sweep amplification under
+    # lock contention during capacity-exhaustion floods.
+    # MAX_WINDOW_SECONDS remains the conservative fallback for unrecorded keys.
     MAX_WINDOW_SECONDS = 60
+    MAX_BUCKETS = 10000
+    SWEEP_COOLDOWN_SECONDS = 1.0
     CLEANUP_INTERVAL = 512  # sweep at most once per 512 checks (amortized)
 
-    def __init__(self):
+    def __init__(self, max_buckets: int = None):
         self.lock = threading.Lock()
+        self.max_buckets = self.MAX_BUCKETS if max_buckets is None else max(1, int(max_buckets))
         self.buckets = {}
+        self._expires = {}
         self._ops = 0
+        self._last_sweep_at = None
+
+    def clear(self):
+        """Clear all rate-limit buckets, deadlines, and sweep state under the lock."""
+        with self.lock:
+            self.buckets.clear()
+            self._expires.clear()
+            self._ops = 0
+            self._last_sweep_at = None
 
     def check_rate_limit(self, key: str, max_requests: int, window_seconds: int) -> bool:
         now = time.time()
@@ -4292,6 +4307,14 @@ class RateLimiter:
             self._ops += 1
             if self._ops % self.CLEANUP_INTERVAL == 0:
                 self._sweep_expired(now)
+            if key not in self.buckets and len(self.buckets) >= self.max_buckets:
+                # Reclaim expired entries at most once per SWEEP_COOLDOWN_SECONDS
+                # to prevent O(N) global-lock CPU amplification at capacity.
+                if self._last_sweep_at is None or (now - self._last_sweep_at) >= self.SWEEP_COOLDOWN_SECONDS:
+                    self._sweep_expired(now)
+                if len(self.buckets) >= self.max_buckets:
+                    # Fail closed for new keys rather than evicting active lockouts.
+                    return False
             history = self.buckets.get(key, [])
             valid_history = [t for t in history if now - t < window_seconds]
             if len(valid_history) >= max_requests:
@@ -4299,25 +4322,39 @@ class RateLimiter:
                 return False
             valid_history.append(now)
             self.buckets[key] = valid_history
+            # Track exact deadline over admitted timestamps: cannot shorten an
+            # active longer lockout and never pins a reused key at the old max.
+            prev_exp = self._expires.get(key, 0.0)
+            cand_exp = now + window_seconds
+            if cand_exp > prev_exp:
+                self._expires[key] = cand_exp
             return True
 
     def _sweep_expired(self, now: float):
         """D4-04: delete only buckets that can never be active again.
 
         Caller must hold self.lock. A bucket is deleted only when it is empty
-        or its newest timestamp is older than MAX_WINDOW_SECONDS (the maximum
-        window any call site configures). Such a bucket can never contribute a
-        valid timestamp to any future check, so deleting it cannot reset an
-        active rate limit. Per-key deletion only — self.buckets is never
-        cleared or rebuilt.
+        or past its exact deadline (falling back to MAX_WINDOW_SECONDS if no
+        deadline was recorded), so active short- and long-window rate limits
+        can never be reset by a sweep. Orphan deadline entries are also pruned.
         """
-        cutoff = now - self.MAX_WINDOW_SECONDS
+        self._last_sweep_at = now
         for key in list(self.buckets.keys()):
             history = self.buckets.get(key)
-            if not history or history[-1] < cutoff:
+            deadline = self._expires.get(key)
+            if not history or (
+                now > deadline if deadline is not None else history[-1] < (now - self.MAX_WINDOW_SECONDS)
+            ):
                 del self.buckets[key]
+                self._expires.pop(key, None)
+        for key in list(self._expires.keys()):
+            if key not in self.buckets:
+                del self._expires[key]
 
 rate_limiter = RateLimiter()
+# Isolate unauthenticated 900s identifier-keyed forgot-password limits so
+# attacker-controlled identifier churn cannot starve login, OTP, capture, or chat.
+forgot_pw_id_rate_limiter = RateLimiter(max_buckets=5000)
 
 ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/jpg"}
 ALLOWED_AUDIO_MIMES = {"audio/webm", "audio/mp4", "audio/mpeg", "audio/ogg", "audio/wav", "audio/x-m4a", "video/webm"}
@@ -22315,9 +22352,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if not raw_id:
                 return self.send_json(400, {"success": False, "error_code": "INVALID_INPUT", "error": "Username or registered email is required"})
 
-            # Rate limit reset requests per identifier (3 requests per 15 minutes) uniformly
-            # for both existing and non-existing accounts, preventing rate-limit based account enumeration.
-            if not rate_limiter.check_rate_limit(f"forgot_pw_id:{normalized_id}", max_requests=3, window_seconds=900):
+            # Rate limit reset requests per canonical identifier (3 requests per 15 minutes) uniformly
+            # for both existing and non-existing accounts, preventing rate-limit based account enumeration
+            # and preventing '@handle' / '@@handle' / 'ceo_1' prefix/alias bucket splits.
+            if not forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:{alias_handle}", max_requests=3, window_seconds=900):
                 return self.send_json(429, {
                     "success": False,
                     "error_code": "OTP_RATE_LIMITED",
