@@ -440,7 +440,7 @@ class TestNamespaceIsolationAndCooldown(LimiterTestBase):
         with open(SERVER_PY, "r", encoding="utf-8") as fh:
             src = fh.read()
         self.assertIn("forgot_pw_id_rate_limiter = RateLimiter(max_buckets=5000)", src)
-        self.assertIn('forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:{normalized_id}", max_requests=3, window_seconds=900)', src)
+        self.assertIn('forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:{alias_handle}", max_requests=3, window_seconds=900)', src)
         self.assertNotIn('rate_limiter.check_rate_limit(f"forgot_pw_id:', src.replace("forgot_pw_id_rate_limiter.check_rate_limit", ""))
 
     def test_26_capacity_sweep_cooldown_prevents_repeated_full_sweeps(self):
@@ -489,6 +489,89 @@ class TestNamespaceIsolationAndCooldown(LimiterTestBase):
         self.assertLessEqual(len(rl._expires), 40)
         self.assertIn(locked, rl.buckets)
         self.assertFalse(rl.check_rate_limit(locked, 5, 900))
+
+
+class TestForgotPasswordCanonicalKey(unittest.TestCase):
+    """End-to-end HTTP tests proving canonical alias_handle keying on /api/auth/forgot-password."""
+
+    def setUp(self):
+        import json as _json
+        import tempfile as _tempfile
+        import urllib.error as _urlerr
+        import urllib.request as _urlreq
+
+        self._json = _json
+        self._urlerr = _urlerr
+        self._urlreq = _urlreq
+        self.tmpdir = _tempfile.TemporaryDirectory()
+        self._orig_db = server.DB_FILE
+        self._orig_db_url = server.DATABASE_URL
+        self._rl_patch = mock.patch.object(server, "rate_limiter", RateLimiter())
+        self._fp_rl_patch = mock.patch.object(server, "forgot_pw_id_rate_limiter", RateLimiter(max_buckets=50))
+        self._rl_patch.start()
+        self._fp_rl_patch.start()
+        server.DATABASE_URL = ""
+        server.DB_FILE = os.path.join(self.tmpdir.name, "test_fp_canonical.db")
+        server.init_db()
+        self.httpd = server.KandidThreadingServer(("127.0.0.1", 0), server.KandidHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+        self._fp_rl_patch.stop()
+        self._rl_patch.stop()
+        server.DB_FILE = self._orig_db
+        server.DATABASE_URL = self._orig_db_url
+        self.tmpdir.cleanup()
+
+    def _forgot_pw(self, identifier):
+        req = self._urlreq.Request(
+            f"http://127.0.0.1:{self.port}/api/auth/forgot-password",
+            data=self._json.dumps({"identifier": identifier}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._urlreq.urlopen(req, timeout=5) as resp:
+                return resp.status
+        except self._urlerr.HTTPError as err:
+            code = err.code
+            err.close()
+            return code
+
+    def test_28_at_prefix_variants_share_single_account_bucket_and_other_account_isolated(self):
+        # alice, @alice, @@alice must consume the same 3/900s bucket
+        self.assertNotEqual(self._forgot_pw("alice"), 429)
+        self.assertNotEqual(self._forgot_pw("@alice"), 429)
+        self.assertNotEqual(self._forgot_pw("@@alice"), 429)
+        self.assertEqual(self._forgot_pw("alice"), 429)
+        self.assertEqual(self._forgot_pw("@alice"), 429)
+        self.assertEqual(self._forgot_pw("@@@alice"), 429)
+        # Distinct canonical account remains isolated
+        self.assertNotEqual(self._forgot_pw("bob"), 429)
+
+    def test_29_ceo_and_ceo_1_share_single_account_bucket(self):
+        self.assertNotEqual(self._forgot_pw("ceo"), 429)
+        self.assertNotEqual(self._forgot_pw("ceo_1"), 429)
+        self.assertNotEqual(self._forgot_pw("@ceo_1"), 429)
+        self.assertEqual(self._forgot_pw("ceo"), 429)
+        self.assertEqual(self._forgot_pw("ceo_1"), 429)
+
+    def test_30_ip_limit_unchanged_and_shared_limiter_isolated_from_fp_churn(self):
+        # Per-IP limit remains 10 requests / 60s across distinct canonical accounts
+        for i in range(10):
+            self.assertNotEqual(self._forgot_pw(f"distinct_user_{i}"), 429)
+        self.assertEqual(self._forgot_pw("distinct_user_10"), 429)
+
+        # Filling forgot_pw_id_rate_limiter must NOT affect login capacity on rate_limiter
+        for i in range(50):
+            server.forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:churn_{i}", 3, 900)
+        self.assertFalse(server.forgot_pw_id_rate_limiter.check_rate_limit("forgot_pw_id:overflow", 3, 900))
+        self.assertTrue(server.rate_limiter.check_rate_limit("login:203.0.113.77", 10, 60))
 
 
 if __name__ == "__main__":

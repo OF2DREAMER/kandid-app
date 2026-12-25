@@ -22373,9 +22373,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if not raw_id:
                 return self.send_json(400, {"success": False, "error_code": "INVALID_INPUT", "error": "Username or registered email is required"})
 
-            # Rate limit reset requests per identifier (3 requests per 15 minutes) uniformly
-            # for both existing and non-existing accounts, preventing rate-limit based account enumeration.
-            if not forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:{normalized_id}", max_requests=3, window_seconds=900):
+            # Rate limit reset requests per canonical identifier (3 requests per 15 minutes) uniformly
+            # for both existing and non-existing accounts, preventing rate-limit based account enumeration
+            # and preventing '@handle' / '@@handle' / 'ceo_1' prefix/alias bucket splits.
+            if not forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:{alias_handle}", max_requests=3, window_seconds=900):
                 return self.send_json(429, {
                     "success": False,
                     "error_code": "OTP_RATE_LIMITED",
