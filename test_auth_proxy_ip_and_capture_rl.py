@@ -210,6 +210,104 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
         self.assertEqual(status_16, 429)
         self.assertEqual(body_16.get("code"), "RATE_LIMITED")
 
+    def test_no_raw_xff_parsing_outside_helper(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        offenders = [
+            (idx + 1, ln.strip())
+            for idx, ln in enumerate(lines)
+            if ('headers.get("X-Forwarded-For"' in ln or 'headers.get("CF-IPCity"' in ln or 'headers.get("CF-Region"' in ln)
+            and idx + 1 not in range(8740, 8780)  # _client_ip_for_rate_limit
+            and idx + 1 not in range(8715, 8735)  # _verified_viewer_city
+            and "if _trusted_proxy_req else" not in ln
+        ]
+        self.assertEqual(offenders, [], f"Unexpected raw forwarding header reads: {offenders}")
+
+    def test_admin_audit_log_ignores_spoofed_xff_from_untrusted_peer(self):
+        admin_id = "u_audit_admin"
+        token = secrets.token_urlsafe(32)
+        expires = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        conn = server.get_db()
+        conn.execute(
+            "INSERT INTO users (id, email, handle, name, password_hash, salt, role, admin_totp_enabled, is_onboarded, email_verified) VALUES (?, ?, ?, ?, ?, ?, 'admin', 1, 1, 1)",
+            (admin_id, "auditadmin@example.com", "auditadmin", "Audit Admin", "h", "s"),
+        )
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
+            ("sess_audit_admin", admin_id, token, expires),
+        )
+        conn.execute(
+            "INSERT INTO admin_sessions (id, admin_id, admin_handle, token, expires_at) VALUES (?, ?, ?, ?, ?)",
+            ("asess_audit", admin_id, "auditadmin", token, expires),
+        )
+        conn.commit()
+        conn.close()
+
+        env = {k: v for k, v in os.environ.items() if k != "KANDID_TRUSTED_PROXY_CIDRS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            status, body = self._post(
+                "/api/admin/auth/sudo-verify",
+                {"code": "000000"},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Forwarded-For": "1.2.3.4",
+                    "CF-Connecting-IP": "5.6.7.8",
+                },
+            )
+            self.assertEqual(status, 401)
+            self.assertIn("Invalid verification code", body.get("error", ""))
+
+        conn = server.get_db()
+        row = conn.execute(
+            "SELECT ip_address FROM admin_audit_log WHERE action = 'admin_sudo_verification_failed' ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "127.0.0.1")
+
+    def test_capture_ignores_spoofed_ip_and_cf_geo_from_untrusted_peer(self):
+        uid = "u_cap_geo"
+        token = secrets.token_urlsafe(32)
+        expires = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        conn = server.get_db()
+        conn.execute(
+            "INSERT INTO users (id, email, handle, name, password_hash, salt, campus, is_onboarded, email_verified) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)",
+            (uid, "capgeo@example.com", "capgeo", "Cap Geo", "h", "s", "Real Campus"),
+        )
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
+            ("sess_cap_geo", uid, token, expires),
+        )
+        conn.commit()
+        conn.close()
+
+        tiny_png = "https://res.cloudinary.com/demo/image/upload/sample.jpg"
+        env = {k: v for k, v in os.environ.items() if k != "KANDID_TRUSTED_PROXY_CIDRS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            status, body = self._post(
+                "/api/moments/capture",
+                {"mainImg": tiny_png, "pipImg": tiny_png, "caption": "Test capture"},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Forwarded-For": "9.9.9.9",
+                    "CF-Connecting-IP": "8.8.8.8",
+                    "CF-IPCity": "SpoofedCity",
+                    "CF-Region": "SpoofedRegion",
+                },
+            )
+            self.assertEqual(status, 201, f"capture failed: {body}")
+
+        conn = server.get_db()
+        u_row = conn.execute("SELECT last_ip, last_city, last_region FROM users WHERE id = ?", (uid,)).fetchone()
+        p_row = conn.execute("SELECT location_city, region FROM posts WHERE user_id = ? LIMIT 1", (uid,)).fetchone()
+        conn.close()
+        self.assertEqual(u_row[0], "127.0.0.1")
+        self.assertNotEqual(u_row[1] or "", "SpoofedCity")
+        self.assertNotEqual(u_row[2] or "", "SpoofedRegion")
+        self.assertEqual(p_row[0], "Real Campus")
+        self.assertEqual(p_row[1], "")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

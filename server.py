@@ -19062,7 +19062,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(user, "admin_2fa_enabled", "admin_auth", user["id"], "2FA enabled with TOTP and recovery codes generated", client_ip)
             dispatch_admin_security_alert_email(user, "admin_2fa_enabled", {
                 "ip": client_ip,
@@ -19108,7 +19108,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             if not verified:
                 conn.close()
-                client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+                client_ip = _client_ip_for_rate_limit(self) or "unknown"
                 record_admin_audit_event(user, "admin_sudo_verification_failed", "admin_auth", user["id"], "Invalid code or password", client_ip)
                 return self.send_json(401, {"error": "Invalid verification code or password", "success": False})
 
@@ -19119,7 +19119,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(user, "admin_sudo_elevated", "admin_auth", user["id"], "Sudo mode elevated for 15m", client_ip)
             return self.send_json(200, {
                 "success": True,
@@ -19148,7 +19148,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             codes = generate_admin_backup_codes(user["id"], count=8, conn=conn)
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(user, "admin_backup_codes_regenerated", "admin_auth", user["id"], "8 new emergency recovery codes generated", client_ip)
             dispatch_admin_security_alert_email(user, "admin_backup_codes_regenerated", {
                 "ip": client_ip,
@@ -19226,7 +19226,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.close()
 
             action_name = "suspend_user" if status_val == "suspended" else "restore_user"
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 admin_user,
                 action=action_name,
@@ -19263,7 +19263,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 admin_user,
                 action="revoke_sessions",
@@ -19333,7 +19333,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 raise
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 founder_user,
                 action="change_user_role",
@@ -19388,7 +19388,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 admin_user,
                 action=f"post_moderation_{status_val}",
@@ -19440,7 +19440,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 admin_user,
                 action=f"cluster_status_{status_val}",
@@ -23355,11 +23355,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
             except ValueError:
                 return self.send_json(400, {"error": "Invalid media URL", "success": False})
 
-            # Privacy-safe IP Geolocation via Cloudflare edge headers
-            cf_city = (self.headers.get("CF-IPCity") or "").strip()
-            cf_region = (self.headers.get("CF-Region") or self.headers.get("CF-Region-Code") or "").strip()
-            xfwd = self.headers.get("X-Forwarded-For", "")
-            client_ip = xfwd.split(",")[0].strip() if xfwd else getattr(self, "client_address", [""])[0]
+            # Privacy-safe IP & edge metadata: only trust proxy-supplied IP and
+            # CF-IPCity/CF-Region when the immediate socket peer is a verified
+            # trusted proxy (otherwise safe socket-IP fallback / empty values).
+            _trusted_proxy_req = _request_came_through_trusted_proxy(self)
+            cf_city = _verified_viewer_city(self.headers, self)
+            cf_region = (self.headers.get("CF-Region") or self.headers.get("CF-Region-Code") or "").strip() if _trusted_proxy_req else ""
+            client_ip = _client_ip_for_rate_limit(self) or ""
 
             location_city = body.get("location_city") or body.get("locationCity") or cf_city or user.get("campus", "Central Campus")
             region = body.get("region") or cf_region or ""
