@@ -45,6 +45,7 @@ jobs:
           python test_rate_limiter_cleanup.py
           python test_auth_c2_regression.py
           python test_b2_sec_03_cors_and_hsts.py
+          python test_static_cache_and_exposure.py
           python test_seo_routes.py
           python test_active_sessions_and_mic_toggle.py
           python test_you_profile_polish.py
