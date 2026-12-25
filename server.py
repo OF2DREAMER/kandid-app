@@ -342,6 +342,318 @@ def log_operational_event(event_name: str, category: str = "general", properties
     except Exception:
         pass
 
+
+# Access-log sanitization works on a bounded number of percent-decoding rounds.
+# If any encoding remains unresolved, or the target is unusual/ambiguous, the
+# target is replaced with a placeholder instead of echoing attacker-controlled
+# text. Coordinate values, invite codes and sensitive query values never reach
+# the emitted request line.
+_ACCESS_LOG_MAX_DECODE_ROUNDS = 10
+_ACCESS_LOG_MAX_REQUEST_LINE_LENGTH = 4096
+_ACCESS_LOG_MAX_QUERY_VALUE_LENGTH = 64
+# Path segments are logged only when proven safe by this conservative allowlist.
+# Authority/userinfo delimiters (@, :), separators, percent signs, semicolons
+# and other ambiguous punctuation are deliberately excluded.
+_ACCESS_LOG_SAFE_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]+$")
+_ACCESS_LOG_SAFE_QUERY_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_ACCESS_LOG_SAFE_QUERY_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]*$")
+_ACCESS_LOG_COORD_NUMBER_RE = re.compile(r"^-?\d{1,3}\.\d{3,}$")
+_ACCESS_LOG_COORD_PAIR_RE = re.compile(r"^-?\d{1,3}\.\d{3,}\s*[,/]\s*-?\d{1,3}\.\d{3,}$")
+_ACCESS_LOG_HTTP_VERSION_RE = re.compile(r"^HTTP/\d(?:\.\d)?$")
+_ACCESS_LOG_SAFE_METHODS = frozenset({
+    "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE",
+})
+_ACCESS_LOG_INVITE_API_ACTIONS = frozenset({
+    "accept", "create", "event", "preview", "revoke", "list",
+})
+
+
+def _access_log_bounded_decode(value):
+    """Decode at most the configured number of rounds; fail closed on leftovers."""
+    if not isinstance(value, str):
+        return None
+    current = value
+    try:
+        for _ in range(_ACCESS_LOG_MAX_DECODE_ROUNDS):
+            if "%" not in current:
+                break
+            decoded = urllib.parse.unquote(current, encoding="utf-8", errors="strict")
+            if decoded == current:
+                break
+            current = decoded
+            if len(current) > _ACCESS_LOG_MAX_REQUEST_LINE_LENGTH * 4:
+                return None
+    except Exception:
+        return None
+    if "%" in current:
+        return None
+    return current
+
+
+def _access_log_path_is_safe(decoded_path):
+    """Return True only when canonical decoded path uses allowlisted segments."""
+    if not isinstance(decoded_path, str):
+        return False
+    normalized = decoded_path.replace("\\", "/")
+    if normalized.startswith("//"):
+        return False
+    normalized = re.sub(r"/+", "/", normalized)
+    if not normalized.startswith("/"):
+        normalized = "/" + normalized
+    for segment in normalized.split("/"):
+        if not segment:
+            continue
+        if not _ACCESS_LOG_SAFE_PATH_SEGMENT_RE.fullmatch(segment):
+            return False
+    return True
+
+
+def _access_log_query_key_is_sensitive(key):
+    lowered = key.strip().lower()
+    if not lowered:
+        return True
+    exact = {
+        "code", "invite_code", "token", "reset_token", "lat", "lon", "lng",
+        "long", "latitude", "longitude", "accuracy", "coord", "coords", "gps",
+        "location", "location_coords", "secret", "password", "passwd", "otp",
+        "key", "api_key", "apikey", "auth", "session", "session_id",
+    }
+    if lowered in exact:
+        return True
+    fragments = (
+        "token", "secret", "password", "passwd", "invite", "code", "coord",
+        "latitude", "longitude", "accuracy", "otp", "auth", "gps", "session",
+    )
+    return any(fragment in lowered for fragment in fragments)
+
+
+def _access_log_sanitize_query_value(value):
+    if value == "":
+        return ""
+    if len(value) > _ACCESS_LOG_MAX_QUERY_VALUE_LENGTH:
+        return "[redacted]"
+    if not _ACCESS_LOG_SAFE_QUERY_VALUE_RE.fullmatch(value):
+        return "[redacted]"
+    if _ACCESS_LOG_COORD_PAIR_RE.fullmatch(value):
+        return "[redacted]"
+    return value
+
+
+def _access_log_sanitize_raw_query(raw_query):
+    """Sanitize a raw query; return None when the complete target must fail closed."""
+    if raw_query == "":
+        return ""
+    if len(raw_query) > 2048 or ";" in raw_query:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 or ord(ch) > 126 for ch in raw_query):
+        return None
+    sanitized_pairs = []
+    for pair in raw_query.split("&"):
+        if pair == "":
+            continue
+        if "=" not in pair:
+            return None
+        raw_key, raw_value = pair.split("=", 1)
+        key = _access_log_bounded_decode(raw_key)
+        value = _access_log_bounded_decode(raw_value)
+        if key is None or value is None:
+            return None
+        if not key or not _ACCESS_LOG_SAFE_QUERY_KEY_RE.fullmatch(key):
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 or ord(ch) > 126 for ch in value):
+            return None
+        if _access_log_query_key_is_sensitive(key):
+            sanitized_pairs.append(f"{key}=[redacted]")
+            continue
+        safe_value = _access_log_sanitize_query_value(value)
+        sanitized_pairs.append(f"{key}={safe_value}")
+    if not sanitized_pairs:
+        return None
+    return "&".join(sanitized_pairs)
+
+
+# Exact, case-sensitive path segments that legitimately begin with "invite" or
+# "i" and never carry a slashless invite code. Every other segment with such a
+# prefix fails closed, regardless of suffix characters, separators, length or
+# encoding depth.
+_ACCESS_LOG_SAFE_SLASH_PREFIX_SEGMENTS = frozenset({
+    "i18n",
+    "index.html",
+    "info",
+    "invite-policy",
+    "invites",
+    "items",
+})
+
+
+def _access_log_is_slashless_invite_marker(raw_segment, marker, index):
+    """Return True for ambiguous slashless /invite<code> or /i<code> segments.
+
+    Fail closed: a case-insensitive "invite" or "i" prefix with any non-empty
+    suffix is ambiguous with a slashless invite link unless the complete
+    segment is an explicitly allowlisted ordinary path word.
+    """
+    if index < 1 or len(raw_segment) <= len(marker):
+        return False
+    prefix = raw_segment[:len(marker)]
+    if prefix.lower() != marker:
+        return False
+    return raw_segment not in _ACCESS_LOG_SAFE_SLASH_PREFIX_SEGMENTS
+
+
+def _access_log_sanitize_path(decoded_path):
+    """Normalize path variants and redact invite-code/preview path suffixes."""
+    import posixpath
+
+    path = decoded_path.replace("\\", "/")
+    path = re.sub(r"/+", "/", path)
+    if not path.startswith("/"):
+        path = "/" + path
+    had_trailing_slash = path.endswith("/") and path != "/"
+
+    def redact_markers(value):
+        segments = value.split("/")
+        base_segments = [segment.split(";", 1)[0] for segment in segments]
+        lowered = [segment.lower() for segment in base_segments]
+        for index, marker in enumerate(lowered):
+            if marker not in ("invite", "i"):
+                if _access_log_is_slashless_invite_marker(
+                    base_segments[index], "invite", index
+                ) or _access_log_is_slashless_invite_marker(
+                    base_segments[index], "i", index
+                ):
+                    return "/".join(segments[:index] + ["[redacted]"])
+                continue
+            # Keep known safe /api/invite/<action> endpoints readable.
+            if index == 2 and len(lowered) > 1 and lowered[1] == "api":
+                action = lowered[3] if len(lowered) > 3 else ""
+                if action in _ACCESS_LOG_INVITE_API_ACTIONS:
+                    if action == "preview":
+                        if len(segments) > 4:
+                            return "/".join(segments[:4] + ["[redacted]"])
+                        return "/".join(segments)
+                    if len(segments) > 4:
+                        return "/".join(segments[:4] + ["[redacted]"])
+                    return "/".join(segments)
+                if len(segments) > 3:
+                    return "/".join(segments[:3] + ["[redacted]"])
+                return "/".join(segments)
+            if index >= 1 and len(segments) > index + 1:
+                return "/".join(segments[:index + 1] + ["[redacted]"])
+            if index >= 1:
+                return "/".join(segments)
+        return "/".join(segments)
+
+    # Redact before dot-segment normalization so /invite/../secret cannot
+    # normalize away the invoke marker and expose the secret segment.
+    path = redact_markers(path)
+    path = posixpath.normpath(path)
+    if not path.startswith("/"):
+        path = "/" + path
+    path = redact_markers(path)
+
+    segments = path.split("/")
+    coord_flags = [bool(_ACCESS_LOG_COORD_NUMBER_RE.fullmatch(seg)) for seg in segments]
+    cleaned = []
+    for idx, segment in enumerate(segments):
+        if idx == 0 and segment == "":
+            cleaned.append("")
+            continue
+        if segment == "":
+            continue
+        if segment == "[redacted]":
+            cleaned.append(segment)
+            continue
+        if not _ACCESS_LOG_SAFE_PATH_SEGMENT_RE.fullmatch(segment):
+            cleaned.append("[redacted]")
+            continue
+        if _ACCESS_LOG_COORD_PAIR_RE.fullmatch(segment):
+            cleaned.append("[redacted]")
+            continue
+        if coord_flags[idx] and (
+            (idx > 0 and coord_flags[idx - 1])
+            or (idx + 1 < len(segments) and coord_flags[idx + 1])
+        ):
+            cleaned.append("[redacted]")
+            continue
+        cleaned.append(segment)
+    result = "/".join(cleaned)
+    if not result.startswith("/"):
+        result = "/" + result
+    if had_trailing_slash and result != "/" and not result.endswith("/"):
+        result += "/"
+    return result
+
+
+def _access_log_sanitize_target(target):
+    if not isinstance(target, str) or not target:
+        return "[redacted]"
+    if len(target) > _ACCESS_LOG_MAX_REQUEST_LINE_LENGTH:
+        return "[redacted]"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in target):
+        return "[redacted]"
+    if target == "*":
+        return "*"
+    if target.startswith("//"):
+        return "[redacted]"
+    if not target.startswith("/"):
+        return "[redacted]"
+
+    has_fragment = "#" in target
+    before_fragment = target.split("#", 1)[0]
+    if "?" in before_fragment:
+        raw_path, raw_query = before_fragment.split("?", 1)
+    else:
+        raw_path, raw_query = before_fragment, ""
+
+    decoded_path = _access_log_bounded_decode(raw_path)
+    if decoded_path is None:
+        return "[redacted]"
+    if any(
+        ord(ch) < 32 or ord(ch) == 127 or ch.isspace() or ord(ch) > 126
+        for ch in decoded_path
+    ):
+        return "[redacted]"
+    if "?" in decoded_path or "#" in decoded_path:
+        return "[redacted]"
+
+    # Fail closed unless every canonical path segment is proven safe. This
+    # catches absolute URLs, scheme-relative targets, bare userinfo/authority
+    # segments, encoded delimiters, backslashes, and nested encodings without
+    # relying on example-specific regex patterns.
+    if not _access_log_path_is_safe(decoded_path):
+        return "[redacted]"
+
+    safe_query = _access_log_sanitize_raw_query(raw_query)
+    if safe_query is None:
+        return "[redacted]"
+    safe_path = _access_log_sanitize_path(decoded_path)
+    result = safe_path if safe_query == "" else f"{safe_path}?{safe_query}"
+    if has_fragment:
+        result += "#[redacted]"
+    return result
+
+
+def sanitize_request_line_for_log(requestline):
+    """Return a bounded, fail-closed request line for access logging."""
+    try:
+        if not isinstance(requestline, str):
+            return "-"
+        if len(requestline) > _ACCESS_LOG_MAX_REQUEST_LINE_LENGTH:
+            return "-"
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in requestline):
+            return "-"
+        parts = requestline.split(" ")
+        if len(parts) != 3:
+            return "-"
+        method, target, version = parts
+        safe_method = method if method in _ACCESS_LOG_SAFE_METHODS else "[redacted-method]"
+        safe_version = version if _ACCESS_LOG_HTTP_VERSION_RE.fullmatch(version) else "HTTP/?"
+        safe_target = _access_log_sanitize_target(target)
+        return f"{safe_method} {safe_target} {safe_version}"
+    except Exception:
+        return "-"
+
 DEV_SESSION_SECRET_FALLBACK = "kandid_dev_only_session_key_do_not_use_in_prod"
 MIN_SESSION_SECRET_LENGTH = 32
 MAX_SESSION_SECRET_LENGTH = 512
@@ -10866,26 +11178,40 @@ class KandidHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=STATIC_DIR, **kwargs)
 
-    # A coordinate must never reach a log line, not even for a request that is
-    # refused for putting one in the URL. Access logging goes through
-    # ``requestline``, so it is redacted for the duration of one log call.
-    _COORD_QUERY_RE = re.compile(r"[?&](?:lat|lon|accuracy)=", re.IGNORECASE)
-
+    # Access logging goes through ``requestline``. The request line is replaced
+    # with a sanitized form for the duration of one log call; every fallback is
+    # a fixed placeholder and never the original target.
     def log_request(self, code="-", size="-"):
         original = getattr(self, "requestline", "")
         try:
-            decoded = urllib.parse.unquote(original) if "%" in original else original
-            if self._COORD_QUERY_RE.search(original) or self._COORD_QUERY_RE.search(decoded):
-                parts = original.split(" ")
-                if len(parts) == 3:
-                    parts[1] = parts[1].split("?")[0] + "?[redacted]"
-                    self.requestline = " ".join(parts)
+            safe_requestline = sanitize_request_line_for_log(original)
         except Exception:
-            self.requestline = original
+            safe_requestline = "-"
+        self.requestline = safe_requestline
         try:
-            super().log_request(code, size)
+            try:
+                super().log_request(code, size)
+            except Exception:
+                pass
         finally:
             self.requestline = original
+
+    def log_error(self, format, *args):  # noqa: A002 - matches stdlib signature
+        """Emit a fixed error line; never format parser or exception text."""
+        # BaseHTTPRequestHandler passes raw request lines and parser details to
+        # log_error through send_error(). Never format or emit those values.
+        super().log_message("HTTP request error")
+
+    def send_error(self, code, message=None, explain=None):
+        """Return a generic HTTP error without echoing parser-supplied text."""
+        # stdlib send_error() places message/explain in both the log and the
+        # response body. Drop caller-supplied text and use fixed status text.
+        if (
+            getattr(self, "command", None) is None
+            and getattr(self, "request_version", None) == self.default_request_version
+        ):
+            self.request_version = self.protocol_version
+        super().send_error(code, None, None)
 
     def send_response(self, code, message=None):
         # Remember the status code so end_headers() can pick the right cache policy.
@@ -10915,7 +11241,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 self.close_connection = True
             except Exception as e:
                 self.close_connection = True
-                log_operational_event("unhandled_exception", category="server_error", properties={"exception_type": type(e).__name__}, level="ERROR")
+                try:
+                    log_operational_event("unhandled_exception", category="server_error", properties={"exception_type": type(e).__name__}, level="ERROR")
+                except Exception:
+                    pass
                 started = getattr(self, "_response_status", 0)
                 if not started:
                     try:
@@ -11006,7 +11335,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
         """Explicitly classify response cache policy, CORS emission, and Vary: Origin."""
         req_lower = (req_path or "").lower()
         is_private_attachment = "chat_attachments" in req_lower or "community_room_attachments" in req_lower
-        has_auth_header = bool((self.headers.get("Authorization") or "").strip())
+        headers = getattr(self, "headers", None)
+        if not hasattr(headers, "get"):
+            headers = {}
+        has_auth_header = bool((headers.get("Authorization") or "").strip())
 
         # Security overrides may only tighten to no-store (never grant public cacheability).
         if cache_override:
@@ -11051,7 +11383,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
         # ---- Explicit response cache & CORS policy classification ----
         import posixpath
-        parsed_url = urlparse(self.path)
+        request_path = getattr(self, "path", None)
+        if not isinstance(request_path, str) or not request_path:
+            request_path = "/"
+        headers = getattr(self, "headers", None)
+        if not hasattr(headers, "get"):
+            headers = {}
+        parsed_url = urlparse(request_path)
         raw_path = re.sub(r"/+", "/", urllib.parse.unquote(parsed_url.path or "/"))
         norm_path = posixpath.normpath(raw_path)
         if raw_path.endswith("/") and norm_path != "/":
@@ -11112,7 +11450,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             self.send_header("Vary", ", ".join(vary_parts))
 
         if emit_cors:
-            origin = self.headers.get("Origin", "").strip()
+            origin = (headers.get("Origin") or "").strip()
             if is_production_env():
                 allowed_origins = [
                     APP_URL,
@@ -15892,6 +16230,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             })
 
         if path == "/api/user/profile":
+            conn = None
             try:
                 user = get_current_user(self.headers)
                 target_user_id = (query.get("user_id") or query.get("id") or [""])[0]
@@ -15912,11 +16251,9 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     cursor.execute("SELECT * FROM users WHERE id = ?", (user["id"],))
                     target_row = cursor.fetchone()
                 else:
-                    conn.close()
                     return self.send_json(401, {"error": "Unauthenticated", "success": False})
 
                 if not target_row:
-                    conn.close()
                     return self.send_json(404, {"error": "User not found", "success": False})
 
                 target_user = dict(target_row)
@@ -15931,7 +16268,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
                     """, (curr_id, target_user["id"], target_user["id"], curr_id))
                     if cursor.fetchone():
-                        conn.close()
                         return self.send_json(404, {"error": "User not found", "success": False})
 
                 # Check friendship status between current_user and target_user
@@ -15959,7 +16295,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 if profile_visibility == 'private' and connection_status not in ('connected', 'self'):
                     target_user.pop('password_hash', None)
                     target_user.pop('salt', None)
-                    conn.close()
                     return self.send_json(200, {
                         'success': True,
                         'is_private': True,
@@ -16033,7 +16368,6 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 target_user.setdefault("location_city", "")
                 target_user["email_verified"] = bool(target_user.get("email_verified", 1))
 
-                conn.close()
                 return self.send_json(200, {
                     "success": True,
                     "is_private": False,
@@ -16044,14 +16378,26 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "connection_status": connection_status
                 })
             except Exception as e:
-                import traceback
-                print(f"[ERROR] /api/user/profile failed: {e}")
-                traceback.print_exc()
+                error_reference = secrets.token_hex(8)
                 try:
-                    conn.close()
-                except:
+                    log_operational_event(
+                        "profile_route_exception",
+                        category="server_error",
+                        properties={
+                            "exception_type": type(e).__name__,
+                            "error_reference": error_reference,
+                        },
+                        level="ERROR",
+                    )
+                except Exception:
                     pass
-                return self.send_json(500, {"success": False, "error": f"Server error: {str(e)}"})
+                return self.send_json(500, {"success": False, "error": "Internal server error"})
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
         if path == "/api/friend/requests":
             user = get_current_user(self.headers)
