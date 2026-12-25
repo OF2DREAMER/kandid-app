@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests: trusted proxy IP provenance, admin login identity, and capture rate limiting."""
 
+import ast
 import json
 import os
 import secrets
@@ -213,16 +214,72 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
     def test_no_raw_xff_parsing_outside_helper(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
         with open(path, "r", encoding="utf-8") as f:
-            lines = f.read().splitlines()
-        offenders = [
-            (idx + 1, ln.strip())
-            for idx, ln in enumerate(lines)
-            if ('headers.get("X-Forwarded-For"' in ln or 'headers.get("CF-IPCity"' in ln or 'headers.get("CF-Region"' in ln)
-            and idx + 1 not in range(8740, 8780)  # _client_ip_for_rate_limit
-            and idx + 1 not in range(8715, 8735)  # _verified_viewer_city
-            and "if _trusted_proxy_req else" not in ln
-        ]
+            source = f.read()
+        offenders = _find_raw_forwarding_header_reads(source)
         self.assertEqual(offenders, [], f"Unexpected raw forwarding header reads: {offenders}")
+
+    def test_ast_check_resilient_to_preceding_insertions_and_catches_rogue_read(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
+        with open(path, "r", encoding="utf-8") as f:
+            source = f.read()
+        padded = ("# unrelated inserted line\n" * 500) + source
+        self.assertEqual(_find_raw_forwarding_header_reads(padded), [])
+        rogue = padded + '\ndef rogue_handler(self):\n    return self.headers.get("X-Forwarded-For", "")\n'
+        offenders = _find_raw_forwarding_header_reads(rogue)
+        self.assertTrue(any("rogue_handler" in item and "X-Forwarded-For" in item for item in offenders), offenders)
+
+    def test_trusted_proxy_admin_audit_and_capture_use_right_to_left_xff_not_cf_connecting_ip(self):
+        # Controlled synthetic test CIDRs only. Production Render/Cloudflare
+        # edge topology remains UNVERIFIED; do not assume Cloudflare always
+        # fronts Render or treat CF-IPCity/CF-Region as independently trusted.
+        admin_id = "u_trusted_audit"
+        token = secrets.token_urlsafe(32)
+        expires = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        conn = server.get_db()
+        conn.execute(
+            "INSERT INTO users (id, email, handle, name, password_hash, salt, role, admin_totp_enabled, campus, is_onboarded, email_verified) VALUES (?, ?, ?, ?, ?, ?, 'admin', 1, 'Real Campus', 1, 1)",
+            (admin_id, "trustedaudit@example.com", "trustedaudit", "Trusted Audit", "h", "s"),
+        )
+        conn.execute(
+            "INSERT INTO sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
+            ("sess_trusted_audit", admin_id, token, expires),
+        )
+        conn.execute(
+            "INSERT INTO admin_sessions (id, admin_id, admin_handle, token, expires_at) VALUES (?, ?, ?, ?, ?)",
+            ("asess_trusted_audit", admin_id, "trustedaudit", token, expires),
+        )
+        conn.commit()
+        conn.close()
+
+        tiny_img = "https://res.cloudinary.com/demo/image/upload/sample.jpg"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            # Client forged leftmost 1.1.1.1; upstream proxy appended 203.0.113.42; trusted hop 10.0.0.9
+            "X-Forwarded-For": "1.1.1.1, 203.0.113.42, 10.0.0.9",
+            "CF-Connecting-IP": "8.8.8.8",
+        }
+        with mock.patch.dict(os.environ, {"KANDID_TRUSTED_PROXY_CIDRS": "127.0.0.1/32, 10.0.0.0/8"}, clear=False):
+            st_admin, body_admin = self._post("/api/admin/auth/sudo-verify", {"code": "000000"}, headers=headers)
+            self.assertEqual(st_admin, 401)
+            self.assertIn("Invalid verification code", body_admin.get("error", ""))
+
+            st_cap, body_cap = self._post(
+                "/api/moments/capture",
+                {"mainImg": tiny_img, "pipImg": tiny_img, "caption": "Trusted proxy test"},
+                headers=headers,
+            )
+            self.assertEqual(st_cap, 201, f"capture failed: {body_cap}")
+
+        conn = server.get_db()
+        audit_row = conn.execute(
+            "SELECT ip_address FROM admin_audit_log WHERE admin_id = ? AND action = 'admin_sudo_verification_failed' ORDER BY created_at DESC LIMIT 1",
+            (admin_id,),
+        ).fetchone()
+        user_row = conn.execute("SELECT last_ip FROM users WHERE id = ?", (admin_id,)).fetchone()
+        conn.close()
+        self.assertIsNotNone(audit_row)
+        self.assertEqual(audit_row[0], "203.0.113.42")
+        self.assertEqual(user_row[0], "203.0.113.42")
 
     def test_admin_audit_log_ignores_spoofed_xff_from_untrusted_peer(self):
         admin_id = "u_audit_admin"
@@ -307,6 +364,73 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
         self.assertNotEqual(u_row[2] or "", "SpoofedRegion")
         self.assertEqual(p_row[0], "Real Campus")
         self.assertEqual(p_row[1], "")
+
+
+def _find_raw_forwarding_header_reads(source):
+    """AST-based check for raw forwarding-header reads regardless of line numbers."""
+    tree = ast.parse(source)
+    watched_headers = {
+        "X-Forwarded-For",
+        "CF-Connecting-IP",
+        "CF-IPCity",
+        "CF-Region",
+        "CF-Region-Code",
+    }
+    offenders = []
+
+    def _is_trusted_proxy_test(expr):
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Name) and sub.id == "_trusted_proxy_req":
+                return True
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "_request_came_through_trusted_proxy":
+                return True
+        return False
+
+    def _header_name_from_node(node):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in ("get", "get_all") and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and arg0.value in watched_headers:
+                    return arg0.value
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+            if node.slice.value in watched_headers:
+                return node.slice.value
+        return None
+
+    def _visit(node, func_name, gated_by_proxy):
+        next_func = func_name
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_func = node.name
+        if isinstance(node, ast.IfExp):
+            body_gated = gated_by_proxy or _is_trusted_proxy_test(node.test)
+            _visit(node.test, next_func, gated_by_proxy)
+            _visit(node.body, next_func, body_gated)
+            _visit(node.orelse, next_func, gated_by_proxy)
+            return
+        if isinstance(node, ast.If):
+            body_gated = gated_by_proxy or _is_trusted_proxy_test(node.test)
+            _visit(node.test, next_func, gated_by_proxy)
+            for stmt in node.body:
+                _visit(stmt, next_func, body_gated)
+            for stmt in node.orelse:
+                _visit(stmt, next_func, gated_by_proxy)
+            return
+
+        hdr = _header_name_from_node(node)
+        if hdr is not None:
+            allowed = (
+                (hdr == "X-Forwarded-For" and next_func == "_client_ip_for_rate_limit")
+                or (hdr == "CF-IPCity" and next_func == "_verified_viewer_city")
+                or (hdr in ("CF-Region", "CF-Region-Code") and gated_by_proxy)
+            )
+            if not allowed:
+                offenders.append(f"{next_func}:{getattr(node, 'lineno', '?')}: raw {hdr} read")
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, next_func, gated_by_proxy)
+
+    _visit(tree, "<module>", False)
+    return offenders
 
 
 if __name__ == "__main__":
