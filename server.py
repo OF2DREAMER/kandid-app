@@ -22232,7 +22232,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             email = (body.get("email") or "").strip().lower()
             if not email or "@" not in email:
                 return self.send_json(400, {"error": "A valid email address is required"})
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else ""
+            client_ip = _client_ip_for_rate_limit(self) or ""
             res = generate_secure_otp(email, client_ip)
             status_code = res.get("status", 200)
             return self.send_json(status_code, res)
@@ -22324,7 +22324,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return self.send_json(200, {"success": True, "message": "Logged out successfully"})
 
         if path == "/api/auth/forgot-password":
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "unknown"
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             if not rate_limiter.check_rate_limit(f"forgot_pw:{client_ip}", max_requests=10, window_seconds=60):
                 return self.send_json(429, {"success": False, "error_code": "KANDID_RATE_LIMITED", "error": "Too many password reset requests. Please wait 1 minute before trying again."})
                 
@@ -22436,7 +22436,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
 
         if path == "/api/auth/login" or path == "/api/login":
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "unknown"
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             if not rate_limiter.check_rate_limit(f"login:{client_ip}", max_requests=10, window_seconds=60):
                 return self.send_json(429, {"error": "Too many login attempts. Please wait 1 minute before trying again."})
                 
@@ -22493,7 +22493,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return self.send_json(200, {"success": True, "token": token, "user": user_obj})
 
         if path == "/api/auth/verify-reset-otp":
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "unknown"
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             if not rate_limiter.check_rate_limit(f"verify_reset_otp:{client_ip}", max_requests=15, window_seconds=60):
                 return self.send_json(429, {"success": False, "error_code": "KANDID_RATE_LIMITED", "error": "Too many verification attempts. Please wait 1 minute."})
 
@@ -22568,7 +22568,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             })
 
         if path == "/api/auth/reset-password":
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "unknown"
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             if not rate_limiter.check_rate_limit(f"reset_pw:{client_ip}", max_requests=10, window_seconds=60):
                 return self.send_json(429, {"success": False, "error": "Too many attempts. Please wait 1 minute before trying again."})
 
@@ -23185,6 +23185,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             user = get_current_user(self.headers)
             if not user:
                 return self.send_json(401, {"success": False, "error": "Authentication required to share moments.", "code": "UNAUTHORIZED"})
+            if not rate_limiter.check_rate_limit(f"moments_capture:{user['id']}", max_requests=15, window_seconds=60):
+                return self.send_json(429, {"success": False, "error": "Too many moments shared. Please wait a minute before trying again.", "code": "RATE_LIMITED"})
 
             for _comm_key in ("community_id", "primary_community_id"):
                 if _comm_key in body and body.get(_comm_key) is not None and not isinstance(body.get(_comm_key), str):
