@@ -1,0 +1,52 @@
+name: Core regression checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-regression-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-tests:
+    name: Security, auth, SEO, profile, and feed separation suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14.3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14.3"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install production requirements
+        run: python -m pip install -r requirements.txt
+
+      - name: Syntax check
+        run: |
+          python -m py_compile server.py
+          node --check app_core.js
+
+      - name: Run core regression suites
+        env:
+          ENVIRONMENT: development
+          DATABASE_URL: ""
+        run: |
+          python test_rate_limiter_cleanup.py
+          python test_auth_c2_regression.py
+          python test_b2_sec_03_cors_and_hsts.py
+          python test_seo_routes.py
+          python test_active_sessions_and_mic_toggle.py
+          python test_you_profile_polish.py
+          python test_feed_community_separation.py
