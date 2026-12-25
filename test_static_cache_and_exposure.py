@@ -114,8 +114,8 @@ class StaticCacheAndExposureTest(unittest.TestCase):
         self.assertNotIn("public", cache)
 
     # ---------------- 4-6: static assets are cacheable ----------------
-    def test_04_app_js_is_publicly_cacheable(self):
-        status, headers, body = self._request("/app.js")
+    def test_04_app_core_js_is_publicly_cacheable(self):
+        status, headers, body = self._request("/app_core.js")
         self.assertEqual(status, 200)
         self.assertGreater(len(body), 0)
         cache = headers.get("cache-control", "")
@@ -208,18 +208,18 @@ class StaticCacheAndExposureTest(unittest.TestCase):
 
     # ---------------- 17: ETag / If-None-Match -> 304 ----------------
     def test_17_conditional_get_returns_304(self):
-        status, headers, body = self._request("/app.js")
+        status, headers, body = self._request("/app_core.js")
         self.assertEqual(status, 200)
         etag = headers.get("etag", "")
         self.assertTrue(etag, "static asset must expose an ETag")
 
-        status2, headers2, body2 = self._request("/app.js", headers={"If-None-Match": etag})
+        status2, headers2, body2 = self._request("/app_core.js", headers={"If-None-Match": etag})
         self.assertEqual(status2, 304, "matching If-None-Match must return 304")
         self.assertEqual(body2, b"", "304 response must have an empty body")
         self.assertEqual(headers2.get("etag", etag), etag)
 
         # A stale ETag must still return the full response.
-        status3, _, body3 = self._request("/app.js", headers={"If-None-Match": '"stale-etag"'})
+        status3, _, body3 = self._request("/app_core.js", headers={"If-None-Match": '"stale-etag"'})
         self.assertEqual(status3, 200)
         self.assertGreater(len(body3), 0)
 
