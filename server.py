@@ -9053,19 +9053,40 @@ NEARBY_RATE_LIMIT_PER_PEER = 300
 def _client_ip_for_rate_limit(handler):
     """Client IP for a rate-limit bucket, gated on trusted proxy provenance.
 
-    Forwarding headers (``CF-Connecting-IP``, ``X-Forwarded-For``) are only
-    trusted when the socket peer is inside ``KANDID_TRUSTED_PROXY_CIDRS``.
-    Direct untrusted peers are keyed on their socket IP directly so header
-    rotation cannot buy a 5x rate-limit bypass.
+    Forwarding headers are only consulted when the immediate socket peer is
+    inside ``KANDID_TRUSTED_PROXY_CIDRS``. Arbitrary ``CF-Connecting-IP`` is
+    never trusted directly because upstream proxies (e.g. Render without
+    Cloudflare) can pass a client-supplied header straight through.
+    ``X-Forwarded-For`` is parsed right-to-left across all header lines,
+    skipping trusted proxy hops and stopping at the first untrusted valid IP
+    address. Malformed hops or missing/invalid proxy config fall back to the
+    socket peer IP.
     """
     peer_ip = _request_peer_ip(handler)
     headers = getattr(handler, "headers", None)
-    ip = ""
-    if headers is not None and _request_came_through_trusted_proxy(handler):
-        ip = (headers.get("CF-Connecting-IP") or "").strip()
-        if not ip:
-            ip = (headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return ip or peer_ip
+    networks = _trusted_proxy_networks()
+    if headers is None or not networks or not peer_ip:
+        return peer_ip
+    try:
+        peer_addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return peer_ip
+    if not any(peer_addr in network for network in networks):
+        return peer_ip
+
+    get_all = getattr(headers, "get_all", None)
+    xff_values = get_all("X-Forwarded-For") if callable(get_all) else None
+    xff_raw = ",".join(xff_values) if xff_values else (headers.get("X-Forwarded-For") or "")
+    hops = [part.strip() for part in xff_raw.split(",") if part.strip()]
+    for candidate in reversed(hops):
+        try:
+            addr = ipaddress.ip_address(candidate)
+        except ValueError:
+            # Malformed hop prevents safe provenance tracing -> fall back to peer.
+            return peer_ip
+        if not any(addr in network for network in networks):
+            return str(addr)
+    return peer_ip
 
 
 _EPHEMERAL_NEARBY_CURSOR_SECRET = os.urandom(32)
@@ -18859,7 +18880,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
         # Phase Admin Security Hardening: Dedicated Admin Authentication APIs
         if path == "/api/admin/auth/login":
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             handle_or_email = (body.get("handle") or body.get("email") or "").strip().lower()
             key = f"admin_login_{client_ip}_{handle_or_email}"
             if not _admin_login_rate_limiter.check_rate_limit(key, max_requests=5, window_seconds=900):

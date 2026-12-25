@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression test: trusted proxy-aware client IP on auth endpoints and capture rate limit."""
+"""Regression tests: trusted proxy IP provenance, admin login identity, and capture rate limiting."""
 
 import json
 import os
@@ -10,6 +10,7 @@ import unittest
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPMessage
 from unittest import mock
 
 os.environ.setdefault("ENVIRONMENT", "development")
@@ -18,15 +19,79 @@ os.environ.setdefault("DATABASE_URL", "")
 import server
 
 
+class _FakeHandler:
+    def __init__(self, peer_ip, header_pairs=None):
+        self.client_address = (peer_ip, 54321)
+        msg = HTTPMessage()
+        for k, v in (header_pairs or []):
+            msg.add_header(k, v)
+        self.headers = msg
+
+
+class TrustedProxyIpUnitTest(unittest.TestCase):
+    def _with_cidrs(self, value):
+        if value is None:
+            env = {k: v for k, v in os.environ.items() if k != "KANDID_TRUSTED_PROXY_CIDRS"}
+            return mock.patch.dict(os.environ, env, clear=True)
+        return mock.patch.dict(os.environ, {"KANDID_TRUSTED_PROXY_CIDRS": value}, clear=False)
+
+    def test_missing_proxy_config_falls_back_to_socket_peer(self):
+        h = _FakeHandler("198.51.100.7", [("X-Forwarded-For", "203.0.113.1"), ("CF-Connecting-IP", "203.0.113.2")])
+        with self._with_cidrs(None):
+            self.assertEqual(server._client_ip_for_rate_limit(h), "198.51.100.7")
+
+    def test_invalid_cidr_config_never_grants_trust(self):
+        h = _FakeHandler("127.0.0.1", [("X-Forwarded-For", "203.0.113.9"), ("CF-Connecting-IP", "203.0.113.8")])
+        with self._with_cidrs("not-a-cidr, 300.1.2.3/8, 999.0.0.0/24"):
+            self.assertEqual(server._client_ip_for_rate_limit(h), "127.0.0.1")
+
+    def test_untrusted_socket_peer_ignores_forwarded_headers(self):
+        h = _FakeHandler("198.51.100.55", [("X-Forwarded-For", "203.0.113.9"), ("CF-Connecting-IP", "203.0.113.10")])
+        with self._with_cidrs("10.0.0.0/8"):
+            self.assertEqual(server._client_ip_for_rate_limit(h), "198.51.100.55")
+
+    def test_forged_cf_connecting_ip_is_never_trusted(self):
+        h_only_cf = _FakeHandler("10.1.2.3", [("CF-Connecting-IP", "1.2.3.4")])
+        h_both = _FakeHandler("10.1.2.3", [("CF-Connecting-IP", "1.2.3.4"), ("X-Forwarded-For", "203.0.113.25")])
+        with self._with_cidrs("10.0.0.0/8"):
+            self.assertEqual(server._client_ip_for_rate_limit(h_only_cf), "10.1.2.3")
+            self.assertEqual(server._client_ip_for_rate_limit(h_both), "203.0.113.25")
+
+    def test_forged_leftmost_xff_ignored_right_to_left(self):
+        h = _FakeHandler("10.0.0.2", [("X-Forwarded-For", "9.9.9.9, 203.0.113.42")])
+        with self._with_cidrs("10.0.0.0/8"):
+            self.assertEqual(server._client_ip_for_rate_limit(h), "203.0.113.42")
+
+    def test_multi_hop_trusted_chain_strips_all_trusted_hops(self):
+        h = _FakeHandler("10.0.0.5", [("X-Forwarded-For", "8.8.8.8, 203.0.113.77, 172.16.4.9, 10.0.0.2")])
+        with self._with_cidrs("10.0.0.0/8, 172.16.0.0/12"):
+            self.assertEqual(server._client_ip_for_rate_limit(h), "203.0.113.77")
+
+    def test_repeated_xff_header_lines_parsed_right_to_left(self):
+        h = _FakeHandler("10.0.0.5", [
+            ("X-Forwarded-For", "1.1.1.1"),
+            ("X-Forwarded-For", "203.0.113.88, 10.0.0.3"),
+        ])
+        with self._with_cidrs("10.0.0.0/8"):
+            self.assertEqual(server._client_ip_for_rate_limit(h), "203.0.113.88")
+
+    def test_malformed_rightmost_xff_falls_back_to_socket_peer(self):
+        h = _FakeHandler("10.0.0.5", [("X-Forwarded-For", "203.0.113.88, not-an-ip")])
+        with self._with_cidrs("10.0.0.0/8"):
+            self.assertEqual(server._client_ip_for_rate_limit(h), "10.0.0.5")
+
+
 class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self._orig_db = server.DB_FILE
         self._orig_db_url = server.DATABASE_URL
-        self._orig_buckets = dict(server.rate_limiter.buckets)
+        self._rl_patch = mock.patch.object(server, "rate_limiter", server.RateLimiter())
+        self._admin_rl_patch = mock.patch.object(server, "_admin_login_rate_limiter", server.RateLimiter())
+        self._rl_patch.start()
+        self._admin_rl_patch.start()
         server.DATABASE_URL = ""
         server.DB_FILE = os.path.join(self.tmpdir.name, "test_auth_proxy_ip.db")
-        server.rate_limiter.buckets.clear()
         server.init_db()
         self.httpd = server.KandidThreadingServer(("127.0.0.1", 0), server.KandidHandler)
         self.port = self.httpd.server_address[1]
@@ -37,8 +102,8 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=2)
-        server.rate_limiter.buckets.clear()
-        server.rate_limiter.buckets.update(self._orig_buckets)
+        self._admin_rl_patch.stop()
+        self._rl_patch.stop()
         server.DB_FILE = self._orig_db
         server.DATABASE_URL = self._orig_db_url
         self.tmpdir.cleanup()
@@ -62,11 +127,12 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
             err.close()
             return code, body
 
-    def test_auth_routes_use_trusted_proxy_helper(self):
+    def test_auth_and_admin_login_routes_use_trusted_proxy_helper(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "server.py")
         with open(path, "r", encoding="utf-8") as f:
             src = f.read()
         for route in (
+            'if path == "/api/admin/auth/login":',
             'if path == "/api/auth/send-otp":',
             'if path == "/api/auth/forgot-password":',
             'if path == "/api/auth/login" or path == "/api/login":',
@@ -77,24 +143,25 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
             snippet = src[idx:idx + 400]
             self.assertIn("_client_ip_for_rate_limit(self)", snippet, f"missing helper in {route}")
             self.assertNotIn("self.client_address[0]", snippet, f"raw peer IP left in {route}")
+            self.assertNotIn('self.headers.get("X-Forwarded-For"', snippet, f"raw XFF left in {route}")
 
-    def test_login_separates_buckets_when_proxy_is_trusted(self):
-        with mock.patch.object(server, "_request_came_through_trusted_proxy", return_value=True):
-            # Exhaust client A's 10/60s login bucket
+    def test_login_separates_buckets_behind_configured_trusted_proxy(self):
+        with mock.patch.dict(os.environ, {"KANDID_TRUSTED_PROXY_CIDRS": "127.0.0.1/32"}, clear=False):
             for _ in range(10):
                 status, _ = self._post(
                     "/api/auth/login",
                     {"identifier": "nobody_a", "password": "wrongpassword"},
-                    headers={"X-Forwarded-For": "203.0.113.10"},
+                    headers={"X-Forwarded-For": "1.1.1.1, 203.0.113.10", "CF-Connecting-IP": "198.51.100.1"},
                 )
                 self.assertNotEqual(status, 429)
+            # Rotating leftmost XFF and CF-Connecting-IP must NOT bypass client A's bucket
             status_a, _ = self._post(
                 "/api/auth/login",
                 {"identifier": "nobody_a", "password": "wrongpassword"},
-                headers={"X-Forwarded-For": "203.0.113.10"},
+                headers={"X-Forwarded-For": "2.2.2.2, 203.0.113.10", "CF-Connecting-IP": "198.51.100.2"},
             )
             self.assertEqual(status_a, 429)
-            # Client B behind the same trusted proxy is NOT blocked
+            # Distinct real client B behind the same trusted proxy is allowed
             status_b, _ = self._post(
                 "/api/auth/login",
                 {"identifier": "nobody_b", "password": "wrongpassword"},
@@ -102,21 +169,22 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
             )
             self.assertNotEqual(status_b, 429)
 
-    def test_login_ignores_spoofed_xff_when_proxy_untrusted(self):
-        with mock.patch.object(server, "_request_came_through_trusted_proxy", return_value=False):
-            for i in range(10):
+    def test_admin_login_ignores_spoofed_xff_when_proxy_untrusted(self):
+        env = {k: v for k, v in os.environ.items() if k != "KANDID_TRUSTED_PROXY_CIDRS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            for i in range(5):
                 status, _ = self._post(
-                    "/api/auth/login",
-                    {"identifier": f"nobody_{i}", "password": "wrongpassword"},
-                    headers={"X-Forwarded-For": f"198.51.100.{i + 1}"},
+                    "/api/admin/auth/login",
+                    {"email": "admin@example.com", "password": "wrongpassword"},
+                    headers={"X-Forwarded-For": f"198.51.100.{i + 1}", "CF-Connecting-IP": f"203.0.113.{i + 1}"},
                 )
                 self.assertNotEqual(status, 429)
-            status_11, _ = self._post(
-                "/api/auth/login",
-                {"identifier": "nobody_11", "password": "wrongpassword"},
-                headers={"X-Forwarded-For": "198.51.100.99"},
+            status_6, _ = self._post(
+                "/api/admin/auth/login",
+                {"email": "admin@example.com", "password": "wrongpassword"},
+                headers={"X-Forwarded-For": "198.51.100.99", "CF-Connecting-IP": "203.0.113.99"},
             )
-            self.assertEqual(status_11, 429)
+            self.assertEqual(status_6, 429)
 
     def test_moments_capture_rate_limited_after_15_per_minute(self):
         uid = "u_cap_rl"
@@ -135,7 +203,6 @@ class AuthProxyIpAndCaptureRlTest(unittest.TestCase):
         conn.close()
 
         auth_hdr = {"Authorization": f"Bearer {token}"}
-        # Use invalid community_id type so we hit 400 fast after passing the rate limiter
         for _ in range(15):
             status, _ = self._post("/api/moments/capture", {"community_id": 123}, headers=auth_hdr)
             self.assertEqual(status, 400)
