@@ -39,14 +39,68 @@ jobs:
           node --check app_core.js
 
       - name: Run core regression suites
+        shell: bash
         env:
           DATABASE_URL: ""
         run: |
-          python test_rate_limiter_cleanup.py
-          python test_auth_c2_regression.py
-          python test_b2_sec_03_cors_and_hsts.py
-          python test_static_cache_and_exposure.py
-          python test_seo_routes.py
-          python test_active_sessions_and_mic_toggle.py
-          python test_you_profile_polish.py
-          python test_feed_community_separation.py
+          set -euo pipefail
+          rm -f unittest-core.log
+          for spec in \
+            "test_rate_limiter_cleanup" \
+            "test_auth_c2_regression" \
+            "test_b2_sec_03_cors_and_hsts" \
+            "test_static_cache_and_exposure" \
+            "test_seo_routes" \
+            "test_active_sessions_and_mic_toggle" \
+            "test_you_profile_polish" \
+            "test_feed_community_separation" \
+            "test_legacy_signup_removed" \
+            "test_auth_proxy_ip_and_capture_rl" \
+            "test_p0_access_log_and_profile_errors"
+          do
+            echo "=== SUITE: ${spec} ===" | tee -a unittest-core.log
+            python -m unittest -v "${spec}" 2>&1 | tee -a unittest-core.log
+          done
+
+      - name: Require all core suites to execute without skips
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -s unittest-core.log ]; then
+            echo "::error::unittest-core.log is missing or empty; the test command did not run."
+            exit 1
+          fi
+          if grep -Eq "skipped=[1-9]|skipped '" unittest-core.log; then
+            echo "::error::A core regression test was skipped. All suites must execute without skips."
+            grep -nE "skipped=[1-9]|skipped '" unittest-core.log
+            exit 1
+          fi
+          if grep -Eq "^(FAIL|ERROR):|FAILED \(" unittest-core.log; then
+            echo "::error::Test failures or errors recorded in unittest-core.log."
+            grep -nE "^(FAIL|ERROR):|FAILED \(" unittest-core.log
+            exit 1
+          fi
+          total=0
+          for spec in \
+            "test_rate_limiter_cleanup" \
+            "test_auth_c2_regression" \
+            "test_b2_sec_03_cors_and_hsts" \
+            "test_static_cache_and_exposure" \
+            "test_seo_routes" \
+            "test_active_sessions_and_mic_toggle" \
+            "test_you_profile_polish" \
+            "test_feed_community_separation" \
+            "test_legacy_signup_removed" \
+            "test_auth_proxy_ip_and_capture_rl" \
+            "test_p0_access_log_and_profile_errors"
+          do
+            ran=$(grep -cE "\\(${spec}\\.[A-Za-z0-9_]+\\.test_[A-Za-z0-9_]+\\)" unittest-core.log || true)
+            if [ "$ran" -lt 1 ]; then
+              echo "::error::No tests executed for ${spec}."
+              exit 1
+            fi
+            echo "${spec}: ${ran} tests executed."
+            total=$((total + ran))
+          done
+          echo "All 11 core regression suites executed (${total} tests) with zero skips."
