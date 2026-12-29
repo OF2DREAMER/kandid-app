@@ -30,10 +30,12 @@ import ipaddress
 import shlex
 import stat
 import errno
+import contextvars
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 import unicodedata
@@ -1431,6 +1433,88 @@ def _begin_write_transaction(conn):
             conn.execute("BEGIN IMMEDIATE")
 
 
+def _is_retryable_pg_tx_error(exc):
+    """Return True only for retryable PostgreSQL deadlock/serialization errors."""
+    if exc is None:
+        return False
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for attr in ("pgcode", "sqlstate", "sql_state"):
+            code = getattr(current, attr, None)
+            if str(code or "").strip() in ("40001", "40P01"):
+                return True
+        args = getattr(current, "args", ()) or ()
+        if type(current).__name__ == "DatabaseError":
+            # pg8000 raises DatabaseError with a SQLSTATE mapping as args[0].
+            # Inspect only a direct Mapping argument on DatabaseError; never
+            # recurse into arbitrary objects supplied by a driver or caller.
+            for arg in args:
+                if isinstance(arg, Mapping):
+                    if str(arg.get("C") or "").strip() in ("40001", "40P01"):
+                        return True
+        for arg in args:
+            if str(arg) in ("40001", "40P01"):
+                return True
+        name = type(current).__name__.lower()
+        if name in ("deadlockdetected", "serializationfailure"):
+            return True
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+    return False
+
+
+def _community_delete_actor_authorization(cursor, comm, locked_actor, headers):
+    """Revalidate destructive community deletion authorization on a fresh user row."""
+    actor_id = str((locked_actor or {}).get("id") or "").strip()
+    if not locked_actor or not actor_id:
+        return None, (401, {"success": False, "error": "Authentication required"})
+    role_lower = str(locked_actor.get("role") or "").strip().lower()
+    account_status = str(locked_actor.get("account_status") or "active").strip().lower()
+    if account_status in ("suspended", "banned", "deleted") or role_lower in ("banned",):
+        return None, (403, {
+            "success": False,
+            "error": "Account is suspended or banned",
+            "code": "ACCOUNT_RESTRICTED",
+        })
+    if role_lower == "founder":
+        return None, (403, {
+            "success": False,
+            "error": "Forbidden: Platform founder cannot permanently delete communities.",
+            "code": "FOUNDER_FORBIDDEN",
+        })
+    target_cid = str((comm or {}).get("id") or "").strip()
+    caller_role = str(get_user_community_role(target_cid, actor_id, cursor) or "").strip().lower()
+    is_owner_or_admin = caller_role in ("owner", "creator", "admin") or str(
+        (comm or {}).get("creator_id") or ""
+    ) == actor_id
+    is_platform_admin = role_lower == "admin"
+    if not (is_owner_or_admin or is_platform_admin):
+        return None, (403, {
+            "success": False,
+            "error": "Forbidden: Community owner, community admin, or platform admin authorization required.",
+            "code": "FORBIDDEN",
+        })
+    if is_platform_admin:
+        # Apply the existing platform-admin mutation policy: Bearer token and
+        # mandatory 2FA. This does not invent a new authentication policy.
+        auth = str((headers or {}).get("Authorization") or "")
+        if not auth.startswith("Bearer "):
+            return None, (401, {"success": False, "error": "Bearer token required for admin mutations"})
+        if int(locked_actor.get("admin_totp_enabled") or 0) != 1:
+            return None, (403, {
+                "success": False,
+                "error": "Two-factor authentication (2FA) is mandatory for administrator access. Please complete 2FA setup.",
+                "requires_2fa_setup": True,
+            })
+    return {
+        "actor_id": actor_id,
+        "role": role_lower,
+        "handle": str(locked_actor.get("handle") or ""),
+        "is_platform_admin": is_platform_admin,
+    }, None
+
+
 def _lock_user_rows(conn, cursor, user_ids):
     """Lock user rows in sorted ID order before community/invite locks.
 
@@ -1811,6 +1895,12 @@ def _resolve_moment_capture_community(cursor, target_comm_key, user, is_perspect
             "success": False,
             "error": "Target community not found.",
             "code": "COMMUNITY_NOT_FOUND",
+        })
+    if _community_is_closed_or_archived(row_d):
+        return None, (403, {
+            "success": False,
+            "error": "This community is closed or archived. Publishing is disabled.",
+            "code": "COMMUNITY_CLOSED",
         })
     if int(row_d.get("is_creator_blocked") or 0):
         return None, (403, {
@@ -4604,9 +4694,18 @@ def save_base64_audio(data_str, prefix="audio"):
     if not file_bytes:
         return ""
 
-    cloud_url = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/audio")
-    if cloud_url:
-        return cloud_url
+    cloud_result = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/audio", with_meta=True)
+    if isinstance(cloud_result, dict):
+        cloud_url = cloud_result.get("url") or ""
+        if cloud_url:
+            _record_saved_media_asset({
+                "kind": "cloudinary",
+                "public_id": cloud_result.get("public_id") or "",
+                "resource_type": cloud_result.get("resource_type") or "video",
+            })
+            return cloud_url
+    elif cloud_result:
+        return cloud_result
 
     cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
     if cloudinary_is_setup:
@@ -4632,6 +4731,7 @@ def save_base64_audio(data_str, prefix="audio"):
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         with open(filepath, "wb") as f:
             f.write(file_bytes)
+        _record_saved_media_asset({"kind": "local", "path": filepath})
         return f"/uploads/{filename}"
     except Exception as e:
         print(f"Error saving base64 audio: {e}")
@@ -4648,9 +4748,18 @@ def save_base64_video(data_str, prefix="motion", max_bytes=None):
     if not (data_str.startswith("data:video") or data_str.startswith("data:application/octet-stream")):
         return ""
         
-    cloud_url = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/motion")
-    if cloud_url:
-        return cloud_url
+    cloud_result = upload_to_cloudinary(data_str, resource_type="video", folder="kandid/motion", with_meta=True)
+    if isinstance(cloud_result, dict):
+        cloud_url = cloud_result.get("url") or ""
+        if cloud_url:
+            _record_saved_media_asset({
+                "kind": "cloudinary",
+                "public_id": cloud_result.get("public_id") or "",
+                "resource_type": cloud_result.get("resource_type") or "video",
+            })
+            return cloud_url
+    elif cloud_result:
+        return cloud_result
         
     cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
     if cloudinary_is_setup:
@@ -4671,6 +4780,7 @@ def save_base64_video(data_str, prefix="motion", max_bytes=None):
         os.makedirs(os.path.dirname(filepath), exist_ok=True)
         with open(filepath, "wb") as f:
             f.write(file_bytes)
+        _record_saved_media_asset({"kind": "local", "path": filepath})
         return f"/uploads/{filename}"
     except Exception as e:
         print(f"Error saving base64 video: {e}")
@@ -4914,6 +5024,31 @@ def inspect_image_binary(data: bytes):
             return ("webp", w, h)
     return None
 
+_SAVED_MEDIA_ASSET_SINK = contextvars.ContextVar("kandid_saved_media_asset_sink", default=None)
+
+
+def _record_saved_media_asset(asset):
+    if not asset:
+        return
+    sink = _SAVED_MEDIA_ASSET_SINK.get()
+    if sink is not None:
+        sink.append(asset)
+
+
+def discard_saved_media_assets(assets):
+    """Discard exact request-created media assets; return those that remain."""
+    remaining = []
+    for asset in list(assets or []):
+        if asset and not discard_saved_image_asset(asset):
+            remaining.append(asset)
+    if assets is not None:
+        try:
+            assets.clear()
+        except Exception:
+            pass
+    return remaining
+
+
 def save_base64_image_asset(data_str, prefix="img"):
     """Save an image and return (url, asset).
 
@@ -4981,7 +5116,8 @@ def save_base64_image_asset(data_str, prefix="img"):
         return "", None
 
 def save_base64_image(data_str, prefix="img"):
-    url, _asset = save_base64_image_asset(data_str, prefix)
+    url, asset = save_base64_image_asset(data_str, prefix)
+    _record_saved_media_asset(asset)
     return url
 
 def discard_saved_image_asset(asset):
@@ -7423,6 +7559,71 @@ def _init_db_schema(conn, cursor, is_pg):
     );
     ''')
 
+    # Phase 2 permanent community deletion tombstones and invite history.
+    # These tables intentionally have no cascading FK to live communities so
+    # the history survives the live row deletion.
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS deleted_communities (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        normalized_name TEXT DEFAULT '',
+        type TEXT DEFAULT '',
+        description TEXT DEFAULT '',
+        city TEXT DEFAULT '',
+        location_context TEXT DEFAULT '',
+        creator_id TEXT DEFAULT '',
+        creator_handle TEXT DEFAULT '',
+        icon TEXT DEFAULT '',
+        visibility TEXT DEFAULT '',
+        members_count INTEGER DEFAULT 0,
+        status TEXT DEFAULT '',
+        moderation_status TEXT DEFAULT '',
+        deleted_by_user_id TEXT DEFAULT '',
+        deleted_by_handle TEXT DEFAULT '',
+        deleted_by_role TEXT DEFAULT '',
+        deletion_reason TEXT DEFAULT '',
+        snapshot_json TEXT DEFAULT '{}',
+        deleted_at TEXT NOT NULL
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_deleted_comm_norm ON deleted_communities(normalized_name);")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_deleted_comm_deleted_at ON deleted_communities(deleted_at);")
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS deleted_community_invites (
+        id TEXT PRIMARY KEY,
+        deleted_community_id TEXT NOT NULL,
+        invite_code TEXT DEFAULT '',
+        inviter_user_id TEXT DEFAULT '',
+        community_id TEXT DEFAULT '',
+        drop_id TEXT DEFAULT '',
+        moment_id TEXT DEFAULT '',
+        cluster_id TEXT DEFAULT '',
+        invite_type TEXT DEFAULT '',
+        created_at TEXT DEFAULT '',
+        expires_at TEXT DEFAULT '',
+        accepted_count INTEGER DEFAULT 0,
+        max_uses INTEGER DEFAULT 0,
+        status TEXT DEFAULT '',
+        archived_at TEXT NOT NULL
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_deleted_comm_inv_comm ON deleted_community_invites(deleted_community_id);")
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS deleted_community_invite_events (
+        id TEXT PRIMARY KEY,
+        deleted_community_id TEXT NOT NULL,
+        invite_id TEXT DEFAULT '',
+        invite_code TEXT DEFAULT '',
+        event_type TEXT DEFAULT '',
+        user_id TEXT DEFAULT '',
+        created_at TEXT DEFAULT '',
+        archived_at TEXT NOT NULL
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_deleted_comm_ievt_comm ON deleted_community_invite_events(deleted_community_id);")
+
     # Additive column migration: cluster_id in posts
     cursor.execute("PRAGMA table_info(posts)")
     post_cols = [row[1] for row in cursor.fetchall()]
@@ -9053,19 +9254,40 @@ NEARBY_RATE_LIMIT_PER_PEER = 300
 def _client_ip_for_rate_limit(handler):
     """Client IP for a rate-limit bucket, gated on trusted proxy provenance.
 
-    Forwarding headers (``CF-Connecting-IP``, ``X-Forwarded-For``) are only
-    trusted when the socket peer is inside ``KANDID_TRUSTED_PROXY_CIDRS``.
-    Direct untrusted peers are keyed on their socket IP directly so header
-    rotation cannot buy a 5x rate-limit bypass.
+    Forwarding headers are only consulted when the immediate socket peer is
+    inside ``KANDID_TRUSTED_PROXY_CIDRS``. Arbitrary ``CF-Connecting-IP`` is
+    never trusted directly because upstream proxies (e.g. Render without
+    Cloudflare) can pass a client-supplied header straight through.
+    ``X-Forwarded-For`` is parsed right-to-left across all header lines,
+    skipping trusted proxy hops and stopping at the first untrusted valid IP
+    address. Malformed hops or missing/invalid proxy config fall back to the
+    socket peer IP.
     """
     peer_ip = _request_peer_ip(handler)
     headers = getattr(handler, "headers", None)
-    ip = ""
-    if headers is not None and _request_came_through_trusted_proxy(handler):
-        ip = (headers.get("CF-Connecting-IP") or "").strip()
-        if not ip:
-            ip = (headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return ip or peer_ip
+    networks = _trusted_proxy_networks()
+    if headers is None or not networks or not peer_ip:
+        return peer_ip
+    try:
+        peer_addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return peer_ip
+    if not any(peer_addr in network for network in networks):
+        return peer_ip
+
+    get_all = getattr(headers, "get_all", None)
+    xff_values = get_all("X-Forwarded-For") if callable(get_all) else None
+    xff_raw = ",".join(xff_values) if xff_values else (headers.get("X-Forwarded-For") or "")
+    hops = [part.strip() for part in xff_raw.split(",") if part.strip()]
+    for candidate in reversed(hops):
+        try:
+            addr = ipaddress.ip_address(candidate)
+        except ValueError:
+            # Malformed hop prevents safe provenance tracing -> fall back to peer.
+            return peer_ip
+        if not any(addr in network for network in networks):
+            return str(addr)
+    return peer_ip
 
 
 _EPHEMERAL_NEARBY_CURSOR_SECRET = os.urandom(32)
@@ -10944,6 +11166,286 @@ def _process_room_attachment_cleanup_queue(target_att_ids=None, batch_limit=50):
     )
 
 
+def _chunked_values(values, size=400):
+    vals = sorted({str(v).strip() for v in (values or []) if str(v or "").strip()})
+    for i in range(0, len(vals), size):
+        yield vals[i:i + size]
+
+
+def _fetch_ids_in(cursor, select_sql, ids, chunk_size=400):
+    """Run `select_sql` with a `{placeholders}` IN clause in bounded chunks."""
+    out = []
+    for chunk in _chunked_values(ids, chunk_size):
+        ph = ",".join("?" for _ in chunk)
+        cursor.execute(select_sql.format(placeholders=ph), tuple(chunk))
+        for row in cursor.fetchall():
+            val = row[0] if not isinstance(row, dict) else next(iter(row.values()))
+            if val not in (None, ""):
+                out.append(str(val))
+    return sorted(set(out))
+
+
+def _delete_ids_in(cursor, table, column, ids, chunk_size=400):
+    for chunk in _chunked_values(ids, chunk_size):
+        ph = ",".join("?" for _ in chunk)
+        cursor.execute(f"DELETE FROM {table} WHERE {column} IN ({ph})", tuple(chunk))
+
+
+def _delete_lower_keys(cursor, table, column, keys):
+    for key in sorted({str(k).strip().lower() for k in (keys or []) if str(k or "").strip()}):
+        cursor.execute(
+            f"DELETE FROM {table} WHERE LOWER(TRIM(COALESCE({column}, ''))) = ?",
+            (key,),
+        )
+
+
+def _community_deletion_keys(cursor, comm):
+    """Return collision-safe normalized keys for legacy name-keyed cleanup."""
+    cid = str((comm or {}).get("id") or "").strip()
+    legacy_key = _community_membership_legacy_key(cursor, comm) if cid else None
+    keys = []
+    if cid:
+        keys.append(cid.strip().lower())
+    if legacy_key and legacy_key not in keys:
+        keys.append(legacy_key)
+    return keys, legacy_key
+
+
+def _collect_community_deletion_graph(cursor, comm, safe_keys, legacy_key):
+    """Collect all live community-owned rows needed by the deletion plan."""
+    cid = str((comm or {}).get("id") or "").strip()
+    owned_posts = set()
+    if cid:
+        cid_norm = cid.strip().lower()
+        cursor.execute(
+            "SELECT id FROM posts WHERE "
+            "LOWER(TRIM(COALESCE(primary_community_id, ''))) = ? OR "
+            "LOWER(TRIM(COALESCE(context_community_id, ''))) = ?",
+            (cid_norm, cid_norm),
+        )
+        owned_posts.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+    if legacy_key:
+        # Name-keyed legacy references are removed only when the name is a
+        # collision-safe legacy key for this single live community. Ambiguous
+        # names are preserved conservatively.
+        cursor.execute(
+            "SELECT id FROM posts WHERE "
+            "LOWER(TRIM(COALESCE(primary_community_id, ''))) = ? OR "
+            "LOWER(TRIM(COALESCE(context_community_id, ''))) = ?",
+            (legacy_key, legacy_key),
+        )
+        owned_posts.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+    post_ids = sorted({p for p in owned_posts if p})
+
+    cluster_ids = set()
+    if safe_keys:
+        ph = ",".join("?" for _ in safe_keys)
+        cursor.execute(
+            f"SELECT id FROM moment_clusters WHERE LOWER(TRIM(COALESCE(community_id, ''))) IN ({ph}) ORDER BY id",
+            tuple(safe_keys),
+        )
+        cluster_ids.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+    for pid_chunk in _chunked_values(post_ids):
+        ph = ",".join("?" for _ in pid_chunk)
+        cursor.execute(
+            f"SELECT id FROM moment_clusters WHERE originator_moment_id IN ({ph}) ORDER BY id",
+            tuple(pid_chunk),
+        )
+        cluster_ids.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+
+    if cluster_ids:
+        post_ids = set(post_ids)
+        for cid_chunk in _chunked_values(cluster_ids):
+            ph = ",".join("?" for _ in cid_chunk)
+            cursor.execute(
+                f"SELECT id FROM posts WHERE LOWER(TRIM(COALESCE(cluster_id, ''))) IN ({ph})",
+                tuple(cid_chunk),
+            )
+            post_ids.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+            cursor.execute(
+                f"SELECT moment_id FROM moment_cluster_members WHERE cluster_id IN ({ph}) AND COALESCE(moment_id, '') != ''",
+                tuple(cid_chunk),
+            )
+            post_ids.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+            cursor.execute(
+                f"SELECT originator_moment_id FROM moment_clusters WHERE id IN ({ph}) AND COALESCE(originator_moment_id, '') != ''",
+                tuple(cid_chunk),
+            )
+            post_ids.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+        post_ids = sorted(post_ids)
+
+        # Include clusters whose originator was added by a cluster perspective.
+        for pid_chunk in _chunked_values(post_ids):
+            ph = ",".join("?" for _ in pid_chunk)
+            cursor.execute(
+                f"SELECT id FROM moment_clusters WHERE originator_moment_id IN ({ph}) ORDER BY id",
+                tuple(pid_chunk),
+            )
+            cluster_ids.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+    else:
+        post_ids = sorted(post_ids)
+
+    # Legacy community-only posts without authoritative IDs. Personal campus
+    # posts with campus text coinciding with the name are intentionally excluded.
+    if legacy_key:
+        cursor.execute(
+            "SELECT id FROM posts "
+            "WHERE TRIM(COALESCE(primary_community_id, '')) = '' "
+            "  AND TRIM(COALESCE(context_community_id, '')) = '' "
+            "  AND LOWER(TRIM(COALESCE(campus, ''))) = ? "
+            "  AND LOWER(TRIM(COALESCE(circle, ''))) IN ('community', ?)",
+            (legacy_key, legacy_key),
+        )
+        post_ids = sorted(set(post_ids) | {str(r[0]) for r in cursor.fetchall() if r and r[0]})
+
+    memory_ids = []
+    mem_clauses = []
+    mem_params = []
+    if safe_keys:
+        ph = ",".join("?" for _ in safe_keys)
+        mem_clauses.append(f"LOWER(TRIM(COALESCE(community_id, ''))) IN ({ph})")
+        mem_params.extend(safe_keys)
+    if legacy_key:
+        mem_clauses.append(
+            "(TRIM(COALESCE(community_id, '')) = '' AND LOWER(TRIM(COALESCE(community_name, ''))) = ?)"
+        )
+        mem_params.append(legacy_key)
+        mem_clauses.append(
+            "(TRIM(COALESCE(community_id, '')) = '' AND TRIM(COALESCE(community_name, '')) = '' "
+            "AND LOWER(TRIM(COALESCE(campus, ''))) = ?)"
+        )
+        mem_params.append(legacy_key)
+    if mem_clauses:
+        cursor.execute(
+            "SELECT id FROM collective_memories WHERE " + " OR ".join(mem_clauses) + " ORDER BY id",
+            tuple(mem_params),
+        )
+        memory_ids = sorted({str(r[0]) for r in cursor.fetchall() if r and r[0]})
+
+    invite_rows = []
+    if safe_keys:
+        ph = ",".join("?" for _ in safe_keys)
+        cursor.execute(
+            f"SELECT * FROM community_invites WHERE LOWER(TRIM(COALESCE(community_id, ''))) IN ({ph}) ORDER BY id",
+            tuple(safe_keys),
+        )
+        invite_rows = [dict(r) for r in cursor.fetchall()]
+    invite_ids = sorted({str(r.get("id")) for r in invite_rows if r.get("id")})
+    event_rows = []
+    for id_chunk in _chunked_values(invite_ids):
+        ph = ",".join("?" for _ in id_chunk)
+        cursor.execute(
+            f"SELECT * FROM community_invite_events WHERE invite_id IN ({ph}) ORDER BY id",
+            tuple(id_chunk),
+        )
+        event_rows.extend(dict(r) for r in cursor.fetchall())
+
+    return {
+        "post_ids": sorted(set(post_ids)),
+        "cluster_ids": sorted(set(cluster_ids)),
+        "memory_ids": memory_ids,
+        "invite_rows": invite_rows,
+        "invite_ids": invite_ids,
+        "event_rows": event_rows,
+    }
+
+
+def _community_deletion_attachment_scope(cursor, safe_keys, post_ids):
+    """Discover room and shared-moment chat attachments for deletion locks."""
+    room_ids = set()
+    if safe_keys:
+        ph = ",".join("?" for _ in safe_keys)
+        cursor.execute(
+            f"SELECT id FROM community_room_attachments WHERE LOWER(TRIM(COALESCE(community_id, ''))) IN ({ph}) ORDER BY id",
+            tuple(safe_keys),
+        )
+        room_ids.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+        cursor.execute(
+            f"SELECT attachment_id, media_url FROM community_room_messages WHERE LOWER(TRIM(COALESCE(community_id, ''))) IN ({ph})",
+            tuple(safe_keys),
+        )
+        for r in cursor.fetchall():
+            rd = dict(r)
+            if rd.get("attachment_id"):
+                room_ids.add(str(rd["attachment_id"]))
+            aid = _room_attachment_id_from_media_url(rd.get("media_url") or "")
+            if aid:
+                room_ids.add(aid)
+    room_ids = sorted(aid for aid in room_ids if aid)
+    room_snaps = _load_room_attachment_snapshots(cursor, room_ids) if room_ids else {}
+    room_ids = sorted(room_snaps.keys())
+
+    chat_ids = set()
+    for pid_chunk in _chunked_values(post_ids):
+        ph = ",".join("?" for _ in pid_chunk)
+        cursor.execute(
+            f"SELECT media_url FROM messages WHERE moment_id IN ({ph}) AND COALESCE(media_url, '') != ''",
+            tuple(pid_chunk),
+        )
+        for r in cursor.fetchall():
+            aid = _chat_attachment_id_from_media_url(r[0] or "")
+            if aid:
+                chat_ids.add(aid)
+    chat_ids = sorted(aid for aid in chat_ids if aid)
+    chat_snaps = _load_chat_attachment_snapshots(cursor, chat_ids) if chat_ids else {}
+    chat_ids = sorted(chat_snaps.keys())
+    return chat_ids, chat_snaps, room_ids, room_snaps
+
+
+def _collect_community_related_notification_ids(cursor, comm, safe_keys, invite_rows, cluster_ids, post_ids):
+    """Find notifications by exact authoritative targets, never name substrings."""
+    ids = set()
+    cid = str((comm or {}).get("id") or "").strip()
+    name = str((comm or {}).get("name") or "")
+    post_id_set = {str(p).strip() for p in (post_ids or []) if str(p or "").strip()}
+    cluster_id_set = {str(c).strip() for c in (cluster_ids or []) if str(c or "").strip()}
+    invite_ids = {str(r.get("id") or "").strip() for r in invite_rows if str(r.get("id") or "").strip()}
+    invite_codes = {str(r.get("invite_code") or "").strip() for r in invite_rows if str(r.get("invite_code") or "").strip()}
+    legacy_keys = {str(k).strip().lower() for k in (safe_keys or []) if str(k or "").strip()}
+    if cid:
+        legacy_keys.discard(cid.strip().lower())
+
+    cursor.execute("SELECT id, type, target_id, body FROM notifications")
+    for r in cursor.fetchall():
+        nd = dict(r)
+        ntype = str(nd.get("type") or "").strip().lower()
+        target = str(nd.get("target_id") or "").strip()
+        body = str(nd.get("body") or "")
+        nid = str(nd.get("id") or "")
+        if not nid:
+            continue
+        if target:
+            if target in post_id_set or target in cluster_id_set or target in invite_ids:
+                ids.add(nid)
+                continue
+            if cid and target == cid:
+                ids.add(nid)
+                continue
+            if legacy_keys and ntype in ("community", "community_invite", "moment", "community_member") and target.lower() in legacy_keys:
+                ids.add(nid)
+                continue
+            continue
+        # Legacy notifications written before target_id was populated: match
+        # only exact generated templates or exact unique invite codes.
+        if not name:
+            continue
+        if ntype == "community":
+            if body == f"Your request to join {name} has been approved!":
+                ids.add(nid)
+                continue
+        elif ntype == "community_invite":
+            match = re.match(r"^.*\.\s*Code:\s*(\S+)\s*$", body)
+            if match and match.group(1) in invite_codes:
+                ids.add(nid)
+                continue
+        elif ntype == "moment":
+            suffix = f" joined {name} through your invite."
+            if body.endswith(suffix) and body[:-len(suffix)].strip():
+                ids.add(nid)
+                continue
+    return sorted(ids)
+
+
 def _run_chat_expiration_cycle(conn):
     """One chat-expiration pass on an open connection.
 
@@ -11239,12 +11741,26 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 super().handle_one_request()
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
+                cleanup = getattr(self, "_request_exception_cleanup", None)
+                self._request_exception_cleanup = None
+                if cleanup:
+                    try:
+                        cleanup()
+                    except Exception:
+                        pass
             except Exception as e:
                 self.close_connection = True
                 try:
                     log_operational_event("unhandled_exception", category="server_error", properties={"exception_type": type(e).__name__}, level="ERROR")
                 except Exception:
                     pass
+                cleanup = getattr(self, "_request_exception_cleanup", None)
+                self._request_exception_cleanup = None
+                if cleanup:
+                    try:
+                        cleanup()
+                    except Exception:
+                        pass
                 started = getattr(self, "_response_status", 0)
                 if not started:
                     try:
@@ -11257,6 +11773,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             self._nearby_location_body = None
             self._is_invite_request = False
             self._manual_cache_control_sent = False
+            self._request_exception_cleanup = None
             # B1: deterministic release of any pooled connection left open by
             # this request thread. Guarded so a release error can never mask
             # the response already sent above.
@@ -12034,6 +12551,121 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return
             except FileNotFoundError:
                 return self.send_json(404, {"error": "Admin script file not found"})
+
+        if path == "/api/admin/communities/deleted":
+            # Historical deletion records are platform-admin-only. Founder and
+            # all non-admin roles are explicitly denied. This lookup reads only
+            # tombstone/history tables and never resolves active communities by
+            # name, so a reused name cannot expose old records.
+            user, auth_err = require_admin(self, self.headers)
+            if auth_err:
+                # Keep the explicit founder denial even when the founder has no
+                # configured 2FA: require_admin returns 2FA setup required for
+                # an unconfigured founder, but this history lookup denies every
+                # founder unconditionally. This check only denies; it never
+                # grants access.
+                existing_user = get_current_user(self.headers, require_session=True)
+                if existing_user and str(existing_user.get("role") or "").strip().lower() == "founder":
+                    return self.send_json(403, {
+                        "success": False,
+                        "error": "Forbidden: Historical community deletion records are platform-admin-only.",
+                        "code": "FOUNDER_FORBIDDEN",
+                    })
+                return self.send_json(*auth_err)
+            role_lower = str(user.get("role") or "").strip().lower()
+            if role_lower == "founder":
+                return self.send_json(403, {
+                    "success": False,
+                    "error": "Forbidden: Historical community deletion records are platform-admin-only.",
+                    "code": "FOUNDER_FORBIDDEN",
+                })
+            if role_lower != "admin":
+                return self.send_json(403, {
+                    "success": False,
+                    "error": "Forbidden: Platform admin authorization required.",
+                    "code": "ADMIN_REQUIRED",
+                })
+
+            tombstone_id = (
+                query.get("id", [""])[0].strip()
+                or query.get("community_id", [""])[0].strip()
+            )
+            name_filter = query.get("name", [""])[0].strip().lower()
+            conn = get_db()
+            cursor = conn.cursor()
+            try:
+                if tombstone_id:
+                    cursor.execute("SELECT * FROM deleted_communities WHERE id = ? LIMIT 1", (tombstone_id,))
+                    row = cursor.fetchone()
+                    if not row:
+                        return self.send_json(404, {
+                            "success": False,
+                            "error": "Deleted community record not found",
+                            "code": "DELETED_COMMUNITY_NOT_FOUND",
+                        })
+                    tombstone = dict(row)
+                    history_keys = []
+                    if tombstone.get("id"):
+                        history_keys.append(str(tombstone["id"]).strip().lower())
+                    if tombstone.get("normalized_name"):
+                        history_keys.append(str(tombstone["normalized_name"]).strip().lower())
+                    history_keys = sorted({k for k in history_keys if k})
+
+                    cursor.execute(
+                        "SELECT * FROM deleted_community_invites WHERE deleted_community_id = ? ORDER BY created_at ASC, id ASC",
+                        (tombstone["id"],),
+                    )
+                    invites = [dict(r) for r in cursor.fetchall()]
+                    cursor.execute(
+                        "SELECT * FROM deleted_community_invite_events WHERE deleted_community_id = ? ORDER BY created_at ASC, id ASC",
+                        (tombstone["id"],),
+                    )
+                    invite_events = [dict(r) for r in cursor.fetchall()]
+                    reports = []
+                    moderation_audit = []
+                    if history_keys:
+                        ph = ",".join("?" for _ in history_keys)
+                        cursor.execute(
+                            f"SELECT * FROM community_reports WHERE LOWER(TRIM(COALESCE(community_id, ''))) IN ({ph}) ORDER BY created_at DESC, id DESC",
+                            tuple(history_keys),
+                        )
+                        reports = [dict(r) for r in cursor.fetchall()]
+                        cursor.execute(
+                            f"SELECT * FROM moderation_audit_log WHERE LOWER(TRIM(COALESCE(community_id, ''))) IN ({ph}) ORDER BY created_at DESC, id DESC",
+                            tuple(history_keys),
+                        )
+                        moderation_audit = [dict(r) for r in cursor.fetchall()]
+                    cursor.execute(
+                        "SELECT * FROM admin_audit_log WHERE target_type = 'community' AND target_id = ? ORDER BY created_at DESC, id DESC",
+                        (tombstone["id"],),
+                    )
+                    admin_audit = [dict(r) for r in cursor.fetchall()]
+                    return self.send_json(200, {
+                        "success": True,
+                        "deleted_community": tombstone,
+                        "invite_history": invites,
+                        "invite_event_history": invite_events,
+                        "reports": reports,
+                        "moderation_audit": moderation_audit,
+                        "admin_audit": admin_audit,
+                    })
+
+                if name_filter:
+                    cursor.execute(
+                        "SELECT * FROM deleted_communities WHERE normalized_name = ? ORDER BY deleted_at DESC, id DESC",
+                        (name_filter,),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT * FROM deleted_communities ORDER BY deleted_at DESC, id DESC LIMIT 100"
+                    )
+                rows = [dict(r) for r in cursor.fetchall()]
+                return self.send_json(200, {"success": True, "deleted_communities": rows})
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         if path == "/api/admin/me":
             user, err = require_admin(self, self.headers, allow_unconfigured_2fa=True)
@@ -18859,7 +19491,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
         # Phase Admin Security Hardening: Dedicated Admin Authentication APIs
         if path == "/api/admin/auth/login":
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             handle_or_email = (body.get("handle") or body.get("email") or "").strip().lower()
             key = f"admin_login_{client_ip}_{handle_or_email}"
             if not _admin_login_rate_limiter.check_rate_limit(key, max_requests=5, window_seconds=900):
@@ -19041,7 +19673,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(user, "admin_2fa_enabled", "admin_auth", user["id"], "2FA enabled with TOTP and recovery codes generated", client_ip)
             dispatch_admin_security_alert_email(user, "admin_2fa_enabled", {
                 "ip": client_ip,
@@ -19087,7 +19719,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             if not verified:
                 conn.close()
-                client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+                client_ip = _client_ip_for_rate_limit(self) or "unknown"
                 record_admin_audit_event(user, "admin_sudo_verification_failed", "admin_auth", user["id"], "Invalid code or password", client_ip)
                 return self.send_json(401, {"error": "Invalid verification code or password", "success": False})
 
@@ -19098,7 +19730,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(user, "admin_sudo_elevated", "admin_auth", user["id"], "Sudo mode elevated for 15m", client_ip)
             return self.send_json(200, {
                 "success": True,
@@ -19127,7 +19759,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             codes = generate_admin_backup_codes(user["id"], count=8, conn=conn)
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(user, "admin_backup_codes_regenerated", "admin_auth", user["id"], "8 new emergency recovery codes generated", client_ip)
             dispatch_admin_security_alert_email(user, "admin_backup_codes_regenerated", {
                 "ip": client_ip,
@@ -19205,7 +19837,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.close()
 
             action_name = "suspend_user" if status_val == "suspended" else "restore_user"
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 admin_user,
                 action=action_name,
@@ -19242,7 +19874,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 admin_user,
                 action="revoke_sessions",
@@ -19312,7 +19944,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 raise
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 founder_user,
                 action="change_user_role",
@@ -19367,7 +19999,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 admin_user,
                 action=f"post_moderation_{status_val}",
@@ -19419,7 +20051,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
 
-            client_ip = self.headers.get("X-Forwarded-For", "").split(",")[0].strip() or getattr(self, "client_address", [""])[0]
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             record_admin_audit_event(
                 admin_user,
                 action=f"cluster_status_{status_val}",
@@ -19601,120 +20233,137 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(400, {"success": False, "error": "Maximum 50 moments per collective memory archive", "code": "TOO_MANY_MOMENTS"})
 
             conn = get_db()
-            cursor = conn.cursor()
+            try:
+                _begin_write_transaction(conn)
+                cursor = conn.cursor()
+                locked_publish_user = _lock_user_rows(conn, cursor, [user["id"]])
+                if user["id"] not in locked_publish_user:
+                    _rollback_and_close(conn)
+                    return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"})
 
-            # Fetch target community
-            cursor.execute("SELECT * FROM communities WHERE id = ?", (comm_id,))
-            comm_row = cursor.fetchone()
-            if not comm_row:
-                conn.close()
-                return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
-            comm = dict(comm_row)
+                # Resolve, lock, and re-read the community inside the same
+                # transaction as the insert so permanent deletion serializes
+                # against collective-memory publishing.
+                comm_row = resolve_community_canonical(cursor, comm_id)
+                if not comm_row:
+                    _rollback_and_close(conn)
+                    return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
+                locked_comms = _lock_community_rows(conn, cursor, [comm_row["id"]])
+                comm = locked_comms.get(comm_row["id"])
+                if not comm:
+                    _rollback_and_close(conn)
+                    return self.send_json(404, {"success": False, "error": "Community not found", "code": "COMMUNITY_NOT_FOUND"})
+                if _community_is_closed_or_archived(comm):
+                    _rollback_and_close(conn)
+                    return self.send_json(403, {"success": False, "error": "This community is closed or archived. Publishing is disabled.", "code": "COMMUNITY_CLOSED"})
 
-            # Authorization check: User must be owner, creator, admin of the community, or global admin/founder
-            user_role = get_user_community_role(comm["id"], user["id"], cursor)
-            user_role_lower = (user_role or "").lower()
-            is_comm_creator = bool(comm.get("creator_id") and comm["creator_id"] == user["id"])
-            is_global_admin = bool(user.get("role") in ("admin", "founder"))
-            is_authorized = is_comm_creator or (user_role_lower in ("owner", "admin", "creator")) or is_global_admin
+                # Authorization check: owner, creator, admin of the community, or platform admin/founder.
+                user_role = get_user_community_role(comm["id"], user["id"], cursor)
+                user_role_lower = (user_role or "").lower()
+                is_comm_creator = bool(comm.get("creator_id") and comm["creator_id"] == user["id"])
+                is_global_admin = bool(user.get("role") in ("admin", "founder"))
+                is_authorized = is_comm_creator or (user_role_lower in ("owner", "admin", "creator")) or is_global_admin
 
-            if not is_authorized:
-                conn.close()
-                return self.send_json(403, {"success": False, "error": "Only community owner or authorized curators can publish collective memories", "code": "FORBIDDEN"})
+                if not is_authorized:
+                    _rollback_and_close(conn)
+                    return self.send_json(403, {"success": False, "error": "Only community owner or authorized curators can publish collective memories", "code": "FORBIDDEN"})
 
-            # Validate all moments belong to target community and are accessible
-            placeholders = ",".join("?" for _ in moment_ids)
-            cursor.execute(f"""
-                SELECT id, user_id, main_img, caption, primary_community_id, context_community_id, campus, is_private, moderation_status
-                FROM posts
-                WHERE id IN ({placeholders})
-            """, tuple(moment_ids))
-            db_moments = {row["id"]: dict(row) for row in cursor.fetchall()}
+                # Validate all moments belong to target community and are accessible
+                placeholders = ",".join("?" for _ in moment_ids)
+                cursor.execute(f"""
+                    SELECT id, user_id, main_img, caption, primary_community_id, context_community_id, campus, is_private, moderation_status
+                    FROM posts
+                    WHERE id IN ({placeholders})
+                """, tuple(moment_ids))
+                db_moments = {row["id"]: dict(row) for row in cursor.fetchall()}
 
-            valid_moments = []
-            for mid in moment_ids:
-                m_row = db_moments.get(mid)
-                if not m_row:
-                    conn.close()
-                    return self.send_json(400, {"success": False, "error": f"Moment '{mid}' not found", "code": "MOMENT_NOT_FOUND"})
+                valid_moments = []
+                for mid in moment_ids:
+                    m_row = db_moments.get(mid)
+                    if not m_row:
+                        _rollback_and_close(conn)
+                        return self.send_json(400, {"success": False, "error": f"Moment '{mid}' not found", "code": "MOMENT_NOT_FOUND"})
 
-                # Check moderation status
-                if m_row.get("moderation_status") in ("hidden", "removed", "suspended"):
-                    conn.close()
-                    return self.send_json(400, {"success": False, "error": f"Moment '{mid}' is not eligible for archiving", "code": "MOMENT_MODERATED"})
+                    # Check moderation status
+                    if m_row.get("moderation_status") in ("hidden", "removed", "suspended"):
+                        _rollback_and_close(conn)
+                        return self.send_json(400, {"success": False, "error": f"Moment '{mid}' is not eligible for archiving", "code": "MOMENT_MODERATED"})
 
-                # Check moment privacy (personal private Open Journal moments cannot be archived into collective memory)
-                if m_row.get("is_private") == 1:
-                    conn.close()
-                    return self.send_json(400, {"success": False, "error": f"Personal private moment '{mid}' cannot be archived to collective memory", "code": "PRIVATE_MOMENT_RESTRICTED"})
+                    # Check moment privacy (personal private Open Journal moments cannot be archived into collective memory)
+                    if m_row.get("is_private") == 1:
+                        _rollback_and_close(conn)
+                        return self.send_json(400, {"success": False, "error": f"Personal private moment '{mid}' cannot be archived to collective memory", "code": "PRIVATE_MOMENT_RESTRICTED"})
 
-                # Check moment community association with strict authoritative ID precedence
-                m_primary_cid = (m_row.get("primary_community_id") or "").strip()
-                m_context_cid = (m_row.get("context_community_id") or "").strip()
+                    # Check moment community association with strict authoritative ID precedence
+                    m_primary_cid = (m_row.get("primary_community_id") or "").strip()
+                    m_context_cid = (m_row.get("context_community_id") or "").strip()
 
-                has_matching_id = bool(
-                    (m_primary_cid and m_primary_cid == comm["id"]) or
-                    (m_context_cid and m_context_cid == comm["id"])
-                )
-                has_conflicting_id = bool(
-                    (m_primary_cid and m_primary_cid != comm["id"]) or
-                    (m_context_cid and m_context_cid != comm["id"])
-                )
+                    has_matching_id = bool(
+                        (m_primary_cid and m_primary_cid == comm["id"]) or
+                        (m_context_cid and m_context_cid == comm["id"])
+                    )
+                    has_conflicting_id = bool(
+                        (m_primary_cid and m_primary_cid != comm["id"]) or
+                        (m_context_cid and m_context_cid != comm["id"])
+                    )
 
-                if has_matching_id:
-                    belongs_to_comm = True
-                elif has_conflicting_id:
-                    belongs_to_comm = False
-                else:
-                    # Safe legacy fallback: ONLY for public moments with NO assigned community IDs
-                    belongs_to_comm = bool(m_row.get("campus") and m_row["campus"].lower() == comm["name"].lower())
+                    if has_matching_id:
+                        belongs_to_comm = True
+                    elif has_conflicting_id:
+                        belongs_to_comm = False
+                    else:
+                        # Safe legacy fallback: ONLY for public moments with NO assigned community IDs
+                        belongs_to_comm = bool(m_row.get("campus") and m_row["campus"].lower() == comm["name"].lower())
 
-                if not belongs_to_comm:
-                    conn.close()
-                    return self.send_json(400, {"success": False, "error": f"Moment '{mid}' does not belong to community '{comm['name']}'", "code": "CROSS_COMMUNITY_MOMENT"})
+                    if not belongs_to_comm:
+                        _rollback_and_close(conn)
+                        return self.send_json(400, {"success": False, "error": f"Moment '{mid}' does not belong to community '{comm['name']}'", "code": "CROSS_COMMUNITY_MOMENT"})
 
-                valid_moments.append(m_row)
+                    valid_moments.append(m_row)
 
-            # Pick cover image if not provided
-            if not cover_img and valid_moments:
-                cover_img = valid_moments[0].get("main_img") or ""
+                # Pick cover image if not provided
+                if not cover_img and valid_moments:
+                    cover_img = valid_moments[0].get("main_img") or ""
 
-            # Generate memory record
-            mem_id = "mem_" + secrets.token_hex(8)
-            now_dt = datetime.now(timezone.utc)
-            now_iso = now_dt.isoformat()
-            date_str = now_dt.strftime("%b %d, %Y")
+                # Generate memory record
+                mem_id = "mem_" + secrets.token_hex(8)
+                now_dt = datetime.now(timezone.utc)
+                now_iso = now_dt.isoformat()
+                date_str = now_dt.strftime("%b %d, %Y")
 
-            cursor.execute("""
-                INSERT INTO collective_memories (
-                    id, campus, community_id, community_name, title, story,
-                    date_str, cover_img, moments_count, creator_id, creator_handle, theme, year, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                mem_id, comm["name"], comm["id"], comm["name"], title, story,
-                date_str, cover_img, len(valid_moments), user["id"], user.get("handle", "curator"), theme, year, now_iso
-            ))
-
-            # Insert linked moments into collective_memory_moments
-            for order_idx, m_row in enumerate(valid_moments):
-                cmm_id = "cmm_" + secrets.token_hex(8)
                 cursor.execute("""
-                    INSERT INTO collective_memory_moments (id, memory_id, moment_id, sort_order, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (cmm_id, mem_id, m_row["id"], order_idx, now_iso))
+                    INSERT INTO collective_memories (
+                        id, campus, community_id, community_name, title, story,
+                        date_str, cover_img, moments_count, creator_id, creator_handle, theme, year, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    mem_id, comm["name"], comm["id"], comm["name"], title, story,
+                    date_str, cover_img, len(valid_moments), user["id"], user.get("handle", "curator"), theme, year, now_iso
+                ))
 
-            conn.commit()
+                # Insert linked moments into collective_memory_moments
+                for order_idx, m_row in enumerate(valid_moments):
+                    cmm_id = "cmm_" + secrets.token_hex(8)
+                    cursor.execute("""
+                        INSERT INTO collective_memory_moments (id, memory_id, moment_id, sort_order, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (cmm_id, mem_id, m_row["id"], order_idx, now_iso))
 
-            cursor.execute("SELECT * FROM collective_memories WHERE id = ?", (mem_id,))
-            new_memory = dict(cursor.fetchone())
-            conn.close()
+                conn.commit()
 
-            return self.send_json(201, {
-                "success": True,
-                "memory": new_memory,
-                "moments_count": len(valid_moments),
-                "message": "Collective memory archive published successfully"
-            })
+                cursor.execute("SELECT * FROM collective_memories WHERE id = ?", (mem_id,))
+                new_memory = dict(cursor.fetchone())
+                conn.close()
+
+                return self.send_json(201, {
+                    "success": True,
+                    "memory": new_memory,
+                    "moments_count": len(valid_moments),
+                    "message": "Collective memory archive published successfully"
+                })
+            except Exception:
+                _rollback_and_close(conn)
+                raise
 
         if path == "/api/community/join":
             user = get_current_user(self.headers)
@@ -21332,6 +21981,449 @@ class KandidHandler(SimpleHTTPRequestHandler):
             except Exception:
                 _rollback_and_close(conn)
                 raise
+        if path == "/api/community/delete":
+            user = get_current_user(self.headers)
+            if not user:
+                return self.send_json(401, {"error": "Authentication required", "success": False})
+
+            # Approved policy: platform founder is explicitly denied even when
+            # another role (creator/owner/admin) would otherwise allow access.
+            if str(user.get("role") or "").strip().lower() == "founder":
+                return self.send_json(403, {
+                    "success": False,
+                    "error": "Forbidden: Platform founder cannot permanently delete communities.",
+                    "code": "FOUNDER_FORBIDDEN",
+                })
+
+            raw_comm_id = body.get("community_id")
+            if raw_comm_id is None:
+                raw_comm_id = body.get("id")
+            comm_id = str(raw_comm_id or "").strip()
+            if not comm_id:
+                return self.send_json(400, {
+                    "success": False,
+                    "error": "community_id is required",
+                    "code": "MISSING_COMMUNITY_ID",
+                })
+
+            supplied_name = body.get("community_name")
+            if supplied_name is None:
+                supplied_name = body.get("name")
+            confirmation = body.get("confirmation")
+            if supplied_name is None:
+                return self.send_json(400, {
+                    "success": False,
+                    "error": "Exact community name confirmation is required.",
+                    "code": "COMMUNITY_NAME_REQUIRED",
+                })
+            if confirmation is None:
+                return self.send_json(400, {
+                    "success": False,
+                    "error": "Exact confirmation text DELETE is required.",
+                    "code": "CONFIRMATION_REQUIRED",
+                })
+            if not isinstance(supplied_name, str):
+                return self.send_json(400, {
+                    "success": False,
+                    "error": "Exact community name confirmation is required.",
+                    "code": "INVALID_COMMUNITY_NAME",
+                })
+            if not isinstance(confirmation, str):
+                return self.send_json(400, {
+                    "success": False,
+                    "error": "Exact confirmation text DELETE is required.",
+                    "code": "INVALID_CONFIRMATION",
+                })
+
+            conn = get_db()
+            tx_committed = False
+            delete_error = None
+            retry_exhausted = False
+            enqueued_room_atts = []
+            enqueued_chat_atts = []
+            deleted_payload = None
+            target_cid = ""
+            for _attempt in range(6):
+                enqueued_room_atts = []
+                enqueued_chat_atts = []
+                deleted_payload = None
+                try:
+                    _begin_write_transaction(conn)
+                    cursor = conn.cursor()
+                    comm_row = resolve_community_canonical(cursor, comm_id)
+                    if not comm_row:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(404, {
+                            "success": False,
+                            "error": "Community not found",
+                            "code": "COMMUNITY_NOT_FOUND",
+                        })
+                    target_cid = str(comm_row["id"])
+                    safe_keys, legacy_key = _community_deletion_keys(cursor, comm_row)
+                    pre_graph = _collect_community_deletion_graph(cursor, comm_row, safe_keys, legacy_key)
+                    pre_chat_ids, pre_chat_snaps, pre_room_ids, pre_room_snaps = _community_deletion_attachment_scope(
+                        cursor, safe_keys, pre_graph["post_ids"]
+                    )
+                    if pre_chat_ids:
+                        _acquire_chat_attachment_locks(conn, cursor, pre_chat_ids)
+                    if pre_room_ids:
+                        _acquire_room_attachment_locks(conn, cursor, pre_room_ids)
+                    locked_chat_set = set(pre_chat_ids)
+                    locked_room_set = set(pre_room_ids)
+
+                    # Recheck after acquiring attachment advisory locks and before
+                    # taking the community row lock. A late attachment makes the
+                    # attempt retry from a clean transaction.
+                    recheck_graph = _collect_community_deletion_graph(cursor, comm_row, safe_keys, legacy_key)
+                    rc_chat_ids, _, rc_room_ids, _ = _community_deletion_attachment_scope(
+                        cursor, safe_keys, recheck_graph["post_ids"]
+                    )
+                    if any(aid not in locked_chat_set for aid in rc_chat_ids) or any(
+                        aid not in locked_room_set for aid in rc_room_ids
+                    ):
+                        conn.rollback()
+                        continue
+
+                    # Lock the current actor row after attachment advisories and
+                    # before the community row, following users -> communities.
+                    locked_actors = _lock_user_rows(conn, cursor, [user["id"]])
+                    fresh_actor = locked_actors.get(user["id"])
+                    if not fresh_actor:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(401, {"error": "Authentication required", "success": False})
+
+                    locked_comms = _lock_community_rows(conn, cursor, [target_cid])
+                    comm = locked_comms.get(target_cid)
+                    if not comm:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(404, {
+                            "success": False,
+                            "error": "Community not found",
+                            "code": "COMMUNITY_NOT_FOUND",
+                        })
+
+                    # Re-read graph and attachments under the community lock.
+                    safe_keys, legacy_key = _community_deletion_keys(cursor, comm)
+                    graph = _collect_community_deletion_graph(cursor, comm, safe_keys, legacy_key)
+                    chat_ids, chat_snaps, room_ids, room_snaps = _community_deletion_attachment_scope(
+                        cursor, safe_keys, graph["post_ids"]
+                    )
+                    if any(aid not in locked_chat_set for aid in chat_ids) or any(
+                        aid not in locked_room_set for aid in room_ids
+                    ):
+                        conn.rollback()
+                        continue
+
+                    # Revalidate destructive-operation authorization on the
+                    # locked, current user row. Founder status, role, account
+                    # state and platform-admin 2FA policy are rechecked here.
+                    actor_meta, denied = _community_delete_actor_authorization(
+                        cursor, comm, fresh_actor, self.headers
+                    )
+                    if denied:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(denied[0], denied[1])
+
+                    # Exact confirmation checks. Do not trim or change case.
+                    if supplied_name != comm.get("name"):
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "success": False,
+                            "error": "Community name confirmation does not exactly match the current name.",
+                            "code": "INVALID_COMMUNITY_NAME",
+                        })
+                    if confirmation != "DELETE":
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(400, {
+                            "success": False,
+                            "error": "Confirmation text must be exactly DELETE.",
+                            "code": "INVALID_CONFIRMATION",
+                        })
+
+                    now_iso = _utc_iso_now()
+                    reason = str(body.get("reason") or "").strip()[:500]
+                    actual_name = str(comm.get("name") or "")
+                    normalized_name = actual_name.strip().lower()
+                    actor_id = actor_meta["actor_id"]
+                    actor_handle = actor_meta["handle"]
+                    actor_role = actor_meta["role"]
+                    post_ids = graph["post_ids"]
+                    cluster_ids = graph["cluster_ids"]
+                    memory_ids = graph["memory_ids"]
+                    invite_rows = graph["invite_rows"]
+                    invite_ids = graph["invite_ids"]
+                    event_rows = graph["event_rows"]
+
+                    # 1. Durable tombstone.
+                    cursor.execute(
+                        """
+                        INSERT INTO deleted_communities (
+                            id, name, normalized_name, type, description, city, location_context,
+                            creator_id, creator_handle, icon, visibility, members_count, status,
+                            moderation_status, deleted_by_user_id, deleted_by_handle, deleted_by_role,
+                            deletion_reason, snapshot_json, deleted_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            target_cid, actual_name, normalized_name, str(comm.get("type") or ""),
+                            str(comm.get("description") or ""), str(comm.get("city") or ""),
+                            str(comm.get("location_context") or ""), str(comm.get("creator_id") or ""),
+                            str(comm.get("creator_handle") or ""), str(comm.get("icon") or ""),
+                            str(comm.get("visibility") or ""), int(comm.get("members_count") or 0),
+                            str(comm.get("status") or ""), str(comm.get("moderation_status") or ""),
+                            actor_id, actor_handle, actor_role, reason,
+                            json.dumps(dict(comm), default=str), now_iso,
+                        ),
+                    )
+
+                    # 2. Copy invitation history before deleting live invite rows.
+                    for inv in invite_rows:
+                        cursor.execute(
+                            """
+                            INSERT INTO deleted_community_invites (
+                                id, deleted_community_id, invite_code, inviter_user_id, community_id,
+                                drop_id, moment_id, cluster_id, invite_type, created_at, expires_at,
+                                accepted_count, max_uses, status, archived_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                str(inv.get("id") or ""), target_cid, str(inv.get("invite_code") or ""),
+                                str(inv.get("inviter_user_id") or ""), str(inv.get("community_id") or ""),
+                                str(inv.get("drop_id") or ""), str(inv.get("moment_id") or ""),
+                                str(inv.get("cluster_id") or ""), str(inv.get("invite_type") or ""),
+                                str(inv.get("created_at") or ""), str(inv.get("expires_at") or ""),
+                                int(inv.get("accepted_count") or 0), int(inv.get("max_uses") or 0),
+                                str(inv.get("status") or ""), now_iso,
+                            ),
+                        )
+                    for ev in event_rows:
+                        cursor.execute(
+                            """
+                            INSERT INTO deleted_community_invite_events (
+                                id, deleted_community_id, invite_id, invite_code, event_type,
+                                user_id, created_at, archived_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                str(ev.get("id") or ""), target_cid, str(ev.get("invite_id") or ""),
+                                str(ev.get("invite_code") or ""), str(ev.get("event_type") or ""),
+                                str(ev.get("user_id") or ""), str(ev.get("created_at") or ""), now_iso,
+                            ),
+                        )
+                    _delete_ids_in(cursor, "community_invite_events", "invite_id", invite_ids)
+                    _delete_ids_in(cursor, "community_invites", "id", invite_ids)
+
+                    # 3. Remove community-owned content.
+                    _delete_ids_in(cursor, "collective_memory_moments", "memory_id", memory_ids)
+                    _delete_ids_in(cursor, "collective_memory_moments", "moment_id", post_ids)
+                    _delete_ids_in(cursor, "collective_memories", "id", memory_ids)
+                    _delete_ids_in(cursor, "reactions", "post_id", post_ids)
+                    _delete_ids_in(cursor, "moment_cluster_members", "moment_id", post_ids)
+                    _delete_ids_in(cursor, "moment_cluster_members", "cluster_id", cluster_ids)
+                    _delete_ids_in(cursor, "moment_clusters", "id", cluster_ids)
+
+                    # Shared chat messages keep their conversation text. Remove
+                    # moment references and associated chat attachments, then
+                    # enqueue durable cleanup for those attachments.
+                    if post_ids:
+                        message_ids_to_redact = _fetch_ids_in(
+                            cursor,
+                            "SELECT id FROM messages WHERE moment_id IN ({placeholders})",
+                            post_ids,
+                        )
+                        for msg_chunk in _chunked_values(message_ids_to_redact):
+                            ph = ",".join("?" for _ in msg_chunk)
+                            cursor.execute(
+                                f"UPDATE messages SET moment_id = NULL, media_url = NULL WHERE id IN ({ph})",
+                                tuple(msg_chunk),
+                            )
+                    if chat_ids:
+                        enqueued_chat_atts = _enqueue_unreferenced_chat_attachments(
+                            conn, cursor, chat_ids, snapshots=chat_snaps, acquire_locks=False
+                        )
+                    _delete_ids_in(cursor, "posts", "id", post_ids)
+
+                    # 4. Room content and attachment queue. Queue inserts stay in
+                    # this transaction, so a rollback cannot leave cleanup work.
+                    _delete_lower_keys(cursor, "community_room_messages", "community_id", safe_keys)
+                    if room_ids:
+                        enqueued_room_atts = _enqueue_unreferenced_room_attachments(
+                            conn, cursor, room_ids, snapshots=room_snaps, acquire_locks=False
+                        )
+                    _delete_ids_in(cursor, "community_room_attachments", "id", room_ids)
+
+                    # 5. Community operational rows and legacy name-keyed rows.
+                    for table_name in (
+                        "community_areas",
+                        "community_user_state",
+                        "community_interactions",
+                        "community_join_requests",
+                        "community_room_preferences",
+                        "community_members",
+                        "community_suspensions",
+                    ):
+                        _delete_lower_keys(cursor, table_name, "community_id", safe_keys)
+                    for key in safe_keys:
+                        cursor.execute(
+                            "DELETE FROM community_mutes WHERE target_type = 'community' AND LOWER(TRIM(COALESCE(target_id, ''))) = ?",
+                            (key,),
+                        )
+                        cursor.execute(
+                            "UPDATE user_activation_milestones SET community_id = '' "
+                            "WHERE LOWER(TRIM(COALESCE(community_id, ''))) = ?",
+                            (key,),
+                        )
+
+                    # 6. F-10 cleanup: notifications, viral graph events and other
+                    # community-specific analytics references.
+                    notification_ids = _collect_community_related_notification_ids(
+                        cursor, comm, safe_keys, invite_rows, cluster_ids, post_ids
+                    )
+                    _delete_ids_in(cursor, "notifications", "id", notification_ids)
+
+                    viral_ids = set()
+                    if safe_keys:
+                        ph = ",".join("?" for _ in safe_keys)
+                        cursor.execute(
+                            f"SELECT id FROM viral_graph_events WHERE LOWER(TRIM(COALESCE(community_id, ''))) IN ({ph})",
+                            tuple(safe_keys),
+                        )
+                        viral_ids.update(str(r[0]) for r in cursor.fetchall() if r and r[0])
+                    for col_name, values in (("moment_id", post_ids), ("cluster_id", cluster_ids), ("invite_id", invite_ids)):
+                        viral_ids.update(
+                            _fetch_ids_in(
+                                cursor,
+                                "SELECT id FROM viral_graph_events WHERE " + col_name + " IN ({placeholders})",
+                                values,
+                            )
+                        )
+                    _delete_ids_in(cursor, "viral_graph_events", "id", sorted(viral_ids))
+
+                    # 7. Preserve reports and audit rows, and record this action.
+                    mod_audit_id = "aud_" + secrets.token_hex(6)
+                    cursor.execute(
+                        """
+                        INSERT INTO moderation_audit_log (
+                            id, community_id, moderator_id, target_type, target_id, action, reason, details, created_at
+                        ) VALUES (?, ?, ?, 'community', ?, 'delete_community', ?, ?, ?)
+                        """,
+                        (
+                            mod_audit_id, target_cid, actor_id, target_cid, reason,
+                            f"Community permanently deleted by @{actor_handle or 'user'}", now_iso,
+                        ),
+                    )
+                    admin_audit_id = "aud_" + secrets.token_hex(8)
+                    client_ip = _client_ip_for_rate_limit(self) or "unknown"
+                    cursor.execute(
+                        """
+                        INSERT INTO admin_audit_log (
+                            id, admin_id, admin_handle, action, target_type, target_id, details, ip_address, created_at
+                        ) VALUES (?, ?, ?, 'community_deleted', 'community', ?, ?, ?, ?)
+                        """,
+                        (
+                            admin_audit_id, actor_id, actor_handle or "user", target_cid,
+                            f"name={actual_name}; role={actor_role}; posts={len(post_ids)}; memories={len(memory_ids)}; invites={len(invite_ids)}",
+                            str(client_ip or "")[:128], now_iso,
+                        ),
+                    )
+
+                    # 8. Remove the live community row last. This releases the name
+                    # only in the same committed transaction that stored history.
+                    cursor.execute("DELETE FROM communities WHERE id = ?", (target_cid,))
+                    if (cursor.rowcount or 0) != 1:
+                        raise RuntimeError("community delete rowcount mismatch")
+
+                    conn.commit()
+                    conn.close()
+                    tx_committed = True
+                    deleted_payload = {
+                        "community_id": target_cid,
+                        "community_name": actual_name,
+                        "tombstone_id": target_cid,
+                        "posts_deleted": len(post_ids),
+                        "memories_deleted": len(memory_ids),
+                        "invites_archived": len(invite_ids),
+                        "invite_events_archived": len(event_rows),
+                        "room_attachments_enqueued": len(enqueued_room_atts),
+                        "chat_attachments_enqueued": len(enqueued_chat_atts),
+                    }
+                    break
+                except Exception as attempt_exc:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    if _is_retryable_pg_tx_error(attempt_exc):
+                        if _attempt < 5:
+                            time.sleep(min(0.05 * (2 ** _attempt), 0.5))
+                            continue
+                        retry_exhausted = True
+                        break
+                    delete_error = attempt_exc
+                    break
+
+            if not tx_committed:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if retry_exhausted:
+                    return self.send_json(503, {
+                        "success": False,
+                        "error": "Community deletion conflicted with concurrent activity. Please retry.",
+                        "code": "COMMUNITY_DELETION_RETRY_EXHAUSTED",
+                    })
+                if delete_error is not None:
+                    log_operational_event(
+                        "community_deletion_failed",
+                        category="community",
+                        properties={"error_type": type(delete_error).__name__},
+                        level="ERROR",
+                    )
+                    return self.send_json(500, {
+                        "success": False,
+                        "error": "Failed to delete community. Please retry or contact support.",
+                    })
+                return self.send_json(409, {
+                    "success": False,
+                    "error": "Community content changed concurrently during deletion. Please retry.",
+                    "code": "CONCURRENT_COMMUNITY_ACTIVITY",
+                })
+
+            # External storage destruction runs only after a successful commit.
+            if enqueued_room_atts:
+                try:
+                    _process_room_attachment_cleanup_queue(target_att_ids=enqueued_room_atts)
+                except Exception:
+                    pass
+            if enqueued_chat_atts:
+                try:
+                    _process_chat_attachment_cleanup_queue(target_att_ids=enqueued_chat_atts)
+                except Exception:
+                    pass
+
+            log_operational_event(
+                "community_deleted",
+                category="community",
+                properties={"deleted": True},
+                level="INFO",
+            )
+            return self.send_json(200, {
+                "success": True,
+                "message": "Community permanently deleted.",
+                "community_id": target_cid,
+                "tombstone": deleted_payload,
+            })
         if path in ("/api/community/moderation/action", "/api/community/moderation/review"):
             user = get_current_user(self.headers)
             if not user:
@@ -22232,7 +23324,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             email = (body.get("email") or "").strip().lower()
             if not email or "@" not in email:
                 return self.send_json(400, {"error": "A valid email address is required"})
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else ""
+            client_ip = _client_ip_for_rate_limit(self) or ""
             res = generate_secure_otp(email, client_ip)
             status_code = res.get("status", 200)
             return self.send_json(status_code, res)
@@ -22324,7 +23416,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return self.send_json(200, {"success": True, "message": "Logged out successfully"})
 
         if path == "/api/auth/forgot-password":
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "unknown"
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             if not rate_limiter.check_rate_limit(f"forgot_pw:{client_ip}", max_requests=10, window_seconds=60):
                 return self.send_json(429, {"success": False, "error_code": "KANDID_RATE_LIMITED", "error": "Too many password reset requests. Please wait 1 minute before trying again."})
                 
@@ -22436,7 +23528,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
 
         if path == "/api/auth/login" or path == "/api/login":
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "unknown"
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             if not rate_limiter.check_rate_limit(f"login:{client_ip}", max_requests=10, window_seconds=60):
                 return self.send_json(429, {"error": "Too many login attempts. Please wait 1 minute before trying again."})
                 
@@ -22493,7 +23585,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return self.send_json(200, {"success": True, "token": token, "user": user_obj})
 
         if path == "/api/auth/verify-reset-otp":
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "unknown"
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             if not rate_limiter.check_rate_limit(f"verify_reset_otp:{client_ip}", max_requests=15, window_seconds=60):
                 return self.send_json(429, {"success": False, "error_code": "KANDID_RATE_LIMITED", "error": "Too many verification attempts. Please wait 1 minute."})
 
@@ -22568,7 +23660,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
             })
 
         if path == "/api/auth/reset-password":
-            client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "unknown"
+            client_ip = _client_ip_for_rate_limit(self) or "unknown"
             if not rate_limiter.check_rate_limit(f"reset_pw:{client_ip}", max_requests=10, window_seconds=60):
                 return self.send_json(429, {"success": False, "error": "Too many attempts. Please wait 1 minute before trying again."})
 
@@ -23185,6 +24277,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
             user = get_current_user(self.headers)
             if not user:
                 return self.send_json(401, {"success": False, "error": "Authentication required to share moments.", "code": "UNAUTHORIZED"})
+            if not rate_limiter.check_rate_limit(f"moments_capture:{user['id']}", max_requests=15, window_seconds=60):
+                return self.send_json(429, {"success": False, "error": "Too many moments shared. Please wait a minute before trying again.", "code": "RATE_LIMITED"})
 
             for _comm_key in ("community_id", "primary_community_id"):
                 if _comm_key in body and body.get(_comm_key) is not None and not isinstance(body.get(_comm_key), str):
@@ -23291,38 +24385,67 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             # Execute main/pip/audio/motion media persistence concurrently so
             # Cloudinary uploads do not stall sequentially past client timeouts.
+            saved_capture_assets = []
+
+            def _cleanup_capture_media():
+                if saved_capture_assets:
+                    remaining = discard_saved_media_assets(saved_capture_assets)
+                    if remaining:
+                        print(f"⚠️ [CAPTURE CLEANUP RESIDUAL] {len(remaining)} uploaded media asset(s) could not be removed")
+
+            capture_conn_ref = [None]
+
+            def _capture_exception_cleanup():
+                # Any unhandled failure after upload and before the commit
+                # rolls back the open transaction and removes only the media
+                # created by this request. The request boundary invokes this.
+                if capture_conn_ref[0] is not None:
+                    _rollback_and_close(capture_conn_ref[0])
+                    capture_conn_ref[0] = None
+                _cleanup_capture_media()
+
+            self._request_exception_cleanup = _capture_exception_cleanup
+
             data_uri_count = sum(
                 1 for v in (raw_main, raw_pip, raw_audio, raw_motion)
                 if isinstance(v, str) and v.strip().startswith("data:")
             )
-            if data_uri_count > 1:
-                workers = 2 + (1 if raw_audio else 0) + (1 if raw_motion else 0)
-                with ThreadPoolExecutor(max_workers=workers) as upload_pool:
-                    f_main = upload_pool.submit(save_base64_image, raw_main, "main")
-                    f_pip = upload_pool.submit(save_base64_image, raw_pip, "pip")
-                    f_audio = upload_pool.submit(save_base64_audio, raw_audio, "ambient") if raw_audio else None
-                    f_motion = upload_pool.submit(save_base64_video, raw_motion, "motion") if raw_motion else None
-                    main_img = f_main.result()
-                    pip_img = f_pip.result()
-                    audio_url = f_audio.result() if f_audio else ""
-                    motion_url = f_motion.result() if f_motion else ""
-            else:
-                main_img = save_base64_image(raw_main, "main")
-                pip_img = save_base64_image(raw_pip, "pip")
-                audio_url = save_base64_audio(raw_audio, "ambient") if raw_audio else ""
-                motion_url = save_base64_video(raw_motion, "motion") if raw_motion else ""
+            _capture_media_token = _SAVED_MEDIA_ASSET_SINK.set(saved_capture_assets)
+            try:
+                if data_uri_count > 1:
+                    workers = 2 + (1 if raw_audio else 0) + (1 if raw_motion else 0)
+                    with ThreadPoolExecutor(max_workers=workers) as upload_pool:
+                        f_main = upload_pool.submit(contextvars.copy_context().run, save_base64_image, raw_main, "main")
+                        f_pip = upload_pool.submit(contextvars.copy_context().run, save_base64_image, raw_pip, "pip")
+                        f_audio = upload_pool.submit(contextvars.copy_context().run, save_base64_audio, raw_audio, "ambient") if raw_audio else None
+                        f_motion = upload_pool.submit(contextvars.copy_context().run, save_base64_video, raw_motion, "motion") if raw_motion else None
+                        main_img = f_main.result()
+                        pip_img = f_pip.result()
+                        audio_url = f_audio.result() if f_audio else ""
+                        motion_url = f_motion.result() if f_motion else ""
+                else:
+                    main_img = save_base64_image(raw_main, "main")
+                    pip_img = save_base64_image(raw_pip, "pip")
+                    audio_url = save_base64_audio(raw_audio, "ambient") if raw_audio else ""
+                    motion_url = save_base64_video(raw_motion, "motion") if raw_motion else ""
+            finally:
+                _SAVED_MEDIA_ASSET_SINK.reset(_capture_media_token)
 
             if not main_img or not pip_img:
+                _cleanup_capture_media()
                 return self.send_json(400, {"success": False, "error": "Invalid, corrupt, or unsupported image content"})
 
             # Strict Production Media Integrity Check (only if Cloudinary CDN is configured)
             cloudinary_is_setup = bool(CLOUDINARY_URL or (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET))
             if is_production_env() and cloudinary_is_setup:
                 if raw_main and not main_img:
+                    _cleanup_capture_media()
                     return self.send_json(502, {"success": False, "error": "Failed to upload main capture to cloud storage. Moment was not created."})
                 if raw_pip and not pip_img:
+                    _cleanup_capture_media()
                     return self.send_json(502, {"success": False, "error": "Failed to upload selfie capture to cloud storage. Moment was not created."})
                 if raw_audio and not audio_url:
+                    _cleanup_capture_media()
                     return self.send_json(502, {"success": False, "error": "Failed to upload ambient audio to cloud storage. Moment was not created."})
 
             try:
@@ -23330,13 +24453,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 pip_img = validate_post_media_url(pip_img, "pip_img")
                 audio_url = validate_post_media_url(audio_url, "audio_url")
             except ValueError:
+                _cleanup_capture_media()
                 return self.send_json(400, {"error": "Invalid media URL", "success": False})
 
-            # Privacy-safe IP Geolocation via Cloudflare edge headers
-            cf_city = (self.headers.get("CF-IPCity") or "").strip()
-            cf_region = (self.headers.get("CF-Region") or self.headers.get("CF-Region-Code") or "").strip()
-            xfwd = self.headers.get("X-Forwarded-For", "")
-            client_ip = xfwd.split(",")[0].strip() if xfwd else getattr(self, "client_address", [""])[0]
+            # Privacy-safe IP & edge metadata: only trust proxy-supplied IP and
+            # CF-IPCity/CF-Region when the immediate socket peer is a verified
+            # trusted proxy (otherwise safe socket-IP fallback / empty values).
+            _trusted_proxy_req = _request_came_through_trusted_proxy(self)
+            cf_city = _verified_viewer_city(self.headers, self)
+            cf_region = (self.headers.get("CF-Region") or self.headers.get("CF-Region-Code") or "").strip() if _trusted_proxy_req else ""
+            client_ip = _client_ip_for_rate_limit(self) or ""
 
             location_city = body.get("location_city") or body.get("locationCity") or cf_city or user.get("campus", "Central Campus")
             region = body.get("region") or cf_region or ""
@@ -23362,7 +24488,57 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             post_id = "post_" + secrets.token_hex(6)
             conn = get_db()
+            capture_conn_ref[0] = conn
             is_pg_write = _is_postgres_connection(conn)
+            cursor_cap = conn.cursor()
+            _begin_write_transaction(conn)
+            locked_cap_users = _lock_user_rows(conn, cursor_cap, [user["id"]])
+            if user["id"] not in locked_cap_users:
+                _cleanup_capture_media()
+                _rollback_and_close(conn)
+                return self.send_json(401, {"success": False, "error": "Authentication required to share moments.", "code": "UNAUTHORIZED"})
+
+            # Pre-read the cluster community reference so all community row
+            # locks are acquired in one deterministic sorted batch.
+            _cluster_pre_comm_id = ""
+            if cluster_id:
+                _cls_lock_probe = conn.cursor()
+                _cls_lock_probe.execute("SELECT * FROM moment_clusters WHERE id = ? AND status = 'active'", (cluster_id,))
+                _cls_lock_row = _cls_lock_probe.fetchone()
+                if _cls_lock_row:
+                    _cls_lock_dict = dict(_cls_lock_row)
+                    _lock_ref = str(_cls_lock_dict.get("community_id") or "").strip()
+                    if not _lock_ref and _cls_lock_dict.get("originator_moment_id"):
+                        _cls_lock_probe.execute(
+                            "SELECT primary_community_id, context_community_id FROM posts WHERE id = ?",
+                            (_cls_lock_dict.get("originator_moment_id"),),
+                        )
+                        _orig_lock_row = _cls_lock_probe.fetchone()
+                        if _orig_lock_row:
+                            _lock_ref = str(_orig_lock_row[0] or _orig_lock_row[1] or "").strip()
+                    if _lock_ref:
+                        _lock_comm = resolve_community_canonical(_cls_lock_probe, _lock_ref)
+                        if _lock_comm and _lock_comm.get("id"):
+                            _cluster_pre_comm_id = str(_lock_comm["id"])
+
+            _cap_comm_ids_to_lock = sorted({c for c in (primary_comm, _cluster_pre_comm_id) if c})
+            locked_cap_comms = _lock_community_rows(conn, cursor_cap, _cap_comm_ids_to_lock) if _cap_comm_ids_to_lock else {}
+            locked_cap_comm_ids = set(locked_cap_comms.keys())
+            if primary_comm:
+                if primary_comm not in locked_cap_comms:
+                    _cleanup_capture_media()
+                    _rollback_and_close(conn)
+                    return self.send_json(404, {"success": False, "error": "Target community not found.", "code": "COMMUNITY_NOT_FOUND"})
+                # Re-evaluate capture eligibility under the community lock so a
+                # concurrent delete/close cannot leave an orphaned post.
+                resolved_comm_id, comm_err = _resolve_moment_capture_community(
+                    cursor_cap, primary_comm, user, bool(cluster_id)
+                )
+                if comm_err:
+                    _cleanup_capture_media()
+                    _rollback_and_close(conn)
+                    return self.send_json(comm_err[0], comm_err[1])
+                primary_comm = resolved_comm_id
             needs_geo_telemetry = (
                 user and user.get("id") and (
                     (client_ip and client_ip != (user.get("last_ip") or ""))
@@ -23413,9 +24589,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 _cls_pre.execute("SELECT * FROM moment_clusters WHERE id = ? AND status = 'active'", (cluster_id,))
                 _cls_row = _cls_pre.fetchone()
                 if not _cls_row:
-                    conn.close()
+                    _cleanup_capture_media()
+                    _rollback_and_close(conn)
                     return self.send_json(404, {"success": False, "error": "Event/Moment cluster not found.", "code": "CLUSTER_NOT_FOUND"})
-                
+
                 _cls_dict = dict(_cls_row)
                 _comm_id = (_cls_dict.get("community_id") or "").strip()
                 actual_comm_id = _comm_id
@@ -23444,12 +24621,35 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         if (_comm_v.get("visibility") or "").lower() == "private":
                             is_priv_space = True
 
-                if is_priv_space:
-                    if user.get("role") not in ("admin", "founder"):
-                        _cls_pre.execute("SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active'", (actual_comm_id, user["id"]))
-                        if not _cls_pre.fetchone():
-                            conn.close()
-                            return self.send_json(403, {"success": False, "error": "Community membership required to add perspective.", "code": "COMMUNITY_RESTRICTED"})
+                if actual_comm_id:
+                    actual_comm_id = str(actual_comm_id)
+                    locked_cluster_comm = locked_cap_comms.get(actual_comm_id)
+                    if not locked_cluster_comm:
+                        _cleanup_capture_media()
+                        _rollback_and_close(conn)
+                        return self.send_json(404, {"success": False, "error": "Target community not found.", "code": "COMMUNITY_NOT_FOUND"})
+                    # Re-read the cluster and community under the already-held
+                    # sorted community lock.
+                    _cls_pre.execute("SELECT * FROM moment_clusters WHERE id = ? AND status = 'active'", (cluster_id,))
+                    _cls_row_after = _cls_pre.fetchone()
+                    if not _cls_row_after:
+                        _cleanup_capture_media()
+                        _rollback_and_close(conn)
+                        return self.send_json(404, {"success": False, "error": "Event/Moment cluster not found.", "code": "CLUSTER_NOT_FOUND"})
+                    _cls_dict = dict(_cls_row_after)
+                    if _community_is_closed_or_archived(locked_cluster_comm):
+                        _cleanup_capture_media()
+                        _rollback_and_close(conn)
+                        return self.send_json(403, {"success": False, "error": "This community is closed or archived. Publishing is disabled.", "code": "COMMUNITY_CLOSED"})
+                    if (_cls_dict.get("visibility") == "private") or (locked_cluster_comm.get("visibility") or "").lower() == "private":
+                        is_priv_space = True
+                    if is_priv_space:
+                        if user.get("role") not in ("admin", "founder"):
+                            _cls_pre.execute("SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active'", (actual_comm_id, user["id"]))
+                            if not _cls_pre.fetchone():
+                                _cleanup_capture_media()
+                                _rollback_and_close(conn)
+                                return self.send_json(403, {"success": False, "error": "Community membership required to add perspective.", "code": "COMMUNITY_RESTRICTED"})
 
                 if not primary_comm and actual_comm_id:
                     primary_comm = actual_comm_id
@@ -23520,7 +24720,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         if cursor.rowcount == 1:
                             award_xp(conn, user["id"], 100, "Daily Mission completed")
 
-            conn.commit()
+            try:
+                conn.commit()
+            except Exception:
+                _cleanup_capture_media()
+                _rollback_and_close(conn)
+                capture_conn_ref[0] = None
+                raise
+            # Commit succeeded: media is now owned by the committed post and
+            # must never be removed by an error cleanup path.
+            self._request_exception_cleanup = None
 
             cursor.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
             new_post = dict(cursor.fetchone())
@@ -24620,6 +25829,65 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     except Exception:
                         pass
 
+                # Consistent lock order: pair advisory -> chat attachment
+                # advisory -> users -> communities -> rows. This serializes a
+                # shared-moment send against community deletion before the post
+                # can be redacted or deleted.
+                att_id_to_bind = _chat_attachment_id_from_media_url(media_url) if media_url else ""
+                if att_id_to_bind:
+                    _att_lock_cur = conn.cursor()
+                    _acquire_chat_attachment_locks(conn, _att_lock_cur, [att_id_to_bind])
+                _send_lock_users = _lock_user_rows(conn, conn.cursor(), [sender_id, receiver_id])
+                if sender_id not in _send_lock_users:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return self.send_json(401, {"error": "Authentication required", "success": False})
+                if receiver_id not in _send_lock_users:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    return self.send_json(404, {"error": "Recipient user not found", "success": False})
+                if moment_id:
+                    _moment_ref_cur = conn.cursor()
+                    _moment_ref_cur.execute(
+                        "SELECT primary_community_id, context_community_id, cluster_id FROM posts WHERE id = ?",
+                        (moment_id,),
+                    )
+                    _moment_ref_row = _moment_ref_cur.fetchone()
+                    _moment_comm_refs = []
+                    if _moment_ref_row:
+                        _moment_comm_refs.append(_moment_ref_row["primary_community_id"])
+                        _moment_comm_refs.append(_moment_ref_row["context_community_id"])
+                        _mrow_cluster = str(_moment_ref_row["cluster_id"] or "").strip()
+                        if _mrow_cluster:
+                            _moment_ref_cur.execute(
+                                "SELECT community_id FROM moment_clusters WHERE id = ?", (_mrow_cluster,)
+                            )
+                            _mcluster = _moment_ref_cur.fetchone()
+                            if _mcluster and _mcluster["community_id"]:
+                                _moment_comm_refs.append(_mcluster["community_id"])
+                    _moment_comm_ids = set()
+                    for _mref in _moment_comm_refs:
+                        _mref_s = str(_mref or "").strip()
+                        if not _mref_s:
+                            continue
+                        _mcomm = resolve_community_canonical(_moment_ref_cur, _mref_s)
+                        if _mcomm and _mcomm.get("id"):
+                            _moment_comm_ids.add(str(_mcomm["id"]))
+                    if _moment_comm_ids:
+                        _lock_community_rows(conn, _moment_ref_cur, sorted(_moment_comm_ids))
+
                 # Client-assigned idempotency: a network retry must return the
                 # original row without consuming the non-connected 3-message
                 # allowance or creating a duplicate.
@@ -24739,9 +26007,15 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         conn.close()
                         return self.send_json(400, {"error": "Invalid reply_to message for this conversation", "success": False})
 
-                # Validate moment sharing permissions
+                # Validate moment sharing permissions. On PostgreSQL hold a key-share
+                # lock so a concurrent community deletion either waits for this
+                # send or the send sees the post already gone.
                 if moment_id:
-                    moment_row = conn.execute("SELECT id, user_id, is_private, moderation_status FROM posts WHERE id = ?", (moment_id,)).fetchone()
+                    _moment_lock_suffix = " FOR KEY SHARE" if _is_postgres_connection(conn) else ""
+                    moment_row = conn.execute(
+                        "SELECT id, user_id, is_private, moderation_status FROM posts WHERE id = ?" + _moment_lock_suffix,
+                        (moment_id,),
+                    ).fetchone()
                     if not moment_row:
                         try:
                             conn.execute("ROLLBACK")
@@ -24776,10 +26050,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         conn.close()
                         return self.send_json(403, {"error": "Cannot share private moment from another user", "success": False})
 
-                att_id_to_bind = _chat_attachment_id_from_media_url(media_url) if media_url else ""
                 if att_id_to_bind:
                     att_cur = conn.cursor()
-                    _acquire_chat_attachment_locks(conn, att_cur, [att_id_to_bind])
                     att_cur.execute(
                         "SELECT id, conversation_id, uploader_id, storage_deleted_at FROM chat_attachments WHERE id = ? LIMIT 1",
                         (att_id_to_bind,),
@@ -25937,18 +27209,42 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
             conn = get_db()
             cursor = conn.cursor()
-            cursor.execute("SELECT id FROM community_invites WHERE invite_code = ?", (invite_code,))
-            inv_row = cursor.fetchone()
-            if not inv_row:
+            try:
+                _begin_write_transaction(conn)
+                cursor.execute("SELECT * FROM community_invites WHERE invite_code = ?", (invite_code,))
+                inv_row = cursor.fetchone()
+                if not inv_row:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Invite not found"})
+                invite = dict(inv_row)
+                comm_resolved = resolve_invite_community_canonical(cursor, invite.get("community_id"))
+                if not comm_resolved or not comm_resolved.get("id"):
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Invite not found"})
+                locked_comms = _lock_community_rows(conn, cursor, [comm_resolved["id"]])
+                if comm_resolved["id"] not in locked_comms:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Invite not found"})
+                locked_invites = _lock_invite_rows(conn, cursor, [invite["id"]])
+                locked_invite = locked_invites.get(invite["id"])
+                if not locked_invite:
+                    conn.rollback()
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Invite not found"})
+                user_id = user["id"] if user else ""
+                track_invite_event(
+                    conn, locked_invite["id"], locked_invite["invite_code"], event_type, user_id,
+                    commit=False, cursor=cursor,
+                )
+                conn.commit()
                 conn.close()
-                return self.send_json(404, {"success": False, "error": "Invite not found"})
-
-            invite_id = inv_row[0]
-            user_id = user["id"] if user else ""
-            track_invite_event(conn, invite_id, invite_code, event_type, user_id)
-            conn.close()
-
-            return self.send_json(200, {"success": True, "event_type": event_type})
+                return self.send_json(200, {"success": True, "event_type": event_type})
+            except Exception:
+                _rollback_and_close(conn)
+                raise
 
         # =========================================================================
         # PHASE 15: CAMPUS GROWTH, ACTIVATION & COMMUNITY HEALTH (POST)
