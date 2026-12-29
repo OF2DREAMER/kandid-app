@@ -1418,8 +1418,8 @@ video,
 .peer-avatar-img {
   position: absolute;
   inset: 3px;
-  width: auto;
-  height: auto;
+  width: calc(100% - 6px);
+  height: calc(100% - 6px);
   border-radius: 9999px;
   object-fit: cover;
 }

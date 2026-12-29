@@ -162,6 +162,7 @@ function setText(el, id) {
     check("avatar overlaps the lower cover", /\.peer-body\s*\{[^}]*margin-top:\s*-\d+px/.test(css));
     check("avatar matches the YOU / prototype scale (82px cap)", /\.peer-avatar-ring\s*\{[^}]*width:\s*clamp\([^)]*82px\)/.test(css));
     check("avatar keeps the amber ring", /\.peer-avatar-ring\s*\{[^}]*linear-gradient\([^;]*245,\s*158,\s*11/.test(css));
+    check("avatar image fits and centers inside the ring instead of using intrinsic size", /\.peer-avatar-img\s*\{[^}]*inset:\s*3px;[^}]*width:\s*calc\(100%\s*-\s*6px\);[^}]*height:\s*calc\(100%\s*-\s*6px\);[^}]*object-fit:\s*cover/.test(css));
     check("actions sit below the bio, not in the identity row", view.indexOf('id="peerPublicActionsBar"') > view.indexOf('id="peerPublicBio"') && /\.peer-actions\s*\{[^}]*margin-top:\s*clamp\([^)]*16px\)/.test(css));
     check("both actions share one row", /\.peer-action\s*\{[^}]*flex:\s*1\s+1\s+0/.test(css) && /\.peer-actions\s*\{[^}]*display:\s*flex/.test(css));
     check("no ABOUT heading remains", view.indexOf('ABOUT<') < 0 && view.indexOf('>ABOUT') < 0);
@@ -178,6 +179,7 @@ function setText(el, id) {
     check("long names can wrap instead of clipping", /\.peer-handle\s*\{[^}]*overflow-wrap:\s*anywhere/.test(css));
     check("peer view keeps an explicit scroll range", /#peerPublicView\s*\{[^}]*min-height:\s*0/.test(css));
     check("peer sections cannot be compressed", /#peerPublicView\s*>\s*\*\s*\{[^}]*flex-shrink:\s*0/.test(css));
+    check("peer profile screen does not stack pb-28 on top of #mainViewport dock clearance", !/<section[^>]*id="screen-peer-profile"[^>]*\bpb-28\b/.test(html));
     check("private view is untouched", html.indexOf('id="peerPrivateView"') > 0 && html.indexOf('id="peerPrivateConnectBtn"') > 0);
   }
 
