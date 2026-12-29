@@ -78,6 +78,16 @@ class TestHandleCollisionSecurity(unittest.TestCase):
                 status TEXT
             );
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS community_suspensions (
+                id TEXT PRIMARY KEY,
+                community_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                reason TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(community_id, user_id)
+            );
+        """)
 
         # User A: True Owner (handle: "ceo", user_id: "user_owner_real")
         cursor.execute("INSERT INTO users (id, email, handle, name) VALUES ('user_owner_real', 'owner@kandid.app', 'ceo', 'Real CEO Owner')")

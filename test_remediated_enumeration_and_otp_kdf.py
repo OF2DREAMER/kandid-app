@@ -42,6 +42,15 @@ class TestRemediatedEnumerationAndOtpKdf(unittest.TestCase):
         self.db_fd, self.db_path = tempfile.mkstemp()
         self.addCleanup(_restore_globals)
         self.addCleanup(self._cleanup_db)
+        # Other test modules set os.environ["ENVIRONMENT"]="development" at import time,
+        # which takes precedence over server.ENVIRONMENT inside server.is_production_env().
+        orig_env_var = os.environ.pop("ENVIRONMENT", None)
+        def _restore_env_var():
+            if orig_env_var is None:
+                os.environ.pop("ENVIRONMENT", None)
+            else:
+                os.environ["ENVIRONMENT"] = orig_env_var
+        self.addCleanup(_restore_env_var)
 
         server.DB_FILE = self.db_path
         server.DATABASE_URL = ""
@@ -49,8 +58,8 @@ class TestRemediatedEnumerationAndOtpKdf(unittest.TestCase):
         server.BREVO_API_KEY = "test_brevo_key"
         server.SESSION_SECRET = "9f8e7d6c5b4a3928170e1f2a3b4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4"
 
-        with server.rate_limiter.lock:
-            server.rate_limiter.buckets.clear()
+        server.rate_limiter.clear()
+        server.forgot_pw_id_rate_limiter.clear()
 
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
@@ -1402,8 +1411,8 @@ class TestRemediatedEnumerationAndOtpKdf(unittest.TestCase):
 
         for i in range(iterations):
             # Clear rate limiter between iterations to avoid 429
-            with server.rate_limiter.lock:
-                server.rate_limiter.buckets.clear()
+            server.rate_limiter.clear()
+            server.forgot_pw_id_rate_limiter.clear()
 
             # Measure unknown account
             t0 = time.perf_counter()
@@ -1413,8 +1422,8 @@ class TestRemediatedEnumerationAndOtpKdf(unittest.TestCase):
             self.assertEqual(resp_unk["status"], 200)
 
             # Clear rate limiter
-            with server.rate_limiter.lock:
-                server.rate_limiter.buckets.clear()
+            server.rate_limiter.clear()
+            server.forgot_pw_id_rate_limiter.clear()
 
             # Measure known account
             t2 = time.perf_counter()
