@@ -760,6 +760,44 @@ function seedOlderHistory(h, messages) {
       h.state.chatLoadedMessages.some(function(m) { return m.id === target.id; }));
   }
 
+  console.log("\n--- 16. Superseded cached open still reconciles chatHasMore ---");
+  {
+    const server = makeServer(120);
+    const h = build(server, {});
+    // Simulate a cached thread whose initial open painted 50 cached rows and
+    // set chatHasMore=false, chatHasMoreKnown=false, before a silent poll
+    // (or quick send) superseded the initial request.
+    h.state.chatOlderForUser = UID;
+    h.state.chatLoadedMessages = server.messages.slice(-50);
+    h.state.chatOldestId = h.state.chatLoadedMessages[0].id;
+    h.state.chatNewestId = h.state.chatLoadedMessages[h.state.chatLoadedMessages.length - 1].id;
+    h.state.chatNewestCreatedAt = h.state.chatLoadedMessages[h.state.chatLoadedMessages.length - 1].created_at;
+    h.state.chatSyncProtocol = 1;
+    h.state.chatLastFullSyncAt = Date.now();
+    h.state.chatHasMore = false;
+    h.state.chatHasMoreKnown = false;
+    h.container.children = [makeNode("div")];
+    await h.load(true);
+    check("silent poll after cached open fetches full page and restores chatHasMore",
+      h.state.chatHasMore === true, "chatHasMore=" + h.state.chatHasMore);
+    check("chatHasMoreKnown marked true after full page",
+      h.state.chatHasMoreKnown === true, "chatHasMoreKnown=" + h.state.chatHasMoreKnown);
+  }
+
+  console.log("\n--- 17. Periodic full page does not override exhausted older history ---");
+  {
+    const server = makeServer(120);
+    const h = build(server, {});
+    await openThread(h);
+    seedOlderHistory(h, server.messages.slice(0, 70));
+    h.state.chatHasMore = false;
+    h.state.chatHasMoreKnown = true;
+    h.state.chatLastFullSyncAt = 0;
+    await h.load(true);
+    check("exhausted older history keeps chatHasMore false",
+      h.state.chatHasMore === false, "chatHasMore=" + h.state.chatHasMore);
+  }
+
   console.log("\n=========================================");
   if (fail) {
     console.log("FAILED: " + fail + " of " + (pass + fail) + " checks");

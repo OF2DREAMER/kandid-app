@@ -20343,6 +20343,7 @@ async function loadChatMessages(userId, isSilent = false) {
     state.chatOlderForUser = userId;
     state.chatOlderMessages = [];
     state.chatHasMore = true;
+    state.chatHasMoreKnown = true;
     state.chatOldestId = null;
     state.chatOlderLoading = false;
     state.chatLastReadReceipt = null;
@@ -20379,6 +20380,7 @@ async function loadChatMessages(userId, isSilent = false) {
         // reconcile with the server page without showing a loading spinner.
         state.chatOldestId = cachedMessages[0].id;
         state.chatHasMore = false;
+        state.chatHasMoreKnown = false;
         container.innerHTML = '';
         renderChatMessages(container, cachedMessages);
         container.dataset.msgSig = chatMessagesSignature(cachedMessages);
@@ -20398,7 +20400,7 @@ async function loadChatMessages(userId, isSilent = false) {
   // still in this conversation, and a recent full page so read receipts on
   // older messages keep flowing.
   var deltaCursor = null;
-  var fullRefreshDue = (Date.now() - (state.chatLastFullSyncAt || 0)) >= CHAT_FULL_SYNC_MS;
+  var fullRefreshDue = state.chatHasMoreKnown === false || (Date.now() - (state.chatLastFullSyncAt || 0)) >= CHAT_FULL_SYNC_MS;
   if (isSilent && !isNewConversation && !fullRefreshDue &&
       (state.chatSyncProtocol || 0) >= 1 && state.chatNewestId) {
     var cursorKnown = (state.chatLoadedMessages || []).some(function(m) {
@@ -20587,6 +20589,7 @@ async function loadChatMessages(userId, isSilent = false) {
         renderChatMessages(container, state.chatOlderMessages.concat(state.chatLoadedMessages));
       }
       restorePendingChatBubbles(container);
+      if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
 
       applyChatScrollTarget();
 
@@ -20633,6 +20636,14 @@ async function loadChatMessages(userId, isSilent = false) {
       var fpOldestStore = state.chatOlderMessages.length ? state.chatOlderMessages : state.chatLoadedMessages;
       if (fpOldestStore.length) state.chatOldestId = fpOldestStore[0].id;
 
+      // Reconcile has_more even on superseded/periodic full syncs; otherwise a
+      // cached open whose initial fetch lost a race leaves chatHasMore stuck false.
+      var fpHadMore = state.chatHasMore;
+      if (!state.chatOlderMessages.length && typeof data.has_more === 'boolean') {
+        state.chatHasMore = (data.has_more === true);
+      }
+      state.chatHasMoreKnown = true;
+
       if (fpAdded.length) {
         var fpLabel = priorNewest
           ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
@@ -20644,7 +20655,11 @@ async function loadChatMessages(userId, isSilent = false) {
       container.dataset.msgSig = chatMessagesSignature(state.chatLoadedMessages);
       container.dataset.receiptSig = chatReceiptSignature(state.chatLoadedMessages);
       restorePendingChatBubbles(container);
+      if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
       applyChatScrollTarget();
+      if (!fpHadMore && state.chatHasMore && container.scrollTop <= 40 && typeof loadOlderChatMessages === 'function') {
+        loadOlderChatMessages();
+      }
       if (typeof _syncChatThreadToInbox === 'function') {
         _syncChatThreadToInbox(userId, state.chatLoadedMessages, state.activeChatPartner);
       }
@@ -20683,6 +20698,8 @@ async function loadChatMessages(userId, isSilent = false) {
           '<p class="text-[10px] text-zinc-500 font-mono-tag">Messages are private & encrypted in transit.</p>' +
         '</div>';
       state.chatHasMore = false;
+      state.chatHasMoreKnown = true;
+      if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
       writeChatCache(userId, []);
       markActiveChatRead(userId, data.messages);
       return;
@@ -20692,6 +20709,7 @@ async function loadChatMessages(userId, isSilent = false) {
     if (!state.chatOlderMessages.length) {
       state.chatHasMore = (data.has_more === true);
     }
+    state.chatHasMoreKnown = true;
 
     // Keep any message that slid off the back of the window instead of dropping
     // it. They are newer than the existing older history, so they append to it;
@@ -20733,6 +20751,7 @@ async function loadChatMessages(userId, isSilent = false) {
       renderChatMessages(container, allMessages);
     }
     restorePendingChatBubbles(container);
+    if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
 
     applyChatScrollTarget();
 
@@ -21079,6 +21098,7 @@ async function loadOlderChatMessages() {
 
   var requestUser = state.activeChatUser;
   state.chatOlderLoading = true;
+  if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
   try {
     var myUid = getActiveUserId();
     var data = null;
@@ -21139,6 +21159,7 @@ async function loadOlderChatMessages() {
       state.chatOldestId = allMessages.length ? allMessages[0].id : null;
 
       renderChatMessages(container, allMessages);
+      if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
 
       // Keep the user's viewport anchored on the same message after the prepend.
       container.scrollTop = oldScrollTop + (container.scrollHeight - oldScrollHeight);
@@ -21157,10 +21178,55 @@ async function loadOlderChatMessages() {
     state.chatOlderError = true;
   } finally {
     state.chatOlderLoading = false;
+    if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
   }
 }
 
 window.loadOlderChatMessages = loadOlderChatMessages;
+
+function triggerOlderChatLoad() {
+  if (state.chatOlderError) {
+    state.chatOlderError = false;
+    state.chatOlderAttempts = 0;
+    state.chatOlderRetryAt = 0;
+    if (state.chatOlderRetryTimer) {
+      clearTimeout(state.chatOlderRetryTimer);
+      state.chatOlderRetryTimer = null;
+    }
+  }
+  loadOlderChatMessages();
+}
+window.triggerOlderChatLoad = triggerOlderChatLoad;
+
+// Keep a single subtle pagination control at the top of the thread so older
+// messages stay reachable even when touch overscroll at scrollTop=0 does not
+// re-fire a scroll event or after retries hit their backoff cap.
+function _syncChatOlderControl(container) {
+  if (!container || typeof document === 'undefined' || typeof document.createElement !== 'function' || typeof container.insertBefore !== 'function') return;
+  var existing = (typeof container.querySelector === 'function') ? container.querySelector('#chatOlderControl') : null;
+  var wantState = state.chatOlderLoading ? 'loading' : (state.chatOlderError ? 'error' : (state.chatHasMore ? 'more' : 'none'));
+  if (wantState === 'none') {
+    if (existing && typeof existing.remove === 'function') existing.remove();
+    return;
+  }
+  if (existing && existing.dataset && existing.dataset.olderState === wantState && container.firstElementChild === existing) {
+    return;
+  }
+  var wrap = existing || document.createElement('div');
+  wrap.id = 'chatOlderControl';
+  wrap.className = 'text-center py-2 shrink-0';
+  if (wrap.dataset) wrap.dataset.olderState = wantState;
+  if (wantState === 'loading') {
+    wrap.innerHTML = '<span class="inline-block text-[10px] font-mono-tag uppercase tracking-wider text-zinc-400 bg-zinc-900/80 border border-zinc-800 px-3 py-1 rounded-full">Loading older messages...</span>';
+  } else if (wantState === 'error') {
+    wrap.innerHTML = '<button type="button" onclick="triggerOlderChatLoad()" class="text-[10px] font-mono-tag uppercase tracking-wider text-amber-400 bg-zinc-900/90 border border-amber-500/40 px-3 py-1.5 rounded-full cursor-pointer hover:bg-zinc-800 transition">Couldn\'t load older · Tap to retry</button>';
+  } else {
+    wrap.innerHTML = '<button type="button" onclick="triggerOlderChatLoad()" class="text-[10px] font-mono-tag uppercase tracking-wider text-amber-400 bg-zinc-900/90 border border-zinc-800 hover:border-amber-500/40 px-3 py-1.5 rounded-full cursor-pointer hover:bg-zinc-800 transition">Load older messages</button>';
+  }
+  if (container.firstElementChild !== wrap) {
+    container.insertBefore(wrap, container.firstChild || null);
+  }
+}
 
 // Bind a single guarded scroll listener that loads older messages at the top.
 (function initChatHistoryScroll() {
