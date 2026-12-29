@@ -4,7 +4,8 @@ import os
 import sys
 import tempfile
 import sqlite3
-from unittest.mock import patch, MagicMock
+from io import BytesIO
+from unittest.mock import patch
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
@@ -98,10 +99,13 @@ class TestGoogleLoginFlowSurgical(unittest.TestCase):
             os.unlink(self.db_path)
 
     def _call_get(self, path):
-        handler = MagicMock()
+        req_class = getattr(server, "KandidHTTPRequestHandler", None) or getattr(server, "KandidHandler")
+        handler = req_class.__new__(req_class)
         handler.path = path
         handler.query = {}
         handler.headers = {}
+        handler.client_address = ("127.0.0.1", 0)
+        handler.wfile = BytesIO()
         sent_response = {}
 
         def mock_send_json(status_code, response_dict):
@@ -110,16 +114,18 @@ class TestGoogleLoginFlowSurgical(unittest.TestCase):
             return response_dict
 
         handler.send_json = mock_send_json
-        req_class = getattr(server, "KandidHTTPRequestHandler", None) or getattr(server, "KandidHandler")
         req_class.do_GET(handler)
         return sent_response
 
     def _call_post(self, path, body):
         body_bytes = json.dumps(body).encode("utf-8")
-        handler = MagicMock()
+        req_class = getattr(server, "KandidHTTPRequestHandler", None) or getattr(server, "KandidHandler")
+        handler = req_class.__new__(req_class)
         handler.path = path
-        handler.headers = {"Content-Length": str(len(body_bytes))}
-        handler.read_json_body.return_value = body
+        handler.headers = {"Content-Length": str(len(body_bytes)), "Content-Type": "application/json"}
+        handler.client_address = ("127.0.0.1", 0)
+        handler.rfile = BytesIO(body_bytes)
+        handler.wfile = BytesIO()
 
         sent_response = {}
         def mock_send_json(status_code, response_dict):
@@ -128,7 +134,6 @@ class TestGoogleLoginFlowSurgical(unittest.TestCase):
             return response_dict
 
         handler.send_json = mock_send_json
-        req_class = getattr(server, "KandidHTTPRequestHandler", None) or getattr(server, "KandidHandler")
         req_class.do_POST(handler)
         return sent_response
 
