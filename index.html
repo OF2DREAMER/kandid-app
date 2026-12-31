@@ -2938,13 +2938,13 @@ html.kandid-auth-checking #appContainer {
         </div>
 
         <!-- Hidden file input for photo upload -->
-        <input type="file" id="chatPhotoFileInput" accept="image/jpeg,image/png,image/gif,image/webp" class="hidden" onchange="handleChatPhotoSelected(event)">
+        <input type="file" id="chatPhotoFileInput" accept="image/jpeg,image/png,image/gif,image/webp" multiple class="hidden" onchange="handleChatPhotoSelected(event)">
 
         <!-- Composer input row -->
         <div class="p-3.5 flex items-center gap-2">
             <button type="button" class="w-9 h-9 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer active:scale-95 text-base font-bold shrink-0" onclick="toggleChatAttachmentMenu()" title="Add attachment">+</button>
             <input id="chatComposerInput" type="text" onkeydown="if(event.key==='Enter') sendChatMessageV2()" placeholder="Private message..." class="bg-zinc-900 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-xs text-white outline-none w-full placeholder-zinc-500 font-sans">
-            <button type="button" class="w-9 h-9 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-bold flex items-center justify-center cursor-pointer active:scale-95 shrink-0" onclick="sendChatMessageV2()" title="Send">↑</button>
+            <button type="button" class="w-9 h-9 rounded-xl bg-amber-500 hover:bg-amber-400 text-black font-bold flex items-center justify-center cursor-pointer active:scale-95 shrink-0" onmousedown="event.preventDefault()" onclick="sendChatMessageV2()" title="Send">↑</button>
         </div>
     </div>
 
