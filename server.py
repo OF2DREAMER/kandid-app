@@ -2341,6 +2341,71 @@ def _decode_saved_moment_cursor(token):
     return (ts, pid)
 
 
+def _is_moment_public_for_og(cursor, post):
+    """Return True only if a moment is safe for unauthenticated Open Graph previews.
+
+    Excludes private, moderated, Drop, perspective, orphaned-community, and
+    non-public (private/secret) community or cluster moments so link previews
+    never leak captions, handles, or images without authentication.
+    """
+    if not post:
+        return False
+    if str(post.get("author_profile_visibility") or "public").strip().lower() == "private":
+        return False
+    if str(post.get("is_private") or "0").lower() in ("1", "true"):
+        return False
+    if (post.get("moderation_status") or "active").lower() != "active":
+        return False
+    if (post.get("drop_id") or "").strip():
+        return False
+    moment_id = (post.get("id") or "").strip()
+    if moment_id:
+        cursor.execute(
+            "SELECT 1 FROM moment_cluster_members WHERE moment_id = ? AND participation_type = 'perspective' LIMIT 1",
+            (moment_id,),
+        )
+        if cursor.fetchone():
+            return False
+
+    primary_comm_ref = (post.get("primary_community_id") or "").strip()
+    context_comm_ref = (post.get("context_community_id") or "").strip()
+    cluster_row = None
+    cluster_comm_ref = ""
+    cluster_id = (post.get("cluster_id") or "").strip()
+    if cluster_id:
+        cursor.execute(
+            "SELECT community_id, visibility FROM moment_clusters WHERE id = ?",
+            (cluster_id,),
+        )
+        cluster_fetch = cursor.fetchone()
+        if cluster_fetch:
+            cluster_row = dict(cluster_fetch)
+            cluster_comm_ref = (cluster_row.get("community_id") or "").strip()
+
+    assoc_refs = []
+    for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
+        if ref and ref not in assoc_refs:
+            assoc_refs.append(ref)
+
+    for ref in assoc_refs:
+        crow = resolve_community_canonical(cursor, ref)
+        if not crow:
+            return False
+        crow_dict = dict(crow)
+        if (crow_dict.get("moderation_status") or "active").lower() in ("hidden", "removed", "suspended"):
+            return False
+        if (crow_dict.get("visibility") or "").lower() != "public":
+            return False
+
+    if not assoc_refs:
+        if cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
+            return False
+        if (post.get("circle") or "").lower() == "community":
+            return False
+
+    return True
+
+
 def _check_moment_view_access(cursor, post, user_id):
     """Return (allowed, comm_row) matching GET /api/moment/<id> authorization rules.
 
@@ -13560,36 +13625,46 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
         # Viral Loop & Open Graph Engine: Dynamic link previews for WhatsApp/Twitter
         if path == "/":
-            moment_id = query.get("moment", [""])[0]
-            if moment_id:
+            moment_id = (query.get("moment", [""])[0] or "").strip()
+            if moment_id and len(moment_id) <= 200 and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in moment_id):
+                conn = None
                 try:
                     with open("index.html", "r", encoding="utf-8") as f:
                         html_content = f.read()
                     conn = get_db()
                     cursor = conn.cursor()
                     cursor.execute(
-                        "SELECT p.main_img, p.caption, p.is_private, COALESCE(p.moderation_status, 'active') as moderation_status, u.handle "
+                        "SELECT p.id, p.user_id, p.main_img, p.caption, p.is_private, "
+                        "COALESCE(p.moderation_status, 'active') AS moderation_status, "
+                        "p.drop_id, p.primary_community_id, p.context_community_id, p.cluster_id, p.circle, "
+                        "u.handle, COALESCE(u.profile_visibility, 'public') AS author_profile_visibility "
                         "FROM posts p LEFT JOIN users u ON p.user_id = u.id WHERE p.id = ?",
                         (moment_id,),
                     )
-                    post = cursor.fetchone()
+                    post_row = cursor.fetchone()
+                    post = dict(post_row) if post_row else None
+                    is_public_og = bool(post and _is_moment_public_for_og(cursor, post))
                     conn.close()
+                    conn = None
 
-                    if post and not post["is_private"] and post["moderation_status"] == "active":
-                        img_url = (post["main_img"] or "").strip()
-                        caption = (post["caption"] or "").strip() or "A real-world moment shared on Kindid."
-                        handle = (post["handle"] or "").strip() or "someone"
+                    if is_public_og:
+                        img_url = (post.get("main_img") or "").strip()
+                        caption = (post.get("caption") or "").strip() or "A real-world moment shared on Kindid."
+                        handle = (post.get("handle") or "").strip() or "someone"
 
                         if not img_url or img_url.startswith("data:"):
                             img_url = "https://kindid.in/og-image.png"
-                        elif img_url.startswith("/"):
+                        elif img_url.startswith("/") and not img_url.startswith("//"):
                             img_url = f"https://kindid.in{img_url}"
+                        elif not img_url.lower().startswith(("https://", "http://")):
+                            img_url = "https://kindid.in/og-image.png"
 
                         import html as html_lib
                         safe_caption = html_lib.escape(caption, quote=True)
                         safe_handle = html_lib.escape(handle, quote=True)
                         safe_img = html_lib.escape(img_url, quote=True)
-                        safe_moment_url = html_lib.escape(f"https://kindid.in/?moment={moment_id}", quote=True)
+                        encoded_mid = urllib.parse.quote(moment_id, safe="")
+                        safe_moment_url = html_lib.escape(f"https://kindid.in/?moment={encoded_mid}", quote=True)
 
                         dynamic_head = f"""  <title>Moment by @{safe_handle} on Kindid</title>
   <meta name="description" content="{safe_caption}">
@@ -13625,6 +13700,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     self.wfile.write(html_content.encode("utf-8"))
                     return
                 except Exception as e:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
                     print("OG Inject Error:", e)
                     pass # Fallback to standard serving below
 
