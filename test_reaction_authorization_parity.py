@@ -83,6 +83,7 @@ class ReactionAuthorizationParityTests(unittest.TestCase):
         shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
     def setUp(self):
+        server.rate_limiter.clear()
         conn = server.get_db()
         for table in ("reactions", "notifications", "blocks", "community_suspensions",
                       "community_members", "moment_cluster_members", "moment_clusters",
