@@ -466,7 +466,14 @@ var ChatPhotoCache = (function() {
   var totalBytes = 0;
   var currentUserId = null;
   var sessionEpoch = 0;
+  var clearGeneration = 0;
   var pinnedUrl = null;
+
+  function _makeAbortError(msg) {
+    var err = new Error(msg || 'Attachment load aborted');
+    err.name = 'AbortError';
+    return err;
+  }
 
   function getEpoch() {
     return sessionEpoch;
@@ -631,7 +638,14 @@ var ChatPhotoCache = (function() {
     }
 
     var currentEpoch = sessionEpoch;
+    var startGen = clearGeneration;
     var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var reqRecord = {
+      promise: null,
+      controller: controller,
+      consumerCount: 1,
+      aborted: false
+    };
 
     var promise = (async function() {
       try {
@@ -652,6 +666,16 @@ var ChatPhotoCache = (function() {
           signal: controller ? controller.signal : undefined
         });
 
+        if (sessionEpoch !== currentEpoch || clearGeneration !== startGen || reqRecord.aborted) {
+          throw _makeAbortError('Cache invalidated during fetch');
+        }
+
+        var existingAfterFetch = cache.get(url);
+        if (existingAfterFetch) {
+          existingAfterFetch.lastAccessed = Date.now();
+          return existingAfterFetch.blobUrl;
+        }
+
         if (!res.ok) {
           throw new Error('Attachment fetch failed: HTTP ' + res.status);
         }
@@ -664,8 +688,14 @@ var ChatPhotoCache = (function() {
         var blob = await res.blob();
         var byteSize = blob.size;
 
-        if (sessionEpoch !== currentEpoch) {
-          throw new Error('Session epoch changed during load');
+        if (sessionEpoch !== currentEpoch || clearGeneration !== startGen || reqRecord.aborted) {
+          throw _makeAbortError('Cache invalidated during load');
+        }
+
+        var existingAfterBlob = cache.get(url);
+        if (existingAfterBlob) {
+          existingAfterBlob.lastAccessed = Date.now();
+          return existingAfterBlob.blobUrl;
         }
 
         if (byteSize > HARD_MAX_BYTES) {
@@ -691,20 +721,19 @@ var ChatPhotoCache = (function() {
 
         return blobUrl;
       } catch(err) {
-        if (err.name !== 'AbortError') {
+        if (err.name !== 'AbortError' && sessionEpoch === currentEpoch && clearGeneration === startGen && !reqRecord.aborted && !cache.has(url)) {
           recordFailure(url);
         }
         throw err;
       } finally {
-        inFlight.delete(url);
+        if (inFlight.get(url) === reqRecord) {
+          inFlight.delete(url);
+        }
       }
     })();
 
-    inFlight.set(url, {
-      promise: promise,
-      controller: controller,
-      consumerCount: 1
-    });
+    reqRecord.promise = promise;
+    inFlight.set(url, reqRecord);
 
     return promise;
   }
@@ -714,6 +743,7 @@ var ChatPhotoCache = (function() {
       var inf = inFlight.get(url);
       inf.consumerCount--;
       if (inf.consumerCount <= 0) {
+        inf.aborted = true;
         if (inf.controller) {
           try { inf.controller.abort(); } catch(e) {}
         }
@@ -723,7 +753,9 @@ var ChatPhotoCache = (function() {
   }
 
   function clearAll(revokeActiveViewer) {
+    clearGeneration++;
     inFlight.forEach(function(inf) {
+      inf.aborted = true;
       if (inf.controller) {
         try { inf.controller.abort(); } catch(e) {}
       }
@@ -770,9 +802,47 @@ var ChatPhotoCache = (function() {
     };
   }
 
+  function seed(url, blob) {
+    checkUserOwnership();
+    var validPrivate = isPrivateChatAttachmentUrl(url) ||
+      (typeof isPrivateRoomAttachmentUrl === 'function' && isPrivateRoomAttachmentUrl(url));
+    if (!validPrivate) {
+      return null;
+    }
+    if (!blob || !blob.size || blob.size > HARD_MAX_BYTES) {
+      return null;
+    }
+    var existing = cache.get(url);
+    if (existing) {
+      existing.lastAccessed = Date.now();
+      failures.delete(url);
+      return existing.blobUrl;
+    }
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return null;
+    }
+    var byteSize = blob.size;
+    prune(byteSize);
+    if (totalBytes + byteSize > HARD_MAX_BYTES) {
+      return null;
+    }
+    var blobUrl = URL.createObjectURL(blob);
+    var isTransient = byteSize > TRANSIENT_THRESHOLD_BYTES;
+    cache.set(url, {
+      blobUrl: blobUrl,
+      byteSize: byteSize,
+      lastAccessed: Date.now(),
+      isTransient: isTransient
+    });
+    totalBytes += byteSize;
+    failures.delete(url);
+    return blobUrl;
+  }
+
   return {
     get: get,
     has: has,
+    seed: seed,
     loadAttachment: loadAttachment,
     releaseConsumer: releaseConsumer,
     pin: pin,
@@ -951,6 +1021,22 @@ function hydrateChatPhotos(container) {
       img.classList.remove('hidden');
       if (parentDiv) parentDiv.classList.remove('bg-zinc-800/80', 'min-h-[120px]', 'flex', 'items-center', 'justify-center');
       if (loadingDiv) loadingDiv.classList.add('hidden');
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(function() {
+          if (
+            state.activeScreen === 'chat-conversation' &&
+            img.isConnected &&
+            img.dataset &&
+            img.dataset.blobUrl === blobUrl &&
+            img.src === blobUrl &&
+            !img.classList.contains('hidden')
+          ) {
+            img.classList.add('is-loaded');
+          }
+        });
+      } else {
+        img.classList.add('is-loaded');
+      }
     }).catch(function(err) {
       if (!img.isConnected) return;
       if (loadingDiv) {
@@ -1270,6 +1356,21 @@ function switchScreenView(screenName) {
     }
   } else if (screenName === 'chat-conversation') {
     var chatHist = document.getElementById('chatMessageHistoryV2');
+    if (chatHist && state._chatNeedsDomReconcileFor &&
+        String(state._chatNeedsDomReconcileFor) === String(state.activeChatUser) &&
+        String(state.chatOlderForUser) === String(state.activeChatUser) &&
+        typeof renderChatMessages === 'function' &&
+        state.chatLoadedMessages && state.chatLoadedMessages.length) {
+      state._chatNeedsDomReconcileFor = null;
+      renderChatMessages(chatHist, (state.chatOlderMessages || []).concat(state.chatLoadedMessages));
+      if (chatHist.dataset && typeof chatMessagesSignature === 'function') {
+        chatHist.dataset.msgSig = chatMessagesSignature(state.chatLoadedMessages);
+      }
+      if (chatHist.dataset && typeof chatReceiptSignature === 'function') {
+        chatHist.dataset.receiptSig = chatReceiptSignature(state.chatLoadedMessages);
+      }
+      if (typeof restorePendingChatBubbles === 'function') restorePendingChatBubbles(chatHist);
+    }
     if (chatHist && typeof hydrateChatPhotos === 'function') {
       hydrateChatPhotos(chatHist);
     }
@@ -17396,7 +17497,18 @@ function logoutUser() {
   if (typeof _resetCommunityRoomForLogout === 'function') {
     _resetCommunityRoomForLogout();
   }
+  if (state.chatPendingSends && typeof _releasePendingPhotoPreview === 'function') {
+    Object.keys(state.chatPendingSends).forEach(function(k) {
+      var p = state.chatPendingSends[k];
+      if (p && p.type === 'photo') {
+        _releasePendingPhotoPreview(p);
+        p.file = null;
+        p.uploadBlob = null;
+      }
+    });
+  }
   state.chatPendingSends = {};
+  state._chatNeedsDomReconcileFor = null;
   state.chatLastReadReceipt = null;
   state.chatReadInFlight = null;
   state.token = null;
@@ -19535,6 +19647,10 @@ function openChatThread(userId, name, handle, avatarUrl, isOnline, campus) {
       conversation_type: 'direct'
     });
   }
+  var prevChatUser = state.activeChatUser;
+  if (String(prevChatUser || '') !== String(userId || '')) {
+    state._chatNeedsDomReconcileFor = null;
+  }
   state.activeChatUser = userId;
   state.activeChatPartner = {
     id: userId,
@@ -19566,6 +19682,23 @@ function openChatThread(userId, name, handle, avatarUrl, isOnline, campus) {
   }
   if (typeof ChatPhotoCache !== 'undefined') {
     ChatPhotoCache.clearAll(false);
+  }
+  if (state.chatPendingSends && typeof _releasePendingPhotoPreview === 'function') {
+    Object.keys(state.chatPendingSends).forEach(function(k) {
+      var p = state.chatPendingSends[k];
+      if (!p || p.type !== 'photo') return;
+      if (String(p.receiverId) !== String(userId)) {
+        _releasePendingPhotoPreview(p);
+      }
+      if (p.uploadedUrl && p.bubble && typeof _preparePhotoBubbleForHydration === 'function') {
+        var stillCached = (typeof ChatPhotoCache !== 'undefined' && typeof ChatPhotoCache.get === 'function')
+          ? ChatPhotoCache.get(p.uploadedUrl)
+          : null;
+        if (!stillCached) {
+          _preparePhotoBubbleForHydration(p.bubble, p.uploadedUrl);
+        }
+      }
+    });
   }
 
   clearChatReplyTo();
@@ -20018,70 +20151,685 @@ function triggerChatPhotoUpload() {
 }
 window.triggerChatPhotoUpload = triggerChatPhotoUpload;
 
+var _CHAT_ALLOWED_IMAGE_MIMES = {
+  'image/jpeg': 'image/jpeg',
+  'image/jpg': 'image/jpeg',
+  'image/png': 'image/png',
+  'image/gif': 'image/gif',
+  'image/webp': 'image/webp'
+};
+
+var _CHAT_ALLOWED_IMAGE_EXTS = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  webp: 'image/webp'
+};
+
+function _resolveSupportedChatImageMime(file) {
+  if (!file) return { ok: false, error: 'Only JPEG, PNG, GIF, and WebP images are supported.' };
+  var rawType = file.type ? String(file.type).trim().toLowerCase() : '';
+  if (rawType) {
+    if (_CHAT_ALLOWED_IMAGE_MIMES[rawType]) {
+      return { ok: true, mimeType: _CHAT_ALLOWED_IMAGE_MIMES[rawType] };
+    }
+    if (rawType === 'image/heic' || rawType === 'image/heif' || rawType === 'image/heic-sequence' || rawType === 'image/heif-sequence') {
+      return { ok: false, error: 'HEIC photos are not supported yet. Please select JPEG, PNG, GIF, or WebP.' };
+    }
+    return { ok: false, error: 'Only JPEG, PNG, GIF, and WebP images are supported.' };
+  }
+  var name = file.name ? String(file.name).trim().toLowerCase() : '';
+  var dot = name.lastIndexOf('.');
+  var ext = dot >= 0 ? name.slice(dot + 1) : '';
+  if (ext === 'heic' || ext === 'heif') {
+    return { ok: false, error: 'HEIC photos are not supported yet. Please select JPEG, PNG, GIF, or WebP.' };
+  }
+  if (ext && _CHAT_ALLOWED_IMAGE_EXTS[ext]) {
+    return { ok: true, mimeType: _CHAT_ALLOWED_IMAGE_EXTS[ext] };
+  }
+  return { ok: false, error: 'Only JPEG, PNG, GIF, and WebP images are supported.' };
+}
+
+function _revokeSafeBlobUrl(url) {
+  if (!url || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  try { URL.revokeObjectURL(url); } catch(e) {}
+}
+
+function _releasePendingPhotoPreview(pending) {
+  if (!pending || !pending.previewUrl) return;
+  var url = pending.previewUrl;
+  pending.previewUrl = null;
+  if (pending.bubble && typeof pending.bubble.querySelector === 'function') {
+    var img = pending.bubble.querySelector('img');
+    if (img && img.src === url && !(img.dataset && img.dataset.blobUrl)) {
+      if (typeof img.removeAttribute === 'function') img.removeAttribute('src');
+      else img.src = '';
+    }
+  }
+  _revokeSafeBlobUrl(url);
+}
+
+function _applySeededPhotoToBubble(bubble, uploadedUrl, seededUrl) {
+  if (!bubble || typeof bubble.querySelector !== 'function' || !seededUrl) return;
+  var img = bubble.querySelector('img');
+  if (!img) return;
+  img.src = seededUrl;
+  if (img.dataset) {
+    img.dataset.mediaUrl = uploadedUrl;
+    img.dataset.blobUrl = seededUrl;
+  }
+  if (img.classList) {
+    img.classList.remove('chat-photo-preview-img', 'hidden');
+    img.classList.add('chat-attachment-img', 'is-loaded', 'cursor-pointer');
+  }
+  img.onclick = function() {
+    if (typeof openChatPhotoViewer === 'function') {
+      openChatPhotoViewer(this.dataset.mediaUrl, this);
+    }
+  };
+  var parentDiv = img.parentElement;
+  if (parentDiv) {
+    if (parentDiv.classList) {
+      parentDiv.classList.remove('bg-zinc-800/80', 'min-h-[120px]', 'flex', 'items-center', 'justify-center');
+    }
+    var loadingDiv = typeof parentDiv.querySelector === 'function' ? parentDiv.querySelector('.chat-photo-loading') : null;
+    if (loadingDiv && loadingDiv.classList) {
+      loadingDiv.classList.add('hidden');
+    }
+  }
+}
+
+function _preparePhotoBubbleForHydration(bubble, uploadedUrl) {
+  if (!bubble || typeof bubble.querySelector !== 'function' || !uploadedUrl) return;
+  var img = bubble.querySelector('img');
+  if (!img) return;
+  if (typeof img.removeAttribute === 'function') {
+    img.removeAttribute('src');
+    img.removeAttribute('data-blob-url');
+  } else {
+    img.src = '';
+  }
+  if (img.dataset) {
+    img.dataset.mediaUrl = uploadedUrl;
+    delete img.dataset.blobUrl;
+  }
+  if (img.classList) {
+    img.classList.remove('chat-photo-preview-img', 'is-loaded');
+    img.classList.add('chat-attachment-img', 'hidden', 'cursor-pointer');
+  }
+  img.onclick = function() {
+    if (typeof openChatPhotoViewer === 'function') {
+      openChatPhotoViewer(this.dataset.mediaUrl, this);
+    }
+  };
+  var parentDiv = img.parentElement;
+  if (parentDiv) {
+    if (parentDiv.classList) {
+      parentDiv.classList.add('bg-zinc-800/80', 'min-h-[120px]', 'flex', 'items-center', 'justify-center');
+    }
+    var loadingDiv = typeof parentDiv.querySelector === 'function' ? parentDiv.querySelector('.chat-photo-loading') : null;
+    if (!loadingDiv && typeof parentDiv.appendChild === 'function' && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      loadingDiv = document.createElement('div');
+      loadingDiv.className = 'chat-photo-loading flex items-center justify-center p-4';
+      loadingDiv.innerHTML = '<span class="chat-photo-spinner w-5 h-5 border-2 border-zinc-600 border-t-amber-500 rounded-full animate-spin"></span>';
+      parentDiv.appendChild(loadingDiv);
+    }
+    if (loadingDiv && loadingDiv.classList) {
+      loadingDiv.classList.remove('hidden');
+    }
+  }
+}
+
+function _restorePendingPhotoBubbleSource(pending) {
+  if (!pending || !pending.uploadedUrl || !pending.bubble) return;
+  var activeCachedUrl = (typeof ChatPhotoCache !== 'undefined' && typeof ChatPhotoCache.get === 'function')
+    ? ChatPhotoCache.get(pending.uploadedUrl)
+    : null;
+  var curImg = typeof pending.bubble.querySelector === 'function' ? pending.bubble.querySelector('img') : null;
+  var curBlobUrl = (curImg && curImg.dataset) ? curImg.dataset.blobUrl : '';
+  var needsRestore = !curImg || !curImg.src || !activeCachedUrl || curBlobUrl !== activeCachedUrl || curImg.src !== activeCachedUrl;
+  if (!needsRestore) return;
+
+  var restoredBlob = pending.uploadBlob || pending.file;
+  var reseeded = activeCachedUrl || ((typeof ChatPhotoCache !== 'undefined' && typeof ChatPhotoCache.seed === 'function' && restoredBlob)
+    ? ChatPhotoCache.seed(pending.uploadedUrl, restoredBlob)
+    : null);
+  if (reseeded) {
+    _applySeededPhotoToBubble(pending.bubble, pending.uploadedUrl, reseeded);
+    _releasePendingPhotoPreview(pending);
+  } else {
+    _preparePhotoBubbleForHydration(pending.bubble, pending.uploadedUrl);
+    _releasePendingPhotoPreview(pending);
+    if (typeof hydrateChatPhotos === 'function') {
+      hydrateChatPhotos(document.getElementById('chatMessageHistoryV2'));
+    }
+  }
+}
+
+function _cleanupStalePhotoPending(pending) {
+  if (!pending) return;
+  _releasePendingPhotoPreview(pending);
+  pending.file = null;
+  pending.uploadBlob = null;
+  pending.queue = null;
+  if (state.chatPendingSends && state.chatPendingSends[pending.randomId] === pending) {
+    delete state.chatPendingSends[pending.randomId];
+  }
+}
+
+// Resize & compress large chat photos client-side without discarding alpha.
+// - GIF files are left unmodified to preserve animations.
+// - Files <= 350 KB are left unmodified.
+// - PNG stays PNG and WebP stays WebP (never transcoded to JPEG) to preserve transparency.
+// - Explicit imageOrientation: 'from-image' preserves EXIF orientation.
+// - Falls back safely to the original file if decoding/toBlob fails or yields a larger blob.
+async function compressChatPhotoFile(file, resolvedMime) {
+  var origMime = resolvedMime
+    ? String(resolvedMime).trim().toLowerCase()
+    : ((file && file.type) ? String(file.type).trim().toLowerCase() : 'image/jpeg');
+  if (origMime === 'image/jpg') origMime = 'image/jpeg';
+  if (!file || origMime === 'image/gif' || file.size <= 350 * 1024) {
+    return { blob: file, mimeType: origMime || 'image/jpeg' };
+  }
+  var targetMime = (origMime === 'image/png') ? 'image/png' : (origMime === 'image/webp' ? 'image/webp' : 'image/jpeg');
+  var MAX_DIM = 1600;
+  var QUALITY = 0.82;
+  var bitmap = null;
+  var tempImgUrl = null;
+  var srcEl = null;
+  var srcW = 0;
+  var srcH = 0;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      } catch (optErr) {
+        bitmap = await createImageBitmap(file);
+      }
+      srcEl = bitmap;
+      srcW = bitmap.width || 0;
+      srcH = bitmap.height || 0;
+    } else if (typeof Image !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      tempImgUrl = URL.createObjectURL(file);
+      var img = await new Promise(function(resolve, reject) {
+        var el = new Image();
+        el.onload = function() { resolve(el); };
+        el.onerror = reject;
+        el.src = tempImgUrl;
+      });
+      srcEl = img;
+      srcW = img.naturalWidth || img.width || 0;
+      srcH = img.naturalHeight || img.height || 0;
+    }
+    if (!srcEl || !srcW || !srcH || typeof document === 'undefined' || typeof document.createElement !== 'function') {
+      return { blob: file, mimeType: origMime || 'image/jpeg' };
+    }
+    var scale = Math.min(1, MAX_DIM / Math.max(srcW, srcH));
+    var targetW = Math.max(1, Math.round(srcW * scale));
+    var targetH = Math.max(1, Math.round(srcH * scale));
+    var canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    var ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx) {
+      return { blob: file, mimeType: origMime || 'image/jpeg' };
+    }
+    ctx.drawImage(srcEl, 0, 0, targetW, targetH);
+    var outBlob = await new Promise(function(resolve) {
+      if (typeof canvas.toBlob === 'function') {
+        try {
+          if (targetMime === 'image/png') {
+            canvas.toBlob(function(b) { resolve(b || null); }, 'image/png');
+          } else {
+            canvas.toBlob(function(b) { resolve(b || null); }, targetMime, QUALITY);
+          }
+          return;
+        } catch(e) {}
+      }
+      resolve(null);
+    });
+    // Ensure Safari's silent WebP->PNG fallback cannot silently mismatch mimeType.
+    var outMime = (outBlob && outBlob.type) ? String(outBlob.type).trim().toLowerCase() : targetMime;
+    if (outBlob && outBlob.size > 0 && outBlob.size < file.size && outMime === targetMime) {
+      return { blob: outBlob, mimeType: outMime };
+    }
+    return { blob: file, mimeType: origMime || 'image/jpeg' };
+  } catch(e) {
+    return { blob: file, mimeType: origMime || 'image/jpeg' };
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') {
+      try { bitmap.close(); } catch(e) {}
+    }
+    if (tempImgUrl) _revokeSafeBlobUrl(tempImgUrl);
+  }
+}
+
+function createOptimisticChatPhotoBubble(previewUrl, randomId) {
+  var bubble = document.createElement('div');
+  bubble.className = 'chat-photo-bubble flex flex-col items-end space-y-1 transform translate-y-4 opacity-0 transition-all duration-200 ease-out';
+  bubble.dataset.msgId = 'temp_' + randomId;
+  bubble.dataset.randomId = randomId;
+  var timeNow = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  bubble.innerHTML =
+    '<div class="flex items-end gap-1.5 flex-row-reverse max-w-[85%]">' +
+      '<div class="rounded-2xl px-2 py-2 text-xs bg-amber-500 text-black font-medium shadow-sm space-y-1 max-w-full">' +
+        '<div class="rounded-xl overflow-hidden border border-amber-600/30 max-w-[240px] relative bg-black/15">' +
+          '<img src="' + escapeHtml(previewUrl || '') + '" class="w-full h-auto max-h-60 object-cover rounded-lg block chat-photo-preview-img" alt="Sending photo">' +
+          '<div data-photo-overlay="1" class="chat-photo-overlay absolute inset-0 bg-black/45 flex flex-col items-center justify-center gap-1.5 transition-opacity duration-200">' +
+            '<span class="chat-photo-spinner w-6 h-6 border-2 border-white/35 border-t-white rounded-full animate-spin"></span>' +
+            '<span data-photo-label="1" class="text-[10px] font-mono-tag text-white tracking-wider uppercase">Waiting...</span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="flex items-center justify-end gap-1 opacity-80 px-1">' +
+          '<span class="text-[8px] font-mono-tag">' + timeNow + '</span>' +
+          '<span data-chat-status="1" class="text-[9px] text-black/60 font-bold ml-1 font-mono-tag">⏳</span>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  return bubble;
+}
+
+function setChatPhotoBubbleState(bubble, phase, randomId) {
+  if (!bubble) return;
+  var overlay = bubble.querySelector('[data-photo-overlay="1"]');
+  var statusEl = bubble.querySelector('[data-chat-status="1"]');
+  if (phase === 'queued') {
+    if (overlay) {
+      overlay.classList.remove('hidden', 'opacity-0', 'pointer-events-none', 'cursor-pointer');
+      overlay.onclick = null;
+      overlay.innerHTML =
+        '<span data-photo-label="1" class="text-[10px] font-mono-tag text-white tracking-wider uppercase">Waiting...</span>';
+    }
+    if (statusEl) {
+      statusEl.textContent = '⏳';
+      statusEl.title = 'Waiting in queue';
+      statusEl.className = 'text-[9px] text-black/60 font-bold ml-1 font-mono-tag';
+      statusEl.onclick = null;
+    }
+  } else if (phase === 'preparing' || phase === 'uploading' || phase === 'sending') {
+    if (overlay) {
+      overlay.classList.remove('hidden', 'opacity-0', 'pointer-events-none', 'cursor-pointer');
+      overlay.onclick = null;
+      overlay.innerHTML =
+        '<span class="chat-photo-spinner w-6 h-6 border-2 border-white/35 border-t-white rounded-full animate-spin"></span>' +
+        '<span data-photo-label="1" class="text-[10px] font-mono-tag text-white tracking-wider uppercase">' +
+          (phase === 'preparing' ? 'Preparing...' : (phase === 'uploading' ? 'Uploading...' : 'Sending...')) +
+        '</span>';
+    }
+    if (statusEl) {
+      statusEl.textContent = '⏳';
+      statusEl.title = 'Sending...';
+      statusEl.className = 'text-[9px] text-black/60 font-bold ml-1 font-mono-tag';
+      statusEl.onclick = null;
+    }
+  } else if (phase === 'sent') {
+    if (overlay) {
+      overlay.classList.add('opacity-0', 'pointer-events-none');
+      setTimeout(function() { if (overlay) overlay.classList.add('hidden'); }, 220);
+      overlay.onclick = null;
+    }
+    if (statusEl) {
+      statusEl.dataset.chatReceipt = '1';
+      statusEl.dataset.chatRead = '0';
+      statusEl.textContent = '✓';
+      statusEl.title = 'Delivered';
+      statusEl.className = 'text-[9px] text-black/60 font-bold ml-1 font-mono-tag';
+      statusEl.onclick = null;
+    }
+  } else if (phase === 'failed') {
+    if (overlay) {
+      overlay.classList.remove('hidden', 'opacity-0', 'pointer-events-none');
+      overlay.classList.add('cursor-pointer');
+      overlay.innerHTML =
+        '<span class="w-7 h-7 rounded-full bg-red-600/90 text-white flex items-center justify-center text-sm font-bold shadow">!</span>' +
+        '<span data-photo-label="1" class="text-[10px] font-mono-tag text-white tracking-wider uppercase">Tap to retry</span>';
+      overlay.onclick = function(e) {
+        if (e && e.stopPropagation) e.stopPropagation();
+        if (randomId && typeof retryChatSend === 'function') retryChatSend(randomId);
+      };
+    }
+    if (statusEl) {
+      statusEl.textContent = '!';
+      statusEl.title = 'Failed — tap to retry';
+      statusEl.className = 'text-[9px] text-red-700 font-bold ml-1 font-mono-tag cursor-pointer';
+      statusEl.onclick = function(e) {
+        if (e && e.stopPropagation) e.stopPropagation();
+        if (randomId && typeof retryChatSend === 'function') retryChatSend(randomId);
+      };
+    }
+  }
+}
+
+async function deliverChatPhotoMessage(pending) {
+  if (!pending) return false;
+  var startEpoch = (typeof ChatPhotoCache !== 'undefined' && typeof ChatPhotoCache.getEpoch === 'function')
+    ? ChatPhotoCache.getEpoch()
+    : 0;
+  var startUid = (typeof getActiveUserId === 'function')
+    ? String(getActiveUserId() || '')
+    : String((state.currentUser && state.currentUser.id) || '');
+  function isSessionStale() {
+    var nowEpoch = (typeof ChatPhotoCache !== 'undefined' && typeof ChatPhotoCache.getEpoch === 'function')
+      ? ChatPhotoCache.getEpoch()
+      : 0;
+    var nowUid = (typeof getActiveUserId === 'function')
+      ? String(getActiveUserId() || '')
+      : String((state.currentUser && state.currentUser.id) || '');
+    return !state.currentUser || nowEpoch !== startEpoch || (startUid && nowUid !== startUid);
+  }
+  function isSameConv() {
+    return String(state.activeChatUser) === String(pending.receiverId);
+  }
+
+  if (isSessionStale()) {
+    _cleanupStalePhotoPending(pending);
+    return false;
+  }
+
+  pending.status = 'sending';
+  try {
+    // Restore preview URL if retrying after a conversation switch released it.
+    if (!pending.previewUrl && !pending.uploadedUrl && pending.file && isSameConv() &&
+        typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      pending.previewUrl = URL.createObjectURL(pending.file);
+      if (pending.bubble && typeof pending.bubble.querySelector === 'function') {
+        var restoredImg = pending.bubble.querySelector('img');
+        if (restoredImg) restoredImg.src = pending.previewUrl;
+      }
+    }
+
+    // 1. Compress + upload only if not already uploaded (keeps retries fast!).
+    var justSeeded = false;
+    if (!pending.uploadedUrl) {
+      setChatPhotoBubbleState(pending.bubble, 'preparing', pending.randomId);
+      if (!pending.uploadBlob) {
+        var prepared = await compressChatPhotoFile(pending.file, pending.uploadMime);
+        if (isSessionStale()) {
+          _cleanupStalePhotoPending(pending);
+          return false;
+        }
+        pending.uploadBlob = prepared.blob;
+        pending.uploadMime = prepared.mimeType || 'image/jpeg';
+      }
+      var dataUrl = await kandidBlobToDataUrl(pending.uploadBlob);
+      if (isSessionStale()) {
+        _cleanupStalePhotoPending(pending);
+        return false;
+      }
+      if (!dataUrl) {
+        throw new Error('Could not read photo');
+      }
+      setChatPhotoBubbleState(pending.bubble, 'uploading', pending.randomId);
+      var uploadRes = await apiRequest('/api/chat/attachments', {
+        method: 'POST',
+        _timeout: 30000,
+        body: JSON.stringify({
+          partner_id: pending.receiverId,
+          data: dataUrl,
+          mime_type: pending.uploadMime || 'image/jpeg'
+        })
+      });
+      if (isSessionStale()) {
+        _cleanupStalePhotoPending(pending);
+        return false;
+      }
+      if (!uploadRes || !uploadRes.success || !uploadRes.attachment || !uploadRes.attachment.url) {
+        throw new Error((uploadRes && uploadRes.error) ? uploadRes.error : 'Attachment upload failed');
+      }
+      pending.uploadedUrl = uploadRes.attachment.url;
+
+      // Seed ChatPhotoCache so canonical render shows instantly with zero re-download.
+      var seededUrl = (typeof ChatPhotoCache !== 'undefined' && typeof ChatPhotoCache.seed === 'function' && isSameConv())
+        ? ChatPhotoCache.seed(pending.uploadedUrl, pending.uploadBlob)
+        : null;
+      if (pending.bubble && seededUrl) {
+        _applySeededPhotoToBubble(pending.bubble, pending.uploadedUrl, seededUrl);
+        _releasePendingPhotoPreview(pending);
+      } else if (pending.bubble && isSameConv()) {
+        // seed() returned null: switch bubble to a recoverable private attachment
+        // placeholder before revoking previewUrl so it never sits blank.
+        _preparePhotoBubbleForHydration(pending.bubble, pending.uploadedUrl);
+        _releasePendingPhotoPreview(pending);
+        if (typeof hydrateChatPhotos === 'function') {
+          hydrateChatPhotos(document.getElementById('chatMessageHistoryV2'));
+        }
+      } else if (!isSameConv()) {
+        _releasePendingPhotoPreview(pending);
+      }
+      justSeeded = true;
+    }
+
+    // Retry after a chat switch / cache eviction: re-seed from uploadBlob or
+    // prepare for hydration so the bubble never references a revoked blob URL.
+    if (!justSeeded && isSameConv() && pending.uploadedUrl) {
+      _restorePendingPhotoBubbleSource(pending);
+    }
+
+    // 2. Send canonical message with idempotent random_id.
+    setChatPhotoBubbleState(pending.bubble, 'sending', pending.randomId);
+    var sendRes = await apiRequest('/api/chat/send', {
+      method: 'POST',
+      body: JSON.stringify({
+        receiverId: pending.receiverId,
+        receiver_id: pending.receiverId,
+        message_type: 'photo',
+        media_url: pending.uploadedUrl,
+        content: 'Sent a photo',
+        reply_to_id: pending.replyId,
+        random_id: pending.randomId
+      })
+    });
+    if (isSessionStale()) {
+      _cleanupStalePhotoPending(pending);
+      return false;
+    }
+    if (!sendRes || !sendRes.success) {
+      throw new Error((sendRes && sendRes.error) ? sendRes.error : 'Failed to send photo');
+    }
+
+    var canonical = sendRes.message || null;
+    if (pending.bubble && canonical && canonical.id) {
+      pending.bubble.dataset.msgId = canonical.id;
+    }
+    setChatPhotoBubbleState(pending.bubble, 'sent', pending.randomId);
+
+    var sameConversation = isSameConv();
+    if (sameConversation && canonical && canonical.id) {
+      if (!Array.isArray(canonical.reactions)) canonical.reactions = [];
+      if (typeof canonical.reply_to === 'undefined') canonical.reply_to = null;
+      if (typeof canonical.moment === 'undefined') canonical.moment = null;
+      var priorList = state.chatLoadedMessages || [];
+      var priorNewest = priorList.length ? priorList[priorList.length - 1] : null;
+      var list = priorList.slice();
+      var exists = list.some(function(m) { return String(m.id) === String(canonical.id); });
+      if (!exists) list.push(canonical);
+      state.chatLoadedMessages = list;
+      writeChatCache(pending.receiverId, list);
+
+      var activeContainer = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+        ? document.getElementById('chatMessageHistoryV2')
+        : null;
+      if (activeContainer && typeof renderChatMessages === 'function') {
+        var hasCanonicalInDom = typeof activeContainer.querySelector === 'function' &&
+          Boolean(activeContainer.querySelector('[data-msg-id="' + canonical.id + '"]'));
+        var hasPendingInDom = typeof activeContainer.querySelector === 'function' &&
+          Boolean(activeContainer.querySelector('[data-random-id="' + pending.randomId + '"]'));
+        if (!hasCanonicalInDom && !hasPendingInDom) {
+          if (state.activeScreen === 'chat-conversation') {
+            if (activeContainer.innerText &&
+                (activeContainer.innerText.includes('START OF THE CONVERSATION') ||
+                 activeContainer.innerText.includes('PRIVATE CONVERSATION'))) {
+              activeContainer.innerHTML = '';
+            }
+            var lastLabel = (priorNewest && typeof getChatDateGroupLabel === 'function' && typeof normalizeChatTimestamp === 'function')
+              ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
+              : null;
+            renderChatMessages(activeContainer, [canonical], { append: true, lastDateGroup: lastLabel });
+            if (activeContainer.dataset) {
+              if (typeof chatMessagesSignature === 'function') {
+                activeContainer.dataset.msgSig = chatMessagesSignature(list);
+              }
+              if (typeof chatReceiptSignature === 'function') {
+                activeContainer.dataset.receiptSig = chatReceiptSignature(list);
+              }
+            }
+          } else {
+            if (activeContainer.dataset) delete activeContainer.dataset.msgSig;
+            state._chatNeedsDomReconcileFor = String(pending.receiverId);
+          }
+        }
+      }
+    }
+
+    // Always revoke previewUrl on completion (including when seed() returned null
+    // or when the user navigated away), so no object URL ever leaks.
+    _releasePendingPhotoPreview(pending);
+    if (state.chatPendingSends && state.chatPendingSends[pending.randomId] === pending) {
+      delete state.chatPendingSends[pending.randomId];
+    }
+    pending.status = 'sent';
+    pending.file = null;
+    pending.uploadBlob = null;
+
+    if (typeof _syncSentChatMessageToInbox === 'function' && canonical) {
+      _syncSentChatMessageToInbox(pending.receiverId, canonical, sameConversation ? state.activeChatPartner : null);
+    }
+    if (sameConversation && state.activeScreen === 'chat-conversation') {
+      loadChatMessages(pending.receiverId, true);
+    }
+    checkChatUnreadBadge();
+    return true;
+  } catch (err) {
+    if (isSessionStale()) {
+      _cleanupStalePhotoPending(pending);
+      return false;
+    }
+    console.error('Chat photo send error:', err);
+    pending.status = 'failed';
+    state.chatPendingSends[pending.randomId] = pending;
+    setChatPhotoBubbleState(pending.bubble, 'failed', pending.randomId);
+    if (!isSameConv()) {
+      _releasePendingPhotoPreview(pending);
+    } else {
+      showToast((err && err.message) ? err.message : 'Error uploading photo — tap to retry');
+    }
+    return false;
+  }
+}
+
+async function deliverChatPhotoQueueFrom(pending) {
+  if (!pending) return;
+  var queue = Array.isArray(pending.queue) ? pending.queue : [pending];
+  var startIdx = queue.indexOf(pending);
+  if (startIdx < 0) startIdx = 0;
+  var startEpoch = (typeof ChatPhotoCache !== 'undefined' && typeof ChatPhotoCache.getEpoch === 'function')
+    ? ChatPhotoCache.getEpoch()
+    : 0;
+  for (var i = startIdx; i < queue.length; i++) {
+    var item = queue[i];
+    if (!item || item.status === 'sent') continue;
+    var ok = await deliverChatPhotoMessage(item);
+    var nowEpoch = (typeof ChatPhotoCache !== 'undefined' && typeof ChatPhotoCache.getEpoch === 'function')
+      ? ChatPhotoCache.getEpoch()
+      : 0;
+    if (!state.currentUser || nowEpoch !== startEpoch) {
+      for (var k = i; k < queue.length; k++) {
+        _cleanupStalePhotoPending(queue[k]);
+      }
+      return;
+    }
+    if (!ok) {
+      // Stop immediately on the first failure so selection order is preserved.
+      // Remaining items stay queued for retry in their original order.
+      for (var r = i + 1; r < queue.length; r++) {
+        if (queue[r] && queue[r].status !== 'sent') {
+          queue[r].status = 'queued';
+          setChatPhotoBubbleState(queue[r].bubble, 'queued', queue[r].randomId);
+        }
+      }
+      return;
+    }
+  }
+  queue.forEach(function(it) { if (it) it.queue = null; });
+}
+
 async function handleChatPhotoSelected(event) {
-  var file = event.target.files && event.target.files[0];
-  if (!file) return;
+  var fileList = event.target.files ? Array.prototype.slice.call(event.target.files) : [];
   event.target.value = '';
+  if (!fileList.length) return;
 
   if (!state.activeChatUser) {
     showToast('Select a conversation first');
     return;
   }
 
-  if (file.size > 10 * 1024 * 1024) {
-    showToast('Photo must be smaller than 10MB');
-    return;
+  var receiverId = state.activeChatUser;
+  var replyId = state.activeChatReplyTo ? state.activeChatReplyTo.id : null;
+  var validItems = [];
+  fileList.forEach(function(file) {
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      showToast('Photo must be smaller than 10MB');
+      return;
+    }
+    var mimeCheck = _resolveSupportedChatImageMime(file);
+    if (!mimeCheck.ok) {
+      showToast(mimeCheck.error);
+      return;
+    }
+    validItems.push({ file: file, mimeType: mimeCheck.mimeType });
+  });
+  if (!validItems.length) return;
+
+  clearChatReplyTo();
+  var container = document.getElementById('chatMessageHistoryV2');
+  if (container && (container.innerText.includes('START OF THE CONVERSATION') || container.innerText.includes('PRIVATE CONVERSATION'))) {
+    container.innerHTML = '';
   }
 
-  showToast('Uploading attachment...');
-  var reader = new FileReader();
-  reader.onload = async function(e) {
-    var base64Data = e.target.result;
-    try {
-      var uploadRes = await apiRequest('/api/chat/attachments', {
-        method: 'POST',
-        _timeout: 20000,
-        body: JSON.stringify({
-          partner_id: state.activeChatUser,
-          data: base64Data,
-          mime_type: file.type || 'image/jpeg'
-        })
-      });
-
-      if (!uploadRes || !uploadRes.success || !uploadRes.attachment) {
-        showToast(uploadRes ? uploadRes.error : 'Attachment upload failed');
-        return;
-      }
-
-      var replyId = state.activeChatReplyTo ? state.activeChatReplyTo.id : null;
-      clearChatReplyTo();
-
-      var sendRes = await apiRequest('/api/chat/send', {
-        method: 'POST',
-        body: JSON.stringify({
-          receiverId: state.activeChatUser,
-          message_type: 'photo',
-          media_url: uploadRes.attachment.url,
-          content: 'Sent a photo',
-          reply_to_id: replyId
-        })
-      });
-
-      if (sendRes && sendRes.success) {
-        if (typeof _syncSentChatMessageToInbox === 'function' && sendRes.message) {
-          _syncSentChatMessageToInbox(state.activeChatUser, sendRes.message, state.activeChatPartner);
+  // Paint ALL preview bubbles immediately in selection order, then send
+  // sequentially and stop on first failure so order stays exact on retry.
+  var queue = [];
+  validItems.forEach(function(item, idx) {
+    var randomId = createChatRandomId();
+    var previewUrl = (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function')
+      ? URL.createObjectURL(item.file)
+      : '';
+    var bubble = container ? createOptimisticChatPhotoBubble(previewUrl, randomId) : null;
+    if (container && bubble) {
+      container.appendChild(bubble);
+      setTimeout(function() {
+        if (bubble) {
+          bubble.classList.remove('translate-y-4', 'opacity-0');
+          bubble.classList.add('translate-y-0', 'opacity-100');
+          container.scrollTop = container.scrollHeight;
         }
-        showToast('Photo sent 🔒');
-        await loadChatMessages(state.activeChatUser, false);
-      } else {
-        showToast('Failed to send photo');
-      }
-    } catch (err) {
-      console.error('Chat photo upload error:', err);
-      showToast('Error uploading photo');
+      }, 10);
     }
-  };
-  reader.readAsDataURL(file);
+    var pending = {
+      type: 'photo',
+      randomId: randomId,
+      receiverId: receiverId,
+      replyId: idx === 0 ? replyId : null,
+      file: item.file,
+      uploadBlob: null,
+      uploadMime: item.mimeType || 'image/jpeg',
+      uploadedUrl: null,
+      previewUrl: previewUrl,
+      bubble: bubble,
+      queue: queue,
+      status: 'queued'
+    };
+    state.chatPendingSends[randomId] = pending;
+    queue.push(pending);
+  });
+
+  if (typeof playTactileFeedback === 'function') {
+    playTactileFeedback('shutter');
+  }
+
+  await deliverChatPhotoQueueFrom(queue[0]);
 }
 window.handleChatPhotoSelected = handleChatPhotoSelected;
 
@@ -20559,7 +21307,13 @@ async function loadChatMessages(userId, isSilent = false) {
       var oldestStore = state.chatOlderMessages.length ? state.chatOlderMessages : state.chatLoadedMessages;
       state.chatOldestId = oldestStore.length ? oldestStore[0].id : state.chatOldestId;
 
-      if (added.length) {
+      var needsDomReconcile = Boolean(
+        state.activeScreen === 'chat-conversation' &&
+        state._chatNeedsDomReconcileFor &&
+        String(state._chatNeedsDomReconcileFor) === String(userId)
+      );
+
+      if (added.length && !needsDomReconcile) {
         var lastLabel = priorNewest
           ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
           : null;
@@ -20570,13 +21324,16 @@ async function loadChatMessages(userId, isSilent = false) {
       var deltaReceiptSig = chatReceiptSignature(state.chatLoadedMessages);
       var structural = removedCount > 0 || tombstoneCount > 0 || tombPatchFailed;
 
-      if (!added.length && !structural && container.dataset.msgSig === deltaSig) {
+      if (!added.length && !structural && !needsDomReconcile && container.dataset.msgSig === deltaSig) {
         // Receipt-only change: patch seen state in place, never repaint.
         if (container.dataset.receiptSig !== deltaReceiptSig) {
           updateChatReceiptStates(container, state.chatLoadedMessages);
           container.dataset.receiptSig = deltaReceiptSig;
         }
         restorePendingChatBubbles(container);
+        if (state.activeScreen === 'chat-conversation' && String(state.activeChatUser) === String(userId) && typeof hydrateChatPhotos === 'function') {
+          hydrateChatPhotos(container);
+        }
         markActiveChatRead(userId, state.chatLoadedMessages);
         return;
       }
@@ -20585,10 +21342,16 @@ async function loadChatMessages(userId, isSilent = false) {
       if ((removedCount > 0 || tombstoneCount > 0) && typeof pruneEmptyChatDateDividers === 'function') {
         pruneEmptyChatDateDividers(container);
       }
-      if (tombPatchFailed && !added.length) {
+      if (needsDomReconcile) {
+        state._chatNeedsDomReconcileFor = null;
+        renderChatMessages(container, state.chatOlderMessages.concat(state.chatLoadedMessages));
+      } else if (tombPatchFailed && !added.length) {
         renderChatMessages(container, state.chatOlderMessages.concat(state.chatLoadedMessages));
       }
       restorePendingChatBubbles(container);
+      if (state.activeScreen === 'chat-conversation' && String(state.activeChatUser) === String(userId) && typeof hydrateChatPhotos === 'function') {
+        hydrateChatPhotos(container);
+      }
       if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
 
       applyChatScrollTarget();
@@ -20645,16 +21408,35 @@ async function loadChatMessages(userId, isSilent = false) {
       state.chatHasMoreKnown = true;
 
       if (fpAdded.length) {
-        var fpLabel = priorNewest
-          ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
-          : null;
-        renderChatMessages(container, sortChatMessages(fpAdded), { append: true, lastDateGroup: fpLabel });
+        var sortedFpAdded = sortChatMessages(fpAdded);
+        var fpNeedsFullRepaint = false;
+        if (priorNewest) {
+          var fpOrderCheck = sortChatMessages([sortedFpAdded[0], priorNewest]);
+          if (String(fpOrderCheck[0].id) === String(sortedFpAdded[0].id) &&
+              String(sortedFpAdded[0].id) !== String(priorNewest.id)) {
+            fpNeedsFullRepaint = true;
+          }
+        }
+        if (fpNeedsFullRepaint) {
+          if (state._chatNeedsDomReconcileFor && String(state._chatNeedsDomReconcileFor) === String(userId)) {
+            state._chatNeedsDomReconcileFor = null;
+          }
+          renderChatMessages(container, state.chatOlderMessages.concat(state.chatLoadedMessages));
+        } else {
+          var fpLabel = priorNewest
+            ? getChatDateGroupLabel(normalizeChatTimestamp(priorNewest.created_at))
+            : null;
+          renderChatMessages(container, sortedFpAdded, { append: true, lastDateGroup: fpLabel });
+        }
       }
       // Receipts for the page arrive with the page: patch them in place.
       updateChatReceiptStates(container, data.messages);
       container.dataset.msgSig = chatMessagesSignature(state.chatLoadedMessages);
       container.dataset.receiptSig = chatReceiptSignature(state.chatLoadedMessages);
       restorePendingChatBubbles(container);
+      if (state.activeScreen === 'chat-conversation' && String(state.activeChatUser) === String(userId) && typeof hydrateChatPhotos === 'function') {
+        hydrateChatPhotos(container);
+      }
       if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
       applyChatScrollTarget();
       if (!fpHadMore && state.chatHasMore && container.scrollTop <= 40 && typeof loadOlderChatMessages === 'function') {
@@ -20680,6 +21462,9 @@ async function loadChatMessages(userId, isSilent = false) {
           container.dataset.receiptSig = receiptSignature;
         }
         restorePendingChatBubbles(container);
+        if (state.activeScreen === 'chat-conversation' && String(state.activeChatUser) === String(userId) && typeof hydrateChatPhotos === 'function') {
+          hydrateChatPhotos(container);
+        }
         markActiveChatRead(userId, data.messages);
         return;
     }
@@ -20751,6 +21536,9 @@ async function loadChatMessages(userId, isSilent = false) {
       renderChatMessages(container, allMessages);
     }
     restorePendingChatBubbles(container);
+    if (state.activeScreen === 'chat-conversation' && String(state.activeChatUser) === String(userId) && typeof hydrateChatPhotos === 'function') {
+      hydrateChatPhotos(container);
+    }
     if (typeof _syncChatOlderControl === 'function') _syncChatOlderControl(container);
 
     applyChatScrollTarget();
@@ -20939,7 +21727,7 @@ function renderChatMessages(container, messages) {
           var initialBg = cachedBlobUrl ? '' : 'bg-zinc-800/80 min-h-[120px] flex items-center justify-center';
           photoHtml =
             '<div class="rounded-xl overflow-hidden border ' + (isMe ? 'border-amber-600/30' : 'border-zinc-800') + ' my-1 max-w-[240px] relative ' + initialBg + '">' +
-              '<img ' + initialSrc + ' class="w-full h-auto max-h-60 object-cover rounded-lg cursor-pointer chat-attachment-img ' + (cachedBlobUrl ? '' : 'hidden') + '" alt="Photo attachment" data-media-url="' + escapeHtml(rawUrl) + '" onclick="openChatPhotoViewer(this.dataset.mediaUrl, this)">' +
+              '<img ' + initialSrc + ' class="w-full h-auto max-h-60 object-cover rounded-lg cursor-pointer chat-attachment-img ' + (cachedBlobUrl ? 'is-loaded' : 'hidden') + '" alt="Photo attachment" data-media-url="' + escapeHtml(rawUrl) + '" onclick="openChatPhotoViewer(this.dataset.mediaUrl, this)">' +
               '<div class="chat-photo-loading text-[10px] text-zinc-500 font-mono-tag ' + (cachedBlobUrl ? 'hidden' : 'flex items-center gap-1.5 p-4') + '">' +
                 '<span class="w-3.5 h-3.5 border-2 border-amber-500/30 border-t-amber-500 rounded-full animate-spin"></span>' +
                 '<span>Loading photo...</span>' +
@@ -21709,6 +22497,10 @@ function retryChatSend(randomId) {
   var container = document.getElementById('chatMessageHistoryV2');
   if (container && !container.querySelector('[data-random-id="' + randomId + '"]') && pending.bubble) {
     container.appendChild(pending.bubble);
+  }
+  if (pending.type === 'photo') {
+    deliverChatPhotoQueueFrom(pending);
+    return;
   }
   deliverChatMessage(pending);
 }
