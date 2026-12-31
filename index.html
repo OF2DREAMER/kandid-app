@@ -2081,6 +2081,44 @@ html.kandid-auth-checking #appContainer {
                   </div>
               </div>
 
+              <!-- § 1b. NOTIFICATIONS (Web Push opt-in & preferences) -->
+              <div class="space-y-1.5" id="settingsNotificationsSection">
+                  <div class="px-2 flex items-center justify-between">
+                      <span class="text-[10px] text-zinc-500 font-mono-tag tracking-widest uppercase font-bold">NOTIFICATIONS</span>
+                      <span id="settingsPushStatusBadge" class="text-[9px] text-zinc-400 font-mono-tag font-bold bg-zinc-800/80 px-1.5 py-0.5 rounded border border-zinc-700/80 shrink-0 whitespace-nowrap">DISABLED</span>
+                  </div>
+                  <div class="bg-zinc-950/90 border border-zinc-800/80 rounded-2xl overflow-hidden divide-y divide-zinc-900 shadow-xl">
+                      <div class="p-3.5 flex items-center justify-between gap-3">
+                          <div class="min-w-0">
+                              <h3 class="text-xs font-bold text-white tracking-wide">Push Notifications</h3>
+                              <p id="settingsPushHint" class="text-[10px] text-zinc-500 mt-0.5">Optional browser alerts. We never prompt automatically.</p>
+                          </div>
+                          <button type="button" id="settingsPushEnableBtn" onclick="handlePushPermissionAction()" class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-[10px] font-bold font-mono-tag uppercase tracking-wide shrink-0 cursor-pointer transition disabled:opacity-50">Enable</button>
+                      </div>
+                      <label class="p-3.5 flex items-center justify-between gap-3 cursor-pointer">
+                          <div class="min-w-0">
+                              <span class="block text-xs font-bold text-white tracking-wide">Direct Messages</span>
+                              <span class="block text-[10px] text-zinc-500">Alerts without showing private message text</span>
+                          </div>
+                          <input type="checkbox" id="settingsPushDmToggle" onchange="togglePushPreference('dm_enabled', this.checked)" class="w-4 h-4 accent-amber-500 shrink-0 cursor-pointer">
+                      </label>
+                      <label class="p-3.5 flex items-center justify-between gap-3 cursor-pointer">
+                          <div class="min-w-0">
+                              <span class="block text-xs font-bold text-white tracking-wide">Moment Reactions</span>
+                              <span class="block text-[10px] text-zinc-500">When someone reacts to your moment</span>
+                          </div>
+                          <input type="checkbox" id="settingsPushReactionToggle" onchange="togglePushPreference('reaction_enabled', this.checked)" class="w-4 h-4 accent-amber-500 shrink-0 cursor-pointer">
+                      </label>
+                      <label class="p-3.5 flex items-center justify-between gap-3 cursor-pointer">
+                          <div class="min-w-0">
+                              <span class="block text-xs font-bold text-white tracking-wide">Daily Moment Reminder</span>
+                              <span class="block text-[10px] text-zinc-500">Optional preference (delivery launches in a future update)</span>
+                          </div>
+                          <input type="checkbox" id="settingsPushDailyToggle" onchange="togglePushPreference('daily_reminder_enabled', this.checked)" class="w-4 h-4 accent-amber-500 shrink-0 cursor-pointer">
+                      </label>
+                  </div>
+              </div>
+
               <!-- § 2. PRIVACY & DATA -->
               <div class="space-y-1.5">
                   <div class="px-2">
@@ -2213,7 +2251,7 @@ html.kandid-auth-checking #appContainer {
                       <span class="text-[10px] text-zinc-500 font-mono-tag tracking-widest uppercase font-bold">ACCOUNT ACTIONS</span>
                   </div>
                   <div class="bg-zinc-950/90 border border-zinc-800/80 rounded-2xl overflow-hidden divide-y divide-zinc-900 shadow-xl">
-                      <div class="p-3.5 flex justify-between items-center hover:bg-zinc-900/50 transition-colors cursor-pointer active:scale-[0.99]" onclick="logoutUser()">
+                      <div class="p-3.5 flex justify-between items-center hover:bg-zinc-900/50 transition-colors cursor-pointer active:scale-[0.99]" onclick="handleSettingsLogout()">
                           <div class="flex items-center space-x-3.5 min-w-0">
                               <div class="w-8 h-8 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 flex items-center justify-center shrink-0">
                                   <svg aria-hidden="true" focusable="false" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"></path></svg>

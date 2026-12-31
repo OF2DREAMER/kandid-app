@@ -15754,13 +15754,15 @@ document.addEventListener('DOMContentLoaded', async function() {
       }
   }, 3000);
 
-  // 6. Register Service Worker
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.getRegistrations().then(function(registrations) {
-      for(let registration of registrations) {
-        registration.unregister();
-      }
-    }).catch(function() {});
+  // 6. Register Service Worker (safe network-first SW required for Web Push)
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof navigator.serviceWorker.register === 'function') {
+    try {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).then(function(registration) {
+        if (registration && typeof registration.update === 'function') {
+          registration.update().catch(function() {});
+        }
+      }).catch(function() {});
+    } catch (e) {}
   }
 
   // 7. New User Daily Mission Trigger (Only for genuine new users on Feed)
@@ -18230,8 +18232,403 @@ async function loadSettingsScreen() {
   if (subtextEl) {
     subtextEl.textContent = retentionVal ? '30-day recovery window for deleted messages' : '0-day recovery (messages permanently deleted immediately)';
   }
+  if (typeof loadPushSettingsUI === 'function') {
+    loadPushSettingsUI();
+  }
 }
 window.loadSettingsScreen = loadSettingsScreen;
+
+// =====================================================================
+// WEB PUSH (VAPID) PHASE 1 — EXPLICIT OPT-IN & PREFERENCES
+// Never requests Notification permission automatically on page load.
+// =====================================================================
+function _isIosNonStandalonePush() {
+  try {
+    var ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+    var isIos = /iPad|iPhone|iPod/.test(ua) ||
+      (ua.indexOf('Mac') !== -1 && typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1);
+    if (!isIos) return false;
+    var standalone = (typeof window !== 'undefined' && window.navigator && window.navigator.standalone === true) ||
+      (typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches);
+    return !standalone;
+  } catch (e) {
+    return false;
+  }
+}
+
+function _isWebPushSupported() {
+  return Boolean(
+    typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    'serviceWorker' in navigator &&
+    'PushManager' in window &&
+    'Notification' in window
+  );
+}
+
+function _urlBase64ToUint8Array(base64String) {
+  var s = String(base64String || '').trim();
+  var padding = '='.repeat((4 - s.length % 4) % 4);
+  var base64 = (s + padding).replace(/-/g, '+').replace(/_/g, '/');
+  var rawData = atob(base64);
+  var outputArray = new Uint8Array(rawData.length);
+  for (var i = 0; i < rawData.length; i++) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+function _setPushStatusUI(label, tone, hint, btnText, btnDisabled) {
+  var badge = document.getElementById('settingsPushStatusBadge');
+  var hintEl = document.getElementById('settingsPushHint');
+  var btn = document.getElementById('settingsPushEnableBtn');
+  if (badge) {
+    badge.textContent = label;
+    if (tone === 'enabled') {
+      badge.className = 'text-[9px] text-emerald-400 font-mono-tag font-bold bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/30 shrink-0 whitespace-nowrap';
+    } else if (tone === 'warn') {
+      badge.className = 'text-[9px] text-amber-400 font-mono-tag font-bold bg-amber-500/10 px-1.5 py-0.5 rounded border border-amber-500/30 shrink-0 whitespace-nowrap';
+    } else {
+      badge.className = 'text-[9px] text-zinc-400 font-mono-tag font-bold bg-zinc-800/80 px-1.5 py-0.5 rounded border border-zinc-700/80 shrink-0 whitespace-nowrap';
+    }
+  }
+  if (hintEl && hint) hintEl.textContent = hint;
+  if (btn) {
+    btn.textContent = btnText;
+    btn.disabled = Boolean(btnDisabled);
+    if (tone === 'enabled') {
+      btn.className = 'px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-300 text-[10px] font-bold font-mono-tag uppercase tracking-wide shrink-0 cursor-pointer transition disabled:opacity-50';
+    } else {
+      btn.className = 'px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-[10px] font-bold font-mono-tag uppercase tracking-wide shrink-0 cursor-pointer transition disabled:opacity-50';
+    }
+  }
+}
+
+var _pushPrefSeqByKey = {};
+
+function _pushBytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+async function loadPushSettingsUI() {
+  var dmEl = document.getElementById('settingsPushDmToggle');
+  var rxEl = document.getElementById('settingsPushReactionToggle');
+  var dayEl = document.getElementById('settingsPushDailyToggle');
+  var reqEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+  var reqToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
+  function _isCurrent() {
+    return (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === reqEpoch) &&
+      (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === reqToken);
+  }
+
+  var prefSeqSnapshot = {
+    dm_enabled: _pushPrefSeqByKey.dm_enabled || 0,
+    reaction_enabled: _pushPrefSeqByKey.reaction_enabled || 0,
+    daily_reminder_enabled: _pushPrefSeqByKey.daily_reminder_enabled || 0
+  };
+  var res = null;
+  try {
+    res = await apiRequest('/api/push/preferences');
+  } catch (e) {
+    res = null;
+  }
+  if (!_isCurrent()) return;
+  if (res && res.success && res.preferences) {
+    var nextPrefs = Object.assign({}, res.preferences);
+    if (state._pushPrefs) {
+      if ((_pushPrefSeqByKey.dm_enabled || 0) !== prefSeqSnapshot.dm_enabled) nextPrefs.dm_enabled = state._pushPrefs.dm_enabled;
+      if ((_pushPrefSeqByKey.reaction_enabled || 0) !== prefSeqSnapshot.reaction_enabled) nextPrefs.reaction_enabled = state._pushPrefs.reaction_enabled;
+      if ((_pushPrefSeqByKey.daily_reminder_enabled || 0) !== prefSeqSnapshot.daily_reminder_enabled) nextPrefs.daily_reminder_enabled = state._pushPrefs.daily_reminder_enabled;
+    }
+    state._pushPrefs = nextPrefs;
+    state._pushServerEnabled = Boolean(res.enabled);
+    if (dmEl && (_pushPrefSeqByKey.dm_enabled || 0) === prefSeqSnapshot.dm_enabled) dmEl.checked = Boolean(res.preferences.dm_enabled);
+    if (rxEl && (_pushPrefSeqByKey.reaction_enabled || 0) === prefSeqSnapshot.reaction_enabled) rxEl.checked = Boolean(res.preferences.reaction_enabled);
+    if (dayEl && (_pushPrefSeqByKey.daily_reminder_enabled || 0) === prefSeqSnapshot.daily_reminder_enabled) dayEl.checked = Boolean(res.preferences.daily_reminder_enabled);
+  }
+
+  state._pushSubscribedOnDevice = false;
+  state._pushActionMode = 'none';
+  if (_isIosNonStandalonePush()) {
+    _setPushStatusUI('IOS INSTALL', 'warn', 'On iPhone/iPad, tap Share → Add to Home Screen to enable push notifications.', 'Add App', true);
+    return;
+  }
+  if (!_isWebPushSupported()) {
+    _setPushStatusUI('UNSUPPORTED', 'idle', 'This browser does not support Web Push notifications.', 'Unavailable', true);
+    return;
+  }
+  if (!res || !res.success) {
+    state._pushActionMode = 'retry';
+    _setPushStatusUI('UNAVAILABLE', 'idle', 'Could not load push status from server. Tap Retry to check again.', 'Retry', false);
+    return;
+  }
+  if (!res.enabled) {
+    _setPushStatusUI('COMING SOON', 'idle', 'Push delivery is currently disabled on the server. Preferences are still saved.', 'Disabled', true);
+    return;
+  }
+  var perm = Notification.permission;
+  if (perm === 'denied') {
+    _setPushStatusUI('BLOCKED', 'warn', 'Blocked in browser settings. Enable notifications for kindid.in in your browser.', 'Blocked', true);
+    return;
+  }
+  var activeForThisSession = Boolean(res.activeForCurrentSession);
+  try {
+    var reg = await navigator.serviceWorker.getRegistration('/');
+    if (!_isCurrent()) return;
+    var sub = (reg && reg.pushManager) ? await reg.pushManager.getSubscription() : null;
+    if (!_isCurrent()) return;
+    if (perm === 'granted' && sub && activeForThisSession) {
+      state._pushSubscribedOnDevice = true;
+      state._pushActionMode = 'disable';
+      _setPushStatusUI('ENABLED', 'enabled', 'This device is subscribed for push alerts.', 'Disable', false);
+      return;
+    }
+    if (perm === 'granted' && sub && !activeForThisSession) {
+      state._pushActionMode = 'enable';
+      _setPushStatusUI('DISABLED', 'idle', 'Notifications are not active for this session on this device.', 'Enable', false);
+      return;
+    }
+  } catch (e) {}
+  if (!_isCurrent()) return;
+  state._pushActionMode = 'enable';
+  _setPushStatusUI('DISABLED', 'idle', 'Optional browser alerts. We never prompt automatically.', 'Enable', false);
+}
+window.loadPushSettingsUI = loadPushSettingsUI;
+
+async function handlePushPermissionAction() {
+  var actionMode = state._pushActionMode || 'none';
+  if (actionMode === 'retry') {
+    var retryBtn = document.getElementById('settingsPushEnableBtn');
+    if (retryBtn) retryBtn.disabled = true;
+    await loadPushSettingsUI();
+    return;
+  }
+  if (actionMode !== 'enable' && actionMode !== 'disable') {
+    return;
+  }
+  if (_isIosNonStandalonePush()) {
+    showToast('Tap Share → Add to Home Screen first on iPhone/iPad.');
+    return;
+  }
+  if (!_isWebPushSupported()) {
+    showToast('Web Push is not supported in this browser.');
+    return;
+  }
+  var reqEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+  var reqToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
+  function _isCurrent() {
+    return (typeof _getFeedSessionEpoch !== 'function' || _getFeedSessionEpoch() === reqEpoch) &&
+      (typeof _getActiveAuthTokenValue !== 'function' || _getActiveAuthTokenValue() === reqToken);
+  }
+  var btn = document.getElementById('settingsPushEnableBtn');
+  if (btn) btn.disabled = true;
+  var createdNewSub = null;
+  try {
+    var reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    if (!_isCurrent()) return;
+    var existingSub = (reg && reg.pushManager) ? await reg.pushManager.getSubscription() : null;
+    if (!_isCurrent()) return;
+
+    if (actionMode === 'disable') {
+      if (!state._pushSubscribedOnDevice || !existingSub) {
+        await loadPushSettingsUI();
+        return;
+      }
+      var endpointToRemove = existingSub.endpoint;
+      var unsubRes = null;
+      try {
+        unsubRes = await apiRequest('/api/push/unsubscribe', {
+          method: 'POST',
+          body: JSON.stringify({ endpoint: endpointToRemove })
+        });
+      } catch (e) {
+        unsubRes = null;
+      }
+      if (!_isCurrent()) return;
+      if (!unsubRes || !unsubRes.success) {
+        showToast((unsubRes && unsubRes.error) ? unsubRes.error : 'Could not disable push on server. Please try again.');
+        await loadPushSettingsUI();
+        return;
+      }
+      try { await existingSub.unsubscribe(); } catch (e) {}
+      if (!_isCurrent()) return;
+      state._pushSubscribedOnDevice = false;
+      state._pushActionMode = 'enable';
+      showToast('Push disabled on this device');
+      await loadPushSettingsUI();
+      return;
+    }
+
+    var keyRes = await apiRequest('/api/push/vapid-public-key');
+    if (!_isCurrent()) return;
+    if (!keyRes || !keyRes.success || !keyRes.enabled || !keyRes.publicKey) {
+      showToast('Push notifications are currently disabled on server.');
+      await loadPushSettingsUI();
+      return;
+    }
+
+    var permission = Notification.permission;
+    if (permission === 'default') {
+      permission = await Notification.requestPermission();
+      if (!_isCurrent()) return;
+    }
+    if (permission !== 'granted') {
+      showToast('Notification permission was not granted.');
+      await loadPushSettingsUI();
+      return;
+    }
+
+    var expectedKeyBytes = _urlBase64ToUint8Array(keyRes.publicKey);
+    var sub = existingSub;
+    if (sub && sub.options && sub.options.applicationServerKey) {
+      var curKeyBytes = new Uint8Array(sub.options.applicationServerKey);
+      if (!_pushBytesEqual(curKeyBytes, expectedKeyBytes)) {
+        try { await sub.unsubscribe(); } catch (e) {}
+        if (!_isCurrent()) return;
+        sub = null;
+      }
+    }
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: expectedKeyBytes
+      });
+      createdNewSub = sub;
+      if (!_isCurrent()) {
+        try { await createdNewSub.unsubscribe(); } catch (e) {}
+        return;
+      }
+    }
+    var subJson = (sub && typeof sub.toJSON === 'function') ? sub.toJSON() : null;
+    if (!subJson || !subJson.endpoint || !subJson.keys) {
+      if (createdNewSub) { try { await createdNewSub.unsubscribe(); } catch (e) {} }
+      showToast('Could not read push subscription from browser.');
+      await loadPushSettingsUI();
+      return;
+    }
+    var subRes = await apiRequest('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint: subJson.endpoint, keys: subJson.keys })
+    });
+    if (!_isCurrent()) {
+      if (createdNewSub) { try { await createdNewSub.unsubscribe(); } catch (e) {} }
+      return;
+    }
+    if (!subRes || !subRes.success) {
+      if (createdNewSub) { try { await createdNewSub.unsubscribe(); } catch (e) {} }
+      showToast((subRes && subRes.error) ? subRes.error : 'Could not enable push on this device.');
+      await loadPushSettingsUI();
+      return;
+    }
+    state._pushSubscribedOnDevice = true;
+    state._pushActionMode = 'disable';
+    try {
+      var tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz && (!state._pushPrefs || !state._pushPrefs.timezone || state._pushPrefs.timezone === 'UTC')) {
+        await apiRequest('/api/push/preferences', {
+          method: 'POST',
+          body: JSON.stringify({ timezone: tz })
+        });
+      }
+    } catch (e) {}
+    if (!_isCurrent()) return;
+    showToast('Push notifications enabled');
+    await loadPushSettingsUI();
+  } catch (e) {
+    if (createdNewSub) { try { await createdNewSub.unsubscribe(); } catch (e2) {} }
+    if (_isCurrent()) {
+      showToast('Could not update push notifications');
+      await loadPushSettingsUI();
+    }
+  } finally {
+    if (_isCurrent() && btn && state._pushActionMode === 'enable') {
+      btn.disabled = false;
+    }
+  }
+}
+window.handlePushPermissionAction = handlePushPermissionAction;
+
+async function togglePushPreference(key, enabled) {
+  if (key !== 'dm_enabled' && key !== 'reaction_enabled' && key !== 'daily_reminder_enabled') return;
+  var reqEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+  var reqToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
+  var prefSeq = (_pushPrefSeqByKey[key] || 0) + 1;
+  _pushPrefSeqByKey[key] = prefSeq;
+  var payload = {};
+  payload[key] = Boolean(enabled);
+  var res = null;
+  try {
+    res = await apiRequest('/api/push/preferences', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  } catch (e) {
+    res = null;
+  }
+  if (
+    (typeof _getFeedSessionEpoch === 'function' && _getFeedSessionEpoch() !== reqEpoch) ||
+    (typeof _getActiveAuthTokenValue === 'function' && _getActiveAuthTokenValue() !== reqToken) ||
+    _pushPrefSeqByKey[key] !== prefSeq
+  ) {
+    return;
+  }
+  if (!res || !res.success || !res.preferences) {
+    showToast((res && res.error) ? res.error : 'Could not save notification preference');
+    var revertEl = document.getElementById(
+      key === 'dm_enabled' ? 'settingsPushDmToggle' : (key === 'reaction_enabled' ? 'settingsPushReactionToggle' : 'settingsPushDailyToggle')
+    );
+    if (revertEl) revertEl.checked = !enabled;
+    return;
+  }
+  if (state._pushPrefs) {
+    state._pushPrefs[key] = Boolean(res.preferences[key]);
+  } else {
+    state._pushPrefs = Object.assign({}, res.preferences);
+  }
+  showToast('Notification preference saved');
+}
+window.togglePushPreference = togglePushPreference;
+
+async function handleSettingsLogout() {
+  try {
+    if (typeof cleanupCurrentDevicePushOnLogout === 'function') {
+      await cleanupCurrentDevicePushOnLogout();
+    }
+  } catch (e) {}
+  try {
+    await Promise.race([
+      apiRequest('/api/auth/logout', { method: 'POST' }),
+      new Promise(function(resolve) { setTimeout(resolve, 1500); })
+    ]);
+  } catch (e) {}
+  logoutUser();
+}
+window.handleSettingsLogout = handleSettingsLogout;
+
+async function cleanupCurrentDevicePushOnLogout() {
+  try {
+    if (!_isWebPushSupported()) return;
+    var reg = await navigator.serviceWorker.getRegistration('/');
+    var sub = (reg && reg.pushManager) ? await reg.pushManager.getSubscription() : null;
+    if (!sub || !sub.endpoint) return;
+    var endpoint = sub.endpoint;
+    try {
+      await Promise.race([
+        apiRequest('/api/push/unsubscribe', {
+          method: 'POST',
+          body: JSON.stringify({ endpoint: endpoint })
+        }),
+        new Promise(function(resolve) { setTimeout(resolve, 1500); })
+      ]);
+    } catch (e) {}
+    try { await sub.unsubscribe(); } catch (e) {}
+  } catch (e) {}
+}
+window.cleanupCurrentDevicePushOnLogout = cleanupCurrentDevicePushOnLogout;
 
 async function downloadUserData() {
   showToast('Preparing your JSON archive...');
@@ -18417,6 +18814,26 @@ function logoutUser() {
       sessionStorage.removeItem('kandid_pending_moment_id');
     }
   } catch (e) {}
+  state._pushPrefs = null;
+  state._pushServerEnabled = false;
+  state._pushSubscribedOnDevice = false;
+  state._pushActionMode = 'none';
+  if (typeof _pushPrefSeqByKey !== 'undefined') _pushPrefSeqByKey = {};
+  ['settingsPushDmToggle', 'settingsPushReactionToggle', 'settingsPushDailyToggle'].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.checked = false;
+  });
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && typeof navigator.serviceWorker.getRegistration === 'function') {
+    try {
+      navigator.serviceWorker.getRegistration('/').then(function(reg) {
+        if (reg && reg.pushManager && typeof reg.pushManager.getSubscription === 'function') {
+          reg.pushManager.getSubscription().then(function(sub) {
+            if (sub && typeof sub.unsubscribe === 'function') sub.unsubscribe().catch(function() {});
+          }).catch(function() {});
+        }
+      }).catch(function() {});
+    } catch (e) {}
+  }
   state._savedMomentIds = {};
   state._savedMomentsLoaded = false;
   state._savedMomentsCache = [];
@@ -20920,6 +21337,11 @@ window.executeChatPrivacyReport = executeChatPrivacyReport;
 async function executeChatPrivacySignout() {
   var btn = document.getElementById('chatPrivacyConfirmSignoutBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'SIGNING OUT...'; }
+  try {
+    if (typeof cleanupCurrentDevicePushOnLogout === 'function') {
+      await cleanupCurrentDevicePushOnLogout();
+    }
+  } catch (e) {}
   try {
     await apiRequest('/api/auth/logout', { method: 'POST' });
   } catch (e) {}
