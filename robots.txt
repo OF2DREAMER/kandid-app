@@ -1,9 +1,4 @@
 User-agent: *
-Allow: /
-Allow: /about
-Allow: /campuses
-Allow: /privacy
-Allow: /terms
 Disallow: /api/
 Disallow: /data/
 Disallow: /scratch/
@@ -16,5 +11,10 @@ Disallow: /kandid_capture.html
 Disallow: /kandid_global.html
 Disallow: /kandid_search.html
 Disallow: /kandid_you.html
+Allow: /about
+Allow: /campuses
+Allow: /privacy
+Allow: /terms
+Allow: /
 
 Sitemap: https://kindid.in/sitemap.xml

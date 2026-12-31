@@ -54,6 +54,33 @@ body {
   margin-top: auto;
 }
 
+.chat-attachment-img {
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+}
+.chat-attachment-img.is-loaded {
+  opacity: 1;
+}
+.chat-photo-overlay {
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-attachment-img,
+  .chat-photo-overlay,
+  .chat-photo-bubble {
+    transition: none !important;
+  }
+  .chat-photo-bubble {
+    transform: none !important;
+  }
+  .chat-photo-spinner,
+  .chat-photo-overlay .animate-spin,
+  .chat-photo-loading .animate-spin {
+    animation: none !important;
+  }
+}
+
 .apple-blur {
   backdrop-filter: blur(25px);
   -webkit-backdrop-filter: blur(25px);
@@ -1418,8 +1445,8 @@ video,
 .peer-avatar-img {
   position: absolute;
   inset: 3px;
-  width: auto;
-  height: auto;
+  width: calc(100% - 6px);
+  height: calc(100% - 6px);
   border-radius: 9999px;
   object-fit: cover;
 }

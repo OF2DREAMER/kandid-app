@@ -286,5 +286,293 @@ class TestConcurrency(LimiterTestBase):
         self.assertLessEqual(sum(1 for r in results if r), 4 * 10 + 16)
 
 
+class TestLongWindowPreservation(LimiterTestBase):
+    """Long-window limiters (e.g. 900s admin login / forgot-password OTP) must not reset after 60s."""
+
+    def test_17_long_window_bucket_survives_sweep_until_window_expires(self):
+        fp_key = "forgot_pw_id:user@example.com"
+        admin_key = "admin_login_1.2.3.4_admin"
+        for _ in range(3):
+            self.assertTrue(self.rl.check_rate_limit(fp_key, 3, 900))
+        self.assertFalse(self.rl.check_rate_limit(fp_key, 3, 900))
+        for _ in range(5):
+            self.assertTrue(self.rl.check_rate_limit(admin_key, 5, 900))
+        self.assertFalse(self.rl.check_rate_limit(admin_key, 5, 900))
+
+        for delta in (61, 240, 598):  # cumulative 61s, 301s, 899s
+            self.clock.advance(delta)
+            self.force_sweep()
+            self.assertIn(fp_key, self.rl.buckets)
+            self.assertIn(admin_key, self.rl.buckets)
+            self.assertFalse(self.rl.check_rate_limit(fp_key, 3, 900))
+            self.assertFalse(self.rl.check_rate_limit(admin_key, 5, 900))
+
+        self.clock.advance(2)  # cumulative 901s -> window expired
+        self.force_sweep()
+        self.assertNotIn(fp_key, self.rl.buckets)
+        self.assertNotIn(admin_key, self.rl.buckets)
+        self.assertNotIn(fp_key, self.rl._expires)
+        self.assertNotIn(admin_key, self.rl._expires)
+        self.assertTrue(self.rl.check_rate_limit(fp_key, 3, 900))
+        self.assertTrue(self.rl.check_rate_limit(admin_key, 5, 900))
+
+    def test_18_short_window_swept_while_long_window_kept(self):
+        short_key = "login:1.2.3.4"
+        long_key = "forgot_pw_id:alice"
+        self.assertTrue(self.rl.check_rate_limit(short_key, 10, 60))
+        for _ in range(3):
+            self.assertTrue(self.rl.check_rate_limit(long_key, 3, 900))
+
+        self.clock.advance(61)
+        self.trigger_amortized_sweep(probe_key="__probe__")
+        self.assertNotIn(short_key, self.rl.buckets)
+        self.assertNotIn(short_key, self.rl._expires)
+        self.assertIn(long_key, self.rl.buckets)
+        self.assertFalse(self.rl.check_rate_limit(long_key, 3, 900))
+
+    def test_19_clear_resets_buckets_and_deadlines(self):
+        self.assertTrue(self.rl.check_rate_limit("k1", 5, 900))
+        self.assertTrue(self.rl.check_rate_limit("k2", 5, 60))
+        self.rl._ops = 123
+        self.rl._last_sweep_at = self.clock.t
+        self.rl.clear()
+        self.assertEqual(self.rl.buckets, {})
+        self.assertEqual(self.rl._expires, {})
+        self.assertEqual(self.rl._ops, 0)
+        self.assertIsNone(self.rl._last_sweep_at)
+
+    def test_20_orphan_expires_entries_pruned_on_sweep(self):
+        self.assertTrue(self.rl.check_rate_limit("orphan_a", 3, 900))
+        self.assertTrue(self.rl.check_rate_limit("orphan_b", 3, 60))
+        self.assertTrue(self.rl.check_rate_limit("live", 3, 900))
+        # Simulate external direct deletion/mutation of buckets
+        del self.rl.buckets["orphan_a"]
+        del self.rl.buckets["orphan_b"]
+        self.assertIn("orphan_a", self.rl._expires)
+        self.force_sweep()
+        self.assertNotIn("orphan_a", self.rl._expires)
+        self.assertNotIn("orphan_b", self.rl._expires)
+        self.assertIn("live", self.rl.buckets)
+        self.assertIn("live", self.rl._expires)
+
+    def test_21_capacity_cap_reclaims_expired_and_never_evicts_active_lockouts(self):
+        self.rl = RateLimiter(max_buckets=50)
+
+        # Active security lockout key
+        locked = "admin_login_1.2.3.4_root"
+        for _ in range(5):
+            self.assertTrue(self.rl.check_rate_limit(locked, 5, 900))
+        self.assertFalse(self.rl.check_rate_limit(locked, 5, 900))
+
+        # Fill remaining 49 slots with active keys
+        for i in range(49):
+            self.assertTrue(self.rl.check_rate_limit(f"forgot_pw_id:u{i}", 3, 900))
+        self.assertEqual(len(self.rl.buckets), 50)
+
+        # New key under full active capacity fails closed and never evicts lockout
+        self.assertFalse(self.rl.check_rate_limit("forgot_pw_id:overflow", 3, 900))
+        self.assertEqual(len(self.rl.buckets), 50)
+        self.assertIn(locked, self.rl.buckets)
+        self.assertFalse(self.rl.check_rate_limit(locked, 5, 900))
+
+        # Advance 61s with one short-window key added after clearing 1 slot:
+        # verify expired slots are reclaimed before denying new keys.
+        self.rl.clear()
+        for i in range(50):
+            self.assertTrue(self.rl.check_rate_limit(f"login:old{i}", 10, 60))
+        self.assertFalse(self.rl.check_rate_limit("login:while_full", 10, 60))
+        self.clock.advance(61)
+        self.assertTrue(self.rl.check_rate_limit("login:after_expiry", 10, 60))
+        self.assertEqual(len(self.rl.buckets), 1)
+
+    def test_22_shorter_window_reuse_neither_shortens_lockout_nor_repins_to_900s(self):
+        key = "mixed:user"
+        # At t=0: admit with 900s -> deadline t=900
+        self.assertTrue(self.rl.check_rate_limit(key, 5, 900))
+        # At t=10: shorter 60s window must NOT shorten the t=900 deadline
+        self.clock.advance(10)
+        self.assertTrue(self.rl.check_rate_limit(key, 5, 60))
+        self.clock.advance(70)  # t=80 (past 10+60=70, before 900)
+        self.force_sweep()
+        self.assertIn(key, self.rl.buckets)
+
+        # At t=890: reuse with 60s -> deadline should be 890+60=950 (NOT 890+900=1790)
+        self.clock.advance(810)  # t=890
+        self.assertTrue(self.rl.check_rate_limit(key, 5, 60))
+        self.clock.advance(59)  # t=949 -> still kept
+        self.force_sweep()
+        self.assertIn(key, self.rl.buckets)
+        self.clock.advance(2)  # t=951 -> expired cleanly without 900s re-pinning
+        self.force_sweep()
+        self.assertNotIn(key, self.rl.buckets)
+        self.assertNotIn(key, self.rl._expires)
+
+    def test_23_boundary_exact_deadline_kept_and_one_second_later_swept(self):
+        key = "edge:900"
+        self.assertTrue(self.rl.check_rate_limit(key, 3, 900))
+        self.clock.advance(900)  # now == deadline -> conservative keep
+        self.force_sweep()
+        self.assertIn(key, self.rl.buckets)
+        self.clock.advance(1)  # now > deadline -> swept
+        self.force_sweep()
+        self.assertNotIn(key, self.rl.buckets)
+        self.assertNotIn(key, self.rl._expires)
+
+
+class TestNamespaceIsolationAndCooldown(LimiterTestBase):
+    """Namespace isolation for forgot_pw_id and sweep cooldown at capacity."""
+
+    def test_24_forgot_pw_id_exhaustion_does_not_block_login_or_capture(self):
+        fp_rl = server.RateLimiter(max_buckets=50)
+        main_rl = server.RateLimiter(max_buckets=50)
+        with mock.patch.object(server, "forgot_pw_id_rate_limiter", fp_rl), \
+             mock.patch.object(server, "rate_limiter", main_rl):
+            for i in range(50):
+                self.assertTrue(server.forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:u{i}", 3, 900))
+            # Exhausted forgot-password limiter denies new churn keys
+            self.assertFalse(server.forgot_pw_id_rate_limiter.check_rate_limit("forgot_pw_id:overflow", 3, 900))
+            # Unrelated endpoints on main rate_limiter remain completely unaffected
+            self.assertTrue(server.rate_limiter.check_rate_limit("login:203.0.113.5", 10, 60))
+            self.assertTrue(server.rate_limiter.check_rate_limit("moments_capture:u_legit", 15, 60))
+            self.assertEqual(len(main_rl.buckets), 2)
+
+    def test_25_server_routes_forgot_pw_id_to_dedicated_limiter(self):
+        with open(SERVER_PY, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("forgot_pw_id_rate_limiter = RateLimiter(max_buckets=5000)", src)
+        self.assertIn('forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:{alias_handle}", max_requests=3, window_seconds=900)', src)
+        self.assertNotIn('rate_limiter.check_rate_limit(f"forgot_pw_id:', src.replace("forgot_pw_id_rate_limiter.check_rate_limit", ""))
+
+    def test_26_capacity_sweep_cooldown_prevents_repeated_full_sweeps(self):
+        rl = RateLimiter(max_buckets=20)
+        for i in range(20):
+            self.assertTrue(rl.check_rate_limit(f"login:ip{i}", 10, 60))
+
+        sweep_calls = [0]
+        orig_sweep = rl._sweep_expired
+
+        def counting_sweep(now_val):
+            sweep_calls[0] += 1
+            return orig_sweep(now_val)
+
+        rl._sweep_expired = counting_sweep
+        # 200 rejected new keys inside the 1.0s cooldown must run AT MOST 1 sweep
+        for i in range(200):
+            self.assertFalse(rl.check_rate_limit(f"login:flood{i}", 10, 60))
+            self.clock.advance(0.002)  # 0.4s total elapsed < 1.0s cooldown
+        self.assertEqual(sweep_calls[0], 1)
+
+        # Once expired AND cooldown elapsed, next new key reclaims expired entries
+        self.clock.advance(61.0)
+        self.assertTrue(rl.check_rate_limit("login:recovered", 10, 60))
+        self.assertEqual(sweep_calls[0], 2)
+        self.assertEqual(len(rl.buckets), 1)
+
+    def test_27_concurrent_new_key_burst_never_exceeds_max_buckets_or_evicts_lockout(self):
+        rl = RateLimiter(max_buckets=40)
+        locked = "admin_login_1.2.3.4_root"
+        for _ in range(5):
+            self.assertTrue(rl.check_rate_limit(locked, 5, 900))
+        self.assertFalse(rl.check_rate_limit(locked, 5, 900))
+
+        def worker(tid):
+            for i in range(100):
+                rl.check_rate_limit(f"churn:{tid}:{i}", 3, 900)
+
+        threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+        self.assertFalse(any(th.is_alive() for th in threads))
+        self.assertLessEqual(len(rl.buckets), 40)
+        self.assertLessEqual(len(rl._expires), 40)
+        self.assertIn(locked, rl.buckets)
+        self.assertFalse(rl.check_rate_limit(locked, 5, 900))
+
+
+class TestForgotPasswordCanonicalKey(unittest.TestCase):
+    """End-to-end HTTP tests proving canonical alias_handle keying on /api/auth/forgot-password."""
+
+    def setUp(self):
+        import json as _json
+        import tempfile as _tempfile
+        import urllib.error as _urlerr
+        import urllib.request as _urlreq
+
+        self._json = _json
+        self._urlerr = _urlerr
+        self._urlreq = _urlreq
+        self.tmpdir = _tempfile.TemporaryDirectory()
+        self._orig_db = server.DB_FILE
+        self._orig_db_url = server.DATABASE_URL
+        self._rl_patch = mock.patch.object(server, "rate_limiter", RateLimiter())
+        self._fp_rl_patch = mock.patch.object(server, "forgot_pw_id_rate_limiter", RateLimiter(max_buckets=50))
+        self._rl_patch.start()
+        self._fp_rl_patch.start()
+        server.DATABASE_URL = ""
+        server.DB_FILE = os.path.join(self.tmpdir.name, "test_fp_canonical.db")
+        server.init_db()
+        self.httpd = server.KandidThreadingServer(("127.0.0.1", 0), server.KandidHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+        self._fp_rl_patch.stop()
+        self._rl_patch.stop()
+        server.DB_FILE = self._orig_db
+        server.DATABASE_URL = self._orig_db_url
+        self.tmpdir.cleanup()
+
+    def _forgot_pw(self, identifier):
+        req = self._urlreq.Request(
+            f"http://127.0.0.1:{self.port}/api/auth/forgot-password",
+            data=self._json.dumps({"identifier": identifier}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._urlreq.urlopen(req, timeout=5) as resp:
+                return resp.status
+        except self._urlerr.HTTPError as err:
+            code = err.code
+            err.close()
+            return code
+
+    def test_28_at_prefix_variants_share_single_account_bucket_and_other_account_isolated(self):
+        # alice, @alice, @@alice must consume the same 3/900s bucket
+        self.assertNotEqual(self._forgot_pw("alice"), 429)
+        self.assertNotEqual(self._forgot_pw("@alice"), 429)
+        self.assertNotEqual(self._forgot_pw("@@alice"), 429)
+        self.assertEqual(self._forgot_pw("alice"), 429)
+        self.assertEqual(self._forgot_pw("@alice"), 429)
+        self.assertEqual(self._forgot_pw("@@@alice"), 429)
+        # Distinct canonical account remains isolated
+        self.assertNotEqual(self._forgot_pw("bob"), 429)
+
+    def test_29_ceo_and_ceo_1_share_single_account_bucket(self):
+        self.assertNotEqual(self._forgot_pw("ceo"), 429)
+        self.assertNotEqual(self._forgot_pw("ceo_1"), 429)
+        self.assertNotEqual(self._forgot_pw("@ceo_1"), 429)
+        self.assertEqual(self._forgot_pw("ceo"), 429)
+        self.assertEqual(self._forgot_pw("ceo_1"), 429)
+
+    def test_30_ip_limit_unchanged_and_shared_limiter_isolated_from_fp_churn(self):
+        # Per-IP limit remains 10 requests / 60s across distinct canonical accounts
+        for i in range(10):
+            self.assertNotEqual(self._forgot_pw(f"distinct_user_{i}"), 429)
+        self.assertEqual(self._forgot_pw("distinct_user_10"), 429)
+
+        # Filling forgot_pw_id_rate_limiter must NOT affect login capacity on rate_limiter
+        for i in range(50):
+            server.forgot_pw_id_rate_limiter.check_rate_limit(f"forgot_pw_id:churn_{i}", 3, 900)
+        self.assertFalse(server.forgot_pw_id_rate_limiter.check_rate_limit("forgot_pw_id:overflow", 3, 900))
+        self.assertTrue(server.rate_limiter.check_rate_limit("login:203.0.113.77", 10, 60))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
