@@ -2437,6 +2437,16 @@ _PUSH_DEFAULT_PREFS = {
     "quiet_start_hour": 22,
     "quiet_end_hour": 8,
 }
+_PUSH_VALID_OUTBOX_TERMINAL_OR_RETRY_STATUSES = frozenset({"pending", "sent", "partial", "failed", "skipped", "expired"})
+_PUSH_VALID_DELIVERY_FINAL_STATUSES = frozenset({"pending", "sent", "failed", "skipped", "gone"})
+_PUSH_MAX_DELIVERY_ATTEMPTS = 5
+_PUSH_MAX_OUTBOX_CLAIM_ATTEMPTS = 25
+_PUSH_EXPIRE_BATCH_LIMIT = 50
+_PUSH_REACT_RATE_LIMIT_MAX = 30
+_PUSH_REACT_RATE_LIMIT_WINDOW = 60
+_PUSH_STRICT_ISO_TZ_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|z|[+-]\d{2}:\d{2})$"
+)
 
 
 def _push_enabled():
@@ -2738,6 +2748,582 @@ def _require_user_session_for_push(handler, body=None):
     if not sess_id:
         return (None, None)
     return (user, sess_id)
+
+
+def _normalize_push_timestamp(value, allow_none=True):
+    """Validate and normalize a timezone-aware datetime or strict ISO-8601+TZ string to canonical UTC ISO.
+
+    Accepted inputs:
+      - None (only when allow_none=True) -> returns None
+      - timezone-aware datetime -> converted to UTC, formatted YYYY-MM-DDTHH:MM:SS.ffffffZ
+      - ISO-8601 string with explicit timezone ('Z', 'z', or '+HH:MM'/'-HH:MM') -> converted to canonical UTC ISO
+
+    Rejected with ValueError:
+      - naive datetime (tzinfo is None or utcoffset() is None)
+      - empty/whitespace/malformed/naive strings (no timezone suffix)
+      - non-datetime, non-string types (including bool/int/float)
+    """
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("timestamp must not be None")
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("naive datetime is not permitted for push timestamps")
+        dt_utc = value.astimezone(timezone.utc)
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    if isinstance(value, str):
+        if value != value.strip() or not value or not _PUSH_STRICT_ISO_TZ_RE.match(value):
+            raise ValueError("push timestamp string must be ISO-8601 with explicit timezone")
+        s = value
+        iso_norm = s[:-1] + "+00:00" if s[-1] in ("Z", "z") else s
+        try:
+            parsed = datetime.fromisoformat(iso_norm)
+        except ValueError as exc:
+            raise ValueError("invalid ISO-8601 push timestamp") from exc
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("naive push timestamp string is not permitted")
+        dt_utc = parsed.astimezone(timezone.utc)
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    raise ValueError("unsupported push timestamp type")
+
+
+def _push_utc_iso(dt=None):
+    """Return fixed-width UTC ISO-8601 timestamp safe for lexical SQL comparisons.
+
+    Passing None returns the current UTC instant. Passing a naive datetime or
+    malformed/naive string raises ValueError.
+    """
+    if dt is None:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return _normalize_push_timestamp(dt, allow_none=False)
+
+
+def _normalize_push_now_utc(now_utc=None):
+    if now_utc is None:
+        return datetime.now(timezone.utc)
+    norm = _normalize_push_timestamp(now_utc, allow_none=False)
+    return datetime.fromisoformat(norm[:-1] + "+00:00")
+
+
+def _push_sanitize_error(err):
+    if err is None:
+        return None
+    s = str(err).strip()
+    if not s:
+        return None
+    # Strip newlines/control chars and cap length; callers must pass safe codes/class names only.
+    s = "".join(" " if (ch.isspace() or unicodedata.category(ch) == "Cc") else ch for ch in s).strip()
+    return s[:120] or None
+
+
+def _resolve_push_timezone(tz_name):
+    """Return a ZoneInfo instance for tz_name, falling back safely to UTC."""
+    if isinstance(tz_name, str):
+        tz_clean = tz_name.strip()
+        if tz_clean and len(tz_clean) <= 64:
+            try:
+                return zoneinfo.ZoneInfo(tz_clean)
+            except Exception:
+                pass
+    return zoneinfo.ZoneInfo("UTC")
+
+
+def _parse_quiet_hour(value, default):
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int) and 0 <= value <= 23:
+        return value
+    return default
+
+
+def _is_in_quiet_hours(prefs, now_utc=None):
+    """Pure quiet-hours check in user's IANA timezone; same start/end disables quiet hours."""
+    p = prefs if isinstance(prefs, dict) else {}
+    start = _parse_quiet_hour(p.get("quiet_start_hour"), _PUSH_DEFAULT_PREFS["quiet_start_hour"])
+    end = _parse_quiet_hour(p.get("quiet_end_hour"), _PUSH_DEFAULT_PREFS["quiet_end_hour"])
+    if start == end:
+        return False
+    if now_utc is None:
+        cur_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        cur_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        cur_utc = now_utc.astimezone(timezone.utc)
+    tz = _resolve_push_timezone(p.get("timezone"))
+    local_hour = cur_utc.astimezone(tz).hour
+    if start < end:
+        return start <= local_hour < end
+    return local_hour >= start or local_hour < end
+
+
+def _next_quiet_end_utc(prefs, now_utc=None):
+    """Return the next UTC datetime when quiet hours end (returns now_utc if not quiet)."""
+    p = prefs if isinstance(prefs, dict) else {}
+    if now_utc is None:
+        cur_utc = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        cur_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        cur_utc = now_utc.astimezone(timezone.utc)
+    start = _parse_quiet_hour(p.get("quiet_start_hour"), _PUSH_DEFAULT_PREFS["quiet_start_hour"])
+    end = _parse_quiet_hour(p.get("quiet_end_hour"), _PUSH_DEFAULT_PREFS["quiet_end_hour"])
+    if not _is_in_quiet_hours(p, cur_utc):
+        return cur_utc
+    tz = _resolve_push_timezone(p.get("timezone"))
+    local_now = cur_utc.astimezone(tz)
+    if start < end or local_now.hour < end:
+        target_date = local_now.date()
+    else:
+        target_date = local_now.date() + timedelta(days=1)
+    naive_target = datetime(target_date.year, target_date.month, target_date.day, end, 0, 0, 0)
+    # fold=0 selects the first occurrence on fall-back overlap; on spring-forward
+    # gap zoneinfo shifts forward to the valid post-gap instant when converted via UTC.
+    cand_local = naive_target.replace(tzinfo=tz, fold=0)
+    cand_utc = cand_local.astimezone(timezone.utc)
+    # Guard against unusual DST/tz transitions producing a non-future or still-quiet instant.
+    if cand_utc <= cur_utc or _is_in_quiet_hours(p, cand_utc):
+        step = cur_utc.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        for _ in range(48):
+            if not _is_in_quiet_hours(p, step):
+                return step
+            step += timedelta(hours=1)
+    return cand_utc
+
+
+def _claim_push_outbox_batch(batch_limit=10, lease_seconds=90, now_utc=None):
+    """Atomically claim due/stale push_delivery_outbox rows and close DB before returning.
+
+    Outbox claim attempts are bounded by _PUSH_MAX_OUTBOX_CLAIM_ATTEMPTS (distinct from
+    per-subscription _PUSH_MAX_DELIVERY_ATTEMPTS so quiet-hours deferrals and multi-device
+    retries are not prematurely killed). Stale expired rows already at the ceiling are
+    transitioned to status='failed' (MAX_OUTBOX_CLAIMS_EXCEEDED) in bounded batches of
+    _PUSH_EXPIRE_BATCH_LIMIT per call; remaining rows are handled on subsequent calls.
+    """
+    cur_utc = _normalize_push_now_utc(now_utc)
+    now_iso = _push_utc_iso(cur_utc)
+    lease_iso = _push_utc_iso(cur_utc + timedelta(seconds=max(1, int(lease_seconds))))
+    limit_val = max(1, int(batch_limit))
+    claimed = []
+    conn = get_db()
+    is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        cursor = conn.cursor()
+        if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        lock_suffix = "\n                FOR UPDATE SKIP LOCKED" if is_pg else ""
+        # Transition stale expired rows that have already hit the outbox claim ceiling.
+        # Lock rows in deterministic id order with SKIP LOCKED on PostgreSQL so concurrent
+        # workers cannot deadlock on unordered bulk updates.
+        cursor.execute(
+            f"""
+            SELECT id
+            FROM push_delivery_outbox
+            WHERE status = 'processing'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= ?
+              AND attempts >= ?
+            ORDER BY id ASC
+            LIMIT ?{lock_suffix}
+            """,
+            (now_iso, _PUSH_MAX_OUTBOX_CLAIM_ATTEMPTS, _PUSH_EXPIRE_BATCH_LIMIT),
+        )
+        expired_ids = [dict(r)["id"] for r in cursor.fetchall()]
+        for expired_id in expired_ids:
+            cursor.execute(
+                """
+                UPDATE push_delivery_outbox
+                SET status = 'failed',
+                    claim_token = NULL,
+                    lease_expires_at = NULL,
+                    last_error = 'MAX_OUTBOX_CLAIMS_EXCEEDED',
+                    updated_at = ?
+                WHERE id = ?
+                  AND status = 'processing'
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= ?
+                  AND attempts >= ?
+                """,
+                (now_iso, expired_id, now_iso, _PUSH_MAX_OUTBOX_CLAIM_ATTEMPTS),
+            )
+        cursor.execute(
+            f"""
+            SELECT id, user_id, category, dedupe_key, payload_json, status, attempts, next_attempt_at, lease_expires_at
+            FROM push_delivery_outbox
+            WHERE attempts < ?
+              AND (
+                  (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                  OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+              )
+            ORDER BY created_at ASC, id ASC
+            LIMIT ?{lock_suffix}
+            """,
+            (_PUSH_MAX_OUTBOX_CLAIM_ATTEMPTS, now_iso, now_iso, limit_val),
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
+        for item in rows:
+            token = secrets.token_hex(16)
+            cursor.execute(
+                """
+                UPDATE push_delivery_outbox
+                SET status = 'processing',
+                    claim_token = ?,
+                    lease_expires_at = ?,
+                    attempts = attempts + 1,
+                    updated_at = ?
+                WHERE id = ?
+                  AND attempts < ?
+                  AND (
+                      (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                      OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                  )
+                """,
+                (token, lease_iso, now_iso, item["id"], _PUSH_MAX_OUTBOX_CLAIM_ATTEMPTS, now_iso, now_iso),
+            )
+            if (cursor.rowcount or 0) == 1:
+                item["status"] = "processing"
+                item["claim_token"] = token
+                item["lease_expires_at"] = lease_iso
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+                item["updated_at"] = now_iso
+                claimed.append(item)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+    return claimed
+
+
+def _finalize_push_outbox_claim(outbox_id, claim_token, status, next_attempt_at=None, last_error=None, sent_at=None, now_utc=None):
+    """Finalize an outbox row only if caller still owns the active claim_token.
+
+    Timestamp inputs (next_attempt_at, sent_at, now_utc) must be timezone-aware
+    datetime instances, strict ISO-8601 strings with explicit timezone, or None
+    (raises ValueError otherwise).
+    """
+    if not outbox_id or not claim_token or status not in _PUSH_VALID_OUTBOX_TERMINAL_OR_RETRY_STATUSES:
+        return False
+    cur_utc = _normalize_push_now_utc(now_utc)
+    now_iso = _push_utc_iso(cur_utc)
+    next_iso = _normalize_push_timestamp(next_attempt_at, allow_none=True)
+    sent_iso = _normalize_push_timestamp(sent_at, allow_none=True)
+    if status == "sent" and not sent_iso:
+        sent_iso = now_iso
+    safe_err = _push_sanitize_error(last_error)
+    conn = get_db()
+    is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        cursor = conn.cursor()
+        if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        cursor.execute(
+            """
+            UPDATE push_delivery_outbox
+            SET status = ?,
+                claim_token = NULL,
+                lease_expires_at = NULL,
+                next_attempt_at = ?,
+                last_error = ?,
+                sent_at = COALESCE(sent_at, ?),
+                updated_at = ?
+            WHERE id = ?
+              AND status = 'processing'
+              AND claim_token = ?
+            """,
+            (status, next_iso, safe_err, sent_iso, now_iso, str(outbox_id), str(claim_token)),
+        )
+        updated = (cursor.rowcount or 0) == 1
+        conn.commit()
+        return updated
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _seed_push_deliveries_for_outbox(outbox_id, subscription_ids, now_utc=None):
+    """Create unique per-subscription delivery rows strictly scoped to outbox owner.
+
+    PostgreSQL lock order: users(owner_id) FOR KEY SHARE -> push_subscriptions ORDER BY id
+    FOR KEY SHARE -> push_delivery_outbox check -> INSERT push_deliveries. Matches
+    POST /api/push/subscribe and delete-account to prevent deadlocks and PK-rotation FK races.
+    """
+    if not outbox_id or not subscription_ids:
+        return 0
+    clean_sub_ids = []
+    seen = set()
+    for sid in subscription_ids:
+        s = str(sid or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            clean_sub_ids.append(s)
+    if not clean_sub_ids:
+        return 0
+    cur_utc = _normalize_push_now_utc(now_utc)
+    now_iso = _push_utc_iso(cur_utc)
+    max_attempts = 3
+    for attempt in range(max_attempts):
+        conn = get_db()
+        is_pg = isinstance(conn, PostgresConnectionWrapper)
+        try:
+            cursor = conn.cursor()
+            if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            cursor.execute("SELECT user_id FROM push_delivery_outbox WHERE id = ? LIMIT 1", (str(outbox_id),))
+            ob_row = cursor.fetchone()
+            if not ob_row:
+                conn.commit()
+                return 0
+            owner_id = str(dict(ob_row).get("user_id") or "")
+            if not owner_id:
+                conn.commit()
+                return 0
+            if is_pg:
+                cursor.execute("SELECT id FROM users WHERE id = ? FOR KEY SHARE", (owner_id,))
+                if not cursor.fetchone():
+                    conn.commit()
+                    return 0
+                # Re-verify outbox row still exists after acquiring user lock (guards delete-account race).
+                cursor.execute("SELECT user_id FROM push_delivery_outbox WHERE id = ? LIMIT 1", (str(outbox_id),))
+                ob_recheck = cursor.fetchone()
+                if not ob_recheck or str(dict(ob_recheck).get("user_id") or "") != owner_id:
+                    conn.commit()
+                    return 0
+            placeholders = ",".join("?" for _ in clean_sub_ids)
+            lock_sub_suffix = " ORDER BY id FOR KEY SHARE" if is_pg else ""
+            cursor.execute(
+                f"SELECT id FROM push_subscriptions WHERE user_id = ? AND is_active = 1 AND id IN ({placeholders}){lock_sub_suffix}",
+                tuple([owner_id] + clean_sub_ids),
+            )
+            valid_ids = [str(dict(r).get("id")) for r in cursor.fetchall() if r]
+            inserted = 0
+            for sid in valid_ids:
+                deliv_id = "pdlv_" + secrets.token_hex(8)
+                cursor.execute(
+                    """
+                    INSERT INTO push_deliveries (
+                        id, outbox_id, subscription_id, status, attempts,
+                        next_attempt_at, claim_token, lease_expires_at,
+                        last_http_status, last_error, sent_at, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'pending', 0, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                    ON CONFLICT (outbox_id, subscription_id) DO NOTHING
+                    """,
+                    (deliv_id, str(outbox_id), sid, now_iso, now_iso),
+                )
+                if (cursor.rowcount or 0) == 1:
+                    inserted += 1
+            conn.commit()
+            return inserted
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            pgcode = getattr(exc, "pgcode", None)
+            if is_pg and pgcode in ("23503", "40001", "40P01") and attempt + 1 < max_attempts:
+                continue
+            raise
+        finally:
+            conn.close()
+    return 0
+
+
+def _claim_push_delivery_batch(outbox_id=None, batch_limit=20, lease_seconds=60, now_utc=None):
+    """Atomically claim due/stale push_deliveries rows and close DB before returning.
+
+    Enforces _PUSH_MAX_DELIVERY_ATTEMPTS (5). Stale expired processing rows that have
+    already hit the cap are transitioned to status='failed' (MAX_ATTEMPTS_EXCEEDED) in
+    bounded batches of _PUSH_EXPIRE_BATCH_LIMIT per call. Only outbox_id=None means
+    global scope; an empty or whitespace-only outbox_id returns [] without claiming.
+    """
+    cur_utc = _normalize_push_now_utc(now_utc)
+    if outbox_id is None:
+        scoped_outbox_id = None
+    else:
+        scoped_outbox_id = str(outbox_id).strip()
+        if not scoped_outbox_id:
+            return []
+    now_iso = _push_utc_iso(cur_utc)
+    lease_iso = _push_utc_iso(cur_utc + timedelta(seconds=max(1, int(lease_seconds))))
+    limit_val = max(1, int(batch_limit))
+    claimed = []
+    conn = get_db()
+    is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        cursor = conn.cursor()
+        if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        lock_suffix = "\n                FOR UPDATE SKIP LOCKED" if is_pg else ""
+        outbox_clause = " AND outbox_id = ?" if scoped_outbox_id is not None else ""
+        expire_select_params = [now_iso, _PUSH_MAX_DELIVERY_ATTEMPTS]
+        if scoped_outbox_id is not None:
+            expire_select_params.append(scoped_outbox_id)
+        expire_select_params.append(_PUSH_EXPIRE_BATCH_LIMIT)
+        # Lock stale expired rows in deterministic id order with SKIP LOCKED on PostgreSQL
+        # so concurrent workers cannot deadlock on unordered bulk updates.
+        cursor.execute(
+            f"""
+            SELECT id
+            FROM push_deliveries
+            WHERE status = 'processing'
+              AND lease_expires_at IS NOT NULL
+              AND lease_expires_at <= ?
+              AND attempts >= ?{outbox_clause}
+            ORDER BY id ASC
+            LIMIT ?{lock_suffix}
+            """,
+            tuple(expire_select_params),
+        )
+        expired_ids = [dict(r)["id"] for r in cursor.fetchall()]
+        for expired_id in expired_ids:
+            expire_update_params = [now_iso, expired_id, now_iso, _PUSH_MAX_DELIVERY_ATTEMPTS]
+            if scoped_outbox_id is not None:
+                expire_update_params.append(scoped_outbox_id)
+            cursor.execute(
+                f"""
+                UPDATE push_deliveries
+                SET status = 'failed',
+                    claim_token = NULL,
+                    lease_expires_at = NULL,
+                    last_error = 'MAX_ATTEMPTS_EXCEEDED',
+                    updated_at = ?
+                WHERE id = ?
+                  AND status = 'processing'
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at <= ?
+                  AND attempts >= ?{outbox_clause}
+                """,
+                tuple(expire_update_params),
+            )
+        params = [_PUSH_MAX_DELIVERY_ATTEMPTS, now_iso, now_iso]
+        if scoped_outbox_id is not None:
+            params.append(scoped_outbox_id)
+        params.append(limit_val)
+        cursor.execute(
+            f"""
+            SELECT id, outbox_id, subscription_id, status, attempts, next_attempt_at, lease_expires_at
+            FROM push_deliveries
+            WHERE attempts < ?
+              AND (
+                  (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                  OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+              ){outbox_clause}
+            ORDER BY created_at ASC, id ASC
+            LIMIT ?{lock_suffix}
+            """,
+            tuple(params),
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
+        for item in rows:
+            token = secrets.token_hex(16)
+            cursor.execute(
+                """
+                UPDATE push_deliveries
+                SET status = 'processing',
+                    claim_token = ?,
+                    lease_expires_at = ?,
+                    attempts = attempts + 1,
+                    updated_at = ?
+                WHERE id = ?
+                  AND attempts < ?
+                  AND (
+                      (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                      OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                  )
+                """,
+                (token, lease_iso, now_iso, item["id"], _PUSH_MAX_DELIVERY_ATTEMPTS, now_iso, now_iso),
+            )
+            if (cursor.rowcount or 0) == 1:
+                item["status"] = "processing"
+                item["claim_token"] = token
+                item["lease_expires_at"] = lease_iso
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+                item["updated_at"] = now_iso
+                claimed.append(item)
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+    return claimed
+
+
+def _finalize_push_delivery_claim(
+    delivery_id,
+    claim_token,
+    status,
+    next_attempt_at=None,
+    last_http_status=None,
+    last_error=None,
+    sent_at=None,
+    now_utc=None,
+):
+    """Finalize a per-subscription delivery row only if caller still owns claim_token.
+
+    Timestamp inputs (next_attempt_at, sent_at, now_utc) must be timezone-aware
+    datetime instances, strict ISO-8601 strings with explicit timezone, or None
+    (raises ValueError otherwise).
+    """
+    if not delivery_id or not claim_token or status not in _PUSH_VALID_DELIVERY_FINAL_STATUSES:
+        return False
+    cur_utc = _normalize_push_now_utc(now_utc)
+    now_iso = _push_utc_iso(cur_utc)
+    next_iso = _normalize_push_timestamp(next_attempt_at, allow_none=True)
+    sent_iso = _normalize_push_timestamp(sent_at, allow_none=True)
+    if status == "sent" and not sent_iso:
+        sent_iso = now_iso
+    http_code = None
+    if not isinstance(last_http_status, bool) and isinstance(last_http_status, int) and 100 <= last_http_status <= 599:
+        http_code = last_http_status
+    safe_err = _push_sanitize_error(last_error)
+    conn = get_db()
+    is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        cursor = conn.cursor()
+        if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        cursor.execute(
+            """
+            UPDATE push_deliveries
+            SET status = ?,
+                claim_token = NULL,
+                lease_expires_at = NULL,
+                next_attempt_at = ?,
+                last_http_status = ?,
+                last_error = ?,
+                sent_at = COALESCE(sent_at, ?),
+                updated_at = ?
+            WHERE id = ?
+              AND status = 'processing'
+              AND claim_token = ?
+            """,
+            (status, next_iso, http_code, safe_err, sent_iso, now_iso, str(delivery_id), str(claim_token)),
+        )
+        updated = (cursor.rowcount or 0) == 1
+        conn.commit()
+        return updated
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 def _check_moment_view_access(cursor, post, user_id):
@@ -7536,13 +8122,47 @@ def _init_db_schema(conn, cursor, is_pg):
         attempts INTEGER NOT NULL DEFAULT 0,
         next_attempt_at TEXT DEFAULT NULL,
         last_error TEXT DEFAULT NULL,
+        claim_token TEXT DEFAULT NULL,
+        lease_expires_at TEXT DEFAULT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT NULL,
         sent_at TEXT DEFAULT NULL,
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
     ''')
+    cursor.execute("PRAGMA table_info(push_delivery_outbox)")
+    push_outbox_cols = [row[1] for row in cursor.fetchall()]
+    _ensure_column(cursor, is_pg, push_outbox_cols, "push_delivery_outbox", "claim_token", "TEXT DEFAULT NULL")
+    _ensure_column(cursor, is_pg, push_outbox_cols, "push_delivery_outbox", "lease_expires_at", "TEXT DEFAULT NULL")
+    _ensure_column(cursor, is_pg, push_outbox_cols, "push_delivery_outbox", "updated_at", "TEXT DEFAULT NULL")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_outbox_status_next ON push_delivery_outbox(status, next_attempt_at)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_outbox_status_lease ON push_delivery_outbox(status, lease_expires_at, next_attempt_at)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_outbox_user ON push_delivery_outbox(user_id)")
+
+    # Per-subscription delivery tracking (no endpoints or cryptographic keys stored here).
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS push_deliveries (
+        id TEXT PRIMARY KEY,
+        outbox_id TEXT NOT NULL,
+        subscription_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT DEFAULT NULL,
+        claim_token TEXT DEFAULT NULL,
+        lease_expires_at TEXT DEFAULT NULL,
+        last_http_status INTEGER DEFAULT NULL,
+        last_error TEXT DEFAULT NULL,
+        sent_at TEXT DEFAULT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(outbox_id, subscription_id),
+        FOREIGN KEY (outbox_id) REFERENCES push_delivery_outbox(id) ON DELETE CASCADE,
+        FOREIGN KEY (subscription_id) REFERENCES push_subscriptions(id) ON DELETE CASCADE
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_deliveries_status_next ON push_deliveries(status, next_attempt_at, lease_expires_at)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_deliveries_sub ON push_deliveries(subscription_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_deliveries_outbox ON push_deliveries(outbox_id)")
 
     # Seed Colleges
     cursor.execute("SELECT COUNT(*) FROM colleges")
@@ -25828,6 +26448,16 @@ class KandidHandler(SimpleHTTPRequestHandler):
             if not user:
                 return self.send_json(401, {"error": "Authentication required", "success": False, "code": "UNAUTHORIZED"})
             user_id = user["id"]
+            if not rate_limiter.check_rate_limit(
+                f"react:{user_id}",
+                max_requests=_PUSH_REACT_RATE_LIMIT_MAX,
+                window_seconds=_PUSH_REACT_RATE_LIMIT_WINDOW,
+            ):
+                return self.send_json(429, {
+                    "success": False,
+                    "error": "Too many reactions. Please wait a moment.",
+                    "code": "RATE_LIMITED",
+                })
             post_id = body.get("postId") or body.get("post_id") or body.get("id")
             if not post_id:
                 return self.send_json(400, {"error": "postId required", "success": False, "code": "MISSING_POST_ID"})
@@ -26233,79 +26863,140 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(400, {"success": False, "error": "Invalid subscription keys", "code": "INVALID_KEYS"}, headers=no_store)
             p256dh_val, auth_val = validated_keys
             ua = str(self.headers.get("User-Agent") or "")[:240]
-            now_iso = datetime.now(timezone.utc).isoformat()
+            now_iso = _push_utc_iso()
             new_id = "psub_" + secrets.token_hex(8)
 
-            conn = get_db()
-            is_pg = isinstance(conn, PostgresConnectionWrapper)
-            cursor = conn.cursor()
-            try:
-                if is_pg:
-                    cursor.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
-                    if not cursor.fetchone():
-                        conn.rollback()
-                        conn.close()
-                        return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
-                else:
-                    conn.execute("BEGIN IMMEDIATE")
-                cursor.execute(
-                    "SELECT id FROM push_subscriptions WHERE endpoint = ? AND user_id = ? AND is_active = 1 LIMIT 1",
-                    (endpoint, user_id),
-                )
-                already_active_for_user = bool(cursor.fetchone())
-                if not already_active_for_user:
-                    cursor.execute(
-                        "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = ? AND is_active = 1",
-                        (user_id,),
-                    )
-                    active_count = int(cursor.fetchone()[0] or 0)
-                    if active_count >= _MAX_ACTIVE_PUSH_SUBS_PER_USER:
-                        conn.rollback()
-                        conn.close()
-                        return self.send_json(429, {"success": False, "error": "Maximum active push devices reached", "code": "SUBSCRIPTION_LIMIT_REACHED"}, headers=no_store)
-
-                upsert_sql = (
-                    "INSERT INTO push_subscriptions "
-                    "(id, user_id, session_id, endpoint, p256dh, auth, user_agent, is_active, failure_count, last_success_at, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?) "
-                    "ON CONFLICT (endpoint) DO UPDATE SET "
-                    "id = CASE WHEN push_subscriptions.user_id = EXCLUDED.user_id THEN push_subscriptions.id ELSE EXCLUDED.id END, "
-                    "created_at = CASE WHEN push_subscriptions.user_id = EXCLUDED.user_id THEN push_subscriptions.created_at ELSE EXCLUDED.created_at END, "
-                    "user_id = EXCLUDED.user_id, "
-                    "session_id = EXCLUDED.session_id, "
-                    "p256dh = EXCLUDED.p256dh, "
-                    "auth = EXCLUDED.auth, "
-                    "user_agent = EXCLUDED.user_agent, "
-                    "is_active = 1, "
-                    "failure_count = 0, "
-                    "last_success_at = NULL, "
-                    "updated_at = EXCLUDED.updated_at"
-                )
-                if is_pg:
-                    upsert_sql += " RETURNING id"
-                cursor.execute(upsert_sql, (new_id, user_id, sess_id, endpoint, p256dh_val, auth_val, ua, now_iso, now_iso))
-                if is_pg:
-                    ret_row = cursor.fetchone()
-                    sub_id = str(dict(ret_row).get("id") or new_id) if ret_row else new_id
-                else:
-                    cursor.execute("SELECT id FROM push_subscriptions WHERE endpoint = ? AND user_id = ? LIMIT 1", (endpoint, user_id))
-                    ret_row = cursor.fetchone()
-                    if not ret_row:
-                        conn.rollback()
-                        conn.close()
-                        return self.send_json(409, {"success": False, "error": "Subscription conflict; please retry", "code": "SUBSCRIPTION_CONFLICT"}, headers=no_store)
-                    sub_id = str(dict(ret_row).get("id") or new_id)
-                conn.commit()
-                conn.close()
-                return self.send_json(201, {"success": True, "id": sub_id, "active": True}, headers=no_store)
-            except Exception as exc:
+            # PostgreSQL canonical lock order:
+            #   push_ep advisory -> users (sorted ascending by id) -> push_subscriptions FOR UPDATE
+            #   -> DELETE prior owner's push_deliveries -> UPSERT push_subscriptions.
+            # Bounded retry handles concurrent peek changes or transient 23503/40001/40P01.
+            max_tx_attempts = 3
+            resp_status = 409
+            resp_payload = {"success": False, "error": "Subscription conflict; please retry", "code": "SUBSCRIPTION_CONFLICT"}
+            for tx_attempt in range(max_tx_attempts):
+                conn = get_db()
+                is_pg = isinstance(conn, PostgresConnectionWrapper)
                 try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                conn.close()
-                print("Push subscribe error:", type(exc).__name__)
-                return self.send_json(500, {"success": False, "error": "Could not save push subscription", "code": "SUBSCRIPTION_ERROR"}, headers=no_store)
+                    cursor = conn.cursor()
+                    if is_pg:
+                        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (f"push_ep:{endpoint}",))
+                        cursor.execute(
+                            "SELECT user_id FROM push_subscriptions WHERE endpoint = ? LIMIT 1",
+                            (endpoint,),
+                        )
+                        peek_row = cursor.fetchone()
+                        lock_uids = {str(user_id)}
+                        if peek_row:
+                            peek_uid = str(dict(peek_row).get("user_id") or "")
+                            if peek_uid:
+                                lock_uids.add(peek_uid)
+                        sorted_uids = sorted(lock_uids)
+                        uid_ph = ",".join("?" for _ in sorted_uids)
+                        cursor.execute(
+                            f"SELECT id FROM users WHERE id IN ({uid_ph}) ORDER BY id FOR UPDATE",
+                            tuple(sorted_uids),
+                        )
+                        locked_uids = {str(dict(r).get("id") or "") for r in cursor.fetchall() if r}
+                        if str(user_id) not in locked_uids:
+                            conn.rollback()
+                            resp_status = 401
+                            resp_payload = {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}
+                            break
+                    else:
+                        conn.execute("BEGIN IMMEDIATE")
+
+                    # On cross-account endpoint transfer, lock the existing subscription row and
+                    # purge prior owner's delivery rows before rotating push_subscriptions.id.
+                    sub_lock_suffix = " FOR UPDATE" if is_pg else ""
+                    cursor.execute(
+                        f"SELECT id, user_id FROM push_subscriptions WHERE endpoint = ? LIMIT 1{sub_lock_suffix}",
+                        (endpoint,),
+                    )
+                    existing_ep_row = cursor.fetchone()
+                    if existing_ep_row:
+                        existing_ep = dict(existing_ep_row)
+                        prior_uid = str(existing_ep.get("user_id") or "")
+                        if is_pg and prior_uid and prior_uid not in locked_uids:
+                            conn.rollback()
+                            if tx_attempt + 1 < max_tx_attempts:
+                                continue
+                            resp_status = 409
+                            resp_payload = {"success": False, "error": "Subscription conflict; please retry", "code": "SUBSCRIPTION_CONFLICT"}
+                            break
+                        if prior_uid and prior_uid != str(user_id):
+                            cursor.execute(
+                                "DELETE FROM push_deliveries WHERE subscription_id = ?",
+                                (str(existing_ep.get("id")),),
+                            )
+
+                    cursor.execute(
+                        "SELECT id FROM push_subscriptions WHERE endpoint = ? AND user_id = ? AND is_active = 1 LIMIT 1",
+                        (endpoint, user_id),
+                    )
+                    already_active_for_user = bool(cursor.fetchone())
+                    if not already_active_for_user:
+                        cursor.execute(
+                            "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = ? AND is_active = 1",
+                            (user_id,),
+                        )
+                        active_count = int(cursor.fetchone()[0] or 0)
+                        if active_count >= _MAX_ACTIVE_PUSH_SUBS_PER_USER:
+                            conn.rollback()
+                            resp_status = 429
+                            resp_payload = {"success": False, "error": "Maximum active push devices reached", "code": "SUBSCRIPTION_LIMIT_REACHED"}
+                            break
+
+                    upsert_sql = (
+                        "INSERT INTO push_subscriptions "
+                        "(id, user_id, session_id, endpoint, p256dh, auth, user_agent, is_active, failure_count, last_success_at, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?) "
+                        "ON CONFLICT (endpoint) DO UPDATE SET "
+                        "id = CASE WHEN push_subscriptions.user_id = EXCLUDED.user_id THEN push_subscriptions.id ELSE EXCLUDED.id END, "
+                        "created_at = CASE WHEN push_subscriptions.user_id = EXCLUDED.user_id THEN push_subscriptions.created_at ELSE EXCLUDED.created_at END, "
+                        "user_id = EXCLUDED.user_id, "
+                        "session_id = EXCLUDED.session_id, "
+                        "p256dh = EXCLUDED.p256dh, "
+                        "auth = EXCLUDED.auth, "
+                        "user_agent = EXCLUDED.user_agent, "
+                        "is_active = 1, "
+                        "failure_count = 0, "
+                        "last_success_at = NULL, "
+                        "updated_at = EXCLUDED.updated_at"
+                    )
+                    if is_pg:
+                        upsert_sql += " RETURNING id"
+                    cursor.execute(upsert_sql, (new_id, user_id, sess_id, endpoint, p256dh_val, auth_val, ua, now_iso, now_iso))
+                    if is_pg:
+                        ret_row = cursor.fetchone()
+                        sub_id = str(dict(ret_row).get("id") or new_id) if ret_row else new_id
+                    else:
+                        cursor.execute("SELECT id FROM push_subscriptions WHERE endpoint = ? AND user_id = ? LIMIT 1", (endpoint, user_id))
+                        ret_row = cursor.fetchone()
+                        if not ret_row:
+                            conn.rollback()
+                            resp_status = 409
+                            resp_payload = {"success": False, "error": "Subscription conflict; please retry", "code": "SUBSCRIPTION_CONFLICT"}
+                            break
+                        sub_id = str(dict(ret_row).get("id") or new_id)
+                    conn.commit()
+                    resp_status = 201
+                    resp_payload = {"success": True, "id": sub_id, "active": True}
+                    break
+                except Exception as exc:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    pgcode = getattr(exc, "pgcode", None)
+                    if is_pg and pgcode in ("23503", "40001", "40P01") and tx_attempt + 1 < max_tx_attempts:
+                        continue
+                    print("Push subscribe error:", type(exc).__name__)
+                    resp_status = 500
+                    resp_payload = {"success": False, "error": "Could not save push subscription", "code": "SUBSCRIPTION_ERROR"}
+                    break
+                finally:
+                    conn.close()
+            return self.send_json(resp_status, resp_payload, headers=no_store)
 
         if path == "/api/push/unsubscribe":
             no_store = {"Cache-Control": "private, no-store"}
@@ -27781,6 +28472,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     try:
                         if is_pg:
                             cursor.execute("SAVEPOINT sp_push_del_cleanup")
+                        cursor.execute(
+                            "DELETE FROM push_deliveries WHERE outbox_id IN (SELECT id FROM push_delivery_outbox WHERE user_id = ?) "
+                            "OR subscription_id IN (SELECT id FROM push_subscriptions WHERE user_id = ?)",
+                            (user_id, user_id),
+                        )
                         cursor.execute("DELETE FROM push_delivery_outbox WHERE user_id = ?", (user_id,))
                         cursor.execute("DELETE FROM push_subscriptions WHERE user_id = ?", (user_id,))
                         cursor.execute("DELETE FROM notification_preferences WHERE user_id = ?", (user_id,))
