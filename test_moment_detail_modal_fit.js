@@ -145,6 +145,10 @@ function makeEl(tag, id) {
     removeEventListener(ev, fn) {
       if (!fn || listeners[ev] === fn) delete listeners[ev];
     },
+    setAttribute(name, val) {
+      this._attrs = this._attrs || {};
+      this._attrs[name] = String(val);
+    },
     hasListener(ev) {
       return typeof listeners[ev] === 'function';
     },
@@ -187,7 +191,9 @@ for (const id of [
   'momentDetailModal', 'momentDetailCount', 'momentDetailScrollFeed',
   'momentViewerSheetBackdrop', 'momentViewerMoreSheet', 'momentViewerMoreTitle',
   'momentViewerMoreList', 'momentViewerDetailsSheet', 'momentViewerDetailsRows',
-  'momentViewerDeleteSheet'
+  'momentViewerEditSheet', 'momentViewerEditCaptionInput', 'momentViewerEditCharCount',
+  'momentViewerSaveEditBtn', 'momentViewerDeleteSheet',
+  'youTabRecentBtn', 'youTabSavedBtn', 'youMomentsViewAllBtn', 'youMomentsGrid', 'youSavedMomentsGrid'
 ]) {
   els[id] = makeEl('DIV', id);
 }
@@ -216,7 +222,10 @@ const ctx = vm.createContext({
   },
   state: {
     currentUser: { id: 'u1', handle: 'mdsarebaj', avatar_url: 'https://cdn.example/u1.jpg' },
-    momentCache: {}
+    momentCache: {},
+    _savedMomentIds: {},
+    _savedMomentsLoaded: true,
+    _savedMomentsCache: []
   },
   _momentDetailActiveId: '',
   _momentDetailSeq: 0,
@@ -226,6 +235,9 @@ const ctx = vm.createContext({
   formatFeedCardTime: (v) => String(v || 'just now'),
   formatTimeAgoClean: (v) => String(v || '2d ago'),
   collectiveReactionPillHtml: () => '<span class="pill-mock">🔥</span>',
+  _safeYouMediaUrl: (u) => String(u || ''),
+  _resolveYouMomentTime: (m) => String((m && m.timeAgo) || 'TODAY'),
+  _buildYouMomentMediaHtml: (img) => '<img src="' + String(img || '') + '">',
   attachCardInteractions: (card, data) => { attached.push({ card, data }); },
   showToast: (msg) => { toasts.push(msg); },
   confirm: () => { confirmCalls += 1; return false; },
@@ -322,15 +334,16 @@ check('openMomentDetail jumps straight to clicked moment and updates count to 2/
 
 // 2. Owner vs non-owner menu sheet
 ctx.openMomentViewerMenu('m1');
-check('Owner menu shows Manage Moment, Share, Copy Link, Post Details, Delete Moment (no Report/Hide/Save)',
+check('Owner menu shows Edit Moment, Save Moment, Share, Copy Link, Post Details, Delete Moment (no Report/Hide)',
   els.momentViewerMoreTitle.textContent === 'Manage Moment' &&
+  els.momentViewerMoreList.innerHTML.includes('Edit Moment') &&
+  els.momentViewerMoreList.innerHTML.includes('Save Moment') &&
   els.momentViewerMoreList.innerHTML.includes('Share') &&
   els.momentViewerMoreList.innerHTML.includes('Copy Link') &&
   els.momentViewerMoreList.innerHTML.includes('Post Details') &&
   els.momentViewerMoreList.innerHTML.includes('Delete Moment') &&
   !els.momentViewerMoreList.innerHTML.includes('Report Content') &&
   !els.momentViewerMoreList.innerHTML.includes('Hide this Moment') &&
-  !els.momentViewerMoreList.innerHTML.includes('Save Moment') &&
   els.momentViewerMoreSheet.style.display === 'block');
 
 // First Escape closes nested sheet, leaves modal open
@@ -341,10 +354,12 @@ check('First Escape closes nested action sheet while keeping viewer modal open',
   typeof docListeners.keydown === 'function');
 
 ctx.openMomentViewerMenu('m2"weird');
-check('Non-owner menu shows Hide & Report Content and omits Delete Moment',
+check('Non-owner menu shows Save Moment, Hide & Report Content and omits Edit/Delete',
   els.momentViewerMoreTitle.textContent === 'Post Options' &&
+  els.momentViewerMoreList.innerHTML.includes('Save Moment') &&
   els.momentViewerMoreList.innerHTML.includes('Hide this Moment') &&
   els.momentViewerMoreList.innerHTML.includes('Report Content') &&
+  !els.momentViewerMoreList.innerHTML.includes('Edit Moment') &&
   !els.momentViewerMoreList.innerHTML.includes('Delete Moment'));
 
 // 3. Post Details real metadata only
@@ -435,6 +450,140 @@ check('Non-owner is blocked from opening delete confirmation sheet',
     els.momentDetailModal.style.display === 'none' &&
     !docListeners.keydown &&
     singleCards[0]._scrolledIntoView === scrolledBeforeStale);
+
+  // 8. Phase 2: Edit caption + Save/Unsave + Profile Saved tab (no vanity counts, no duplicate card Save button)
+  const editSliceOk = html.includes('id="momentViewerEditSheet"') &&
+    html.includes('id="momentViewerEditCaptionInput"') &&
+    html.includes('id="youTabSavedBtn"') &&
+    html.includes('id="youSavedMomentsGrid"');
+  check('index.html includes Edit Moment sheet and Profile Saved tab markup', editSliceOk);
+
+  ctx.openMomentDetail(m1);
+  ctx.openMomentViewerEdit('m2"weird');
+  check('Non-owner is blocked from opening Edit Moment sheet',
+    els.momentViewerEditSheet.style.display !== 'block');
+
+  ctx.openMomentViewerEdit('m1');
+  els.momentViewerEditCaptionInput.value = 'Updated line\nwith newline';
+  ctx.updateMomentViewerEditCount();
+  const countText = els.momentViewerEditCharCount.textContent;
+  ctx.apiRequest = (url, opts) => {
+    apiCalls.push({ url, opts: opts || {} });
+    if (url === '/api/moments/edit') {
+      const b = JSON.parse(opts.body);
+      return Promise.resolve({ success: true, moment: { id: b.postId, caption: b.caption, edited_at: '2026-12-31T07:30:00+00:00' } });
+    }
+    if (url === '/api/moments/save') {
+      const b = JSON.parse(opts.body);
+      return Promise.resolve({ success: true, postId: b.postId, saved: b.saved });
+    }
+    if (url === '/api/me/saved-moments') {
+      return Promise.resolve({
+        success: true,
+        saved_ids: ctx.state._savedMomentIds && ctx.state._savedMomentIds.m1 ? ['m1'] : [],
+        moments: ctx.state._savedMomentIds && ctx.state._savedMomentIds.m1 ? [{ ...m1, is_saved: true }] : []
+      });
+    }
+    return Promise.resolve({ success: true });
+  };
+  await ctx.confirmMomentViewerEdit();
+  const editCall = apiCalls.find((c) => c.url === '/api/moments/edit');
+  check('Owner Edit Moment normalizes newlines, updates caption/edited_at, and closes sheet',
+    els.momentViewerEditSheet.style.display === 'none' &&
+    countText === '25/280' &&
+    Boolean(editCall) &&
+    JSON.parse(editCall.opts.body).caption === 'Updated line with newline' &&
+    m1.caption === 'Updated line with newline' &&
+    m1.edited_at === '2026-12-31T07:30:00+00:00');
+
+  ctx.openMomentViewerDetails('m1');
+  check('Post Details shows real Edited row after caption edit',
+    els.momentViewerDetailsRows.innerHTML.includes('Edited'));
+
+  // Toggle Save ON then verify menu reflects Saved, then toggle OFF
+  await ctx.toggleSaveMomentFromViewer('m1');
+  ctx.openMomentViewerMenu('m1');
+  const savedMenuShown = els.momentViewerMoreList.innerHTML.includes('Saved') && Boolean(ctx.state._savedMomentIds.m1);
+  await ctx.toggleSaveMomentFromViewer('m1');
+  ctx.openMomentViewerMenu('m1');
+  const unsavedMenuShown = els.momentViewerMoreList.innerHTML.includes('Save Moment') && !ctx.state._savedMomentIds.m1;
+  check('Save Moment toggles ON (Saved) and OFF (Save Moment) inside three-dot sheet',
+    savedMenuShown && unsavedMenuShown);
+
+  ctx.switchYouMomentsTab('saved');
+  await new Promise((r) => setImmediate(r));
+  check('Profile SAVED tab toggles grids, hides VIEW ALL, and renders clean empty state',
+    els.youMomentsGrid.style.display === 'none' &&
+    els.youSavedMomentsGrid.style.display === 'flex' &&
+    els.youMomentsViewAllBtn.style.display === 'none' &&
+    els.youSavedMomentsGrid.innerHTML.includes('NO SAVED MOMENTS YET'));
+
+  // M2: Saved grid does NOT silently truncate at 20 and renders LOAD MORE when has_more=true
+  const twentyFive = Array.from({ length: 25 }, (_, i) => ({
+    id: 'sv_' + i,
+    user_id: 'u2',
+    author_handle: 'peer' + i,
+    main_img: 'https://cdn.example/' + i + '.jpg',
+    is_saved: true
+  }));
+  const pageTwo = [{ id: 'sv_25', user_id: 'u2', author_handle: 'peer25', main_img: 'https://cdn.example/25.jpg', is_saved: true }];
+  ctx.apiRequest = (url) => {
+    if (url.includes('cursor=cur_p2')) {
+      return Promise.resolve({ success: true, saved_ids: ['sv_25'], moments: pageTwo, has_more: false, next_cursor: '' });
+    }
+    return Promise.resolve({
+      success: true,
+      saved_ids: twentyFive.map((x) => x.id),
+      moments: twentyFive,
+      has_more: true,
+      next_cursor: 'cur_p2'
+    });
+  };
+  await ctx.loadSavedMoments({ silent: true });
+  const cardsPage1 = els.youSavedMomentsGrid.children.filter((c) => c.tagName === 'ARTICLE');
+  const loadMoreBtn = els.youSavedMomentsGrid.children.find((c) => c.tagName === 'BUTTON' && c.textContent === 'LOAD MORE');
+  loadMoreBtn.onclick();
+  await new Promise((r) => setImmediate(r));
+  const cardsPage2 = els.youSavedMomentsGrid.children.filter((c) => c.tagName === 'ARTICLE');
+  check('Saved grid renders all 25 items without slice(0,20) cap and appends next page via LOAD MORE',
+    cardsPage1.length === 25 &&
+    Boolean(loadMoreBtn) &&
+    cardsPage2.length === 26 &&
+    !els.youSavedMomentsGrid.children.some((c) => c.tagName === 'BUTTON'));
+
+  // L4: Failed follow-up refresh after unsave must NOT resurrect the unsaved moment in _savedMomentsCache
+  ctx.state._savedMomentIds = { sv_0: true, sv_1: true };
+  ctx.state._savedMomentsCache = [twentyFive[0], twentyFive[1]];
+  ctx.apiRequest = (url) => {
+    if (url === '/api/moments/save') {
+      return Promise.resolve({ success: true, postId: 'sv_0', saved: false });
+    }
+    return Promise.reject(new Error('offline'));
+  };
+  await ctx.toggleSaveMomentFromViewer('sv_0');
+  check('Unsave updates _savedMomentsCache and DOM immediately even when follow-up refresh fails',
+    ctx.state._savedMomentIds.sv_0 === false &&
+    ctx.state._savedMomentsCache.length === 1 &&
+    ctx.state._savedMomentsCache[0].id === 'sv_1' &&
+    els.youSavedMomentsGrid.children.filter((c) => c.tagName === 'ARTICLE').length === 1);
+
+  // M2 edge case: empty page with has_more=true still renders LOAD MORE (no pagination trap)
+  ctx.apiRequest = () => Promise.resolve({ success: true, saved_ids: [], moments: [], has_more: true, next_cursor: 'cur_after_scan' });
+  await ctx.loadSavedMoments({ silent: true });
+  check('Empty saved page with has_more=true still renders LOAD MORE button',
+    els.youSavedMomentsGrid.children.some((c) => c.tagName === 'BUTTON' && c.textContent === 'LOAD MORE') &&
+    !els.youSavedMomentsGrid.innerHTML.includes('NO SAVED MOMENTS YET'));
+
+  // L4 tombstone: unsave writes explicit false so stale object copy with is_saved:true renders as Save Moment
+  const staleCopy = { id: 'sv_tomb', user_id: 'u2', author_handle: 'peer', main_img: 'https://cdn.example/t.jpg', is_saved: true };
+  ctx.state._savedMomentIds = { sv_tomb: false };
+  ctx.openMomentDetail(staleCopy);
+  ctx.openMomentViewerMenu('sv_tomb');
+  check('Explicit false tombstone prevents stale m.is_saved=true fallback in three-dot sheet',
+    els.momentViewerMoreList.innerHTML.includes('Save Moment') &&
+    !els.momentViewerMoreList.innerHTML.includes('Remove from your private Saved tab'));
+
+  ctx.closeMomentDetail();
 
   console.log('\n' + (checks - failures) + '/' + checks + ' checks passed');
   if (failures > 0) {

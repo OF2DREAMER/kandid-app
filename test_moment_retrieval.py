@@ -299,7 +299,7 @@ class SingleMomentRetrievalTest(unittest.TestCase):
             "id", "user_id", "author_name", "author_handle", "avatar_url", "avatar_letter",
             "campus", "caption", "main_img", "pip_img", "audio_url", "audio_vibe",
             "audio_duration", "exif_iso", "exif_aperture", "exif_shutter", "circle",
-            "created_at", "timeAgo", "realmojis", "primary_community_id",
+            "created_at", "edited_at", "timeAgo", "realmojis", "is_saved", "primary_community_id",
             "context_community_id", "community_name",
         }
         self.assertEqual(set(body["moment"].keys()) - allowed, set())
