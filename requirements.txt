@@ -6,4 +6,5 @@ google-auth>=2.27.0
 # The browser counts with Intl.Segmenter; the server must count the same way.
 regex>=2024.4.16
 # Web Push (VAPID) delivery dependency for Phase 2+; not imported at startup.
-pywebpush>=2.0.0
+# Pinned to exact version verified in GitHub CI on Python 3.14.3.
+pywebpush==2.5.0
