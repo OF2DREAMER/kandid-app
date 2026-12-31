@@ -16,7 +16,9 @@ import hashlib
 import hmac
 import secrets
 import mimetypes
+import socket
 import socketserver
+import zoneinfo
 import struct
 import time
 import threading
@@ -2404,6 +2406,338 @@ def _is_moment_public_for_og(cursor, post):
             return False
 
     return True
+
+
+# =====================================================================
+# WEB PUSH (VAPID) INFRASTRUCTURE HELPERS (Phase 1 — disabled by default)
+# No delivery worker or triggers run in Phase 1; pywebpush is not imported
+# at startup so missing configuration/packages never crash the server.
+# =====================================================================
+_MAX_ACTIVE_PUSH_SUBS_PER_USER = 10
+_PUSH_ALLOWED_EXACT_HOSTS = frozenset({
+    "fcm.googleapis.com",
+    "android.googleapis.com",
+    "updates.push.services.mozilla.com",
+    "web.push.apple.com",
+    "push.apple.com",
+})
+_PUSH_ALLOWED_HOST_SUFFIXES = (
+    ".push.apple.com",
+    ".notify.windows.com",
+    ".push.services.mozilla.com",
+    ".fcm.googleapis.com",
+)
+_PUSH_KEY_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+_PUSH_DEFAULT_PREFS = {
+    "dm_enabled": False,
+    "reaction_enabled": False,
+    "daily_reminder_enabled": False,
+    "reminder_hour_local": 20,
+    "timezone": "UTC",
+    "quiet_start_hour": 22,
+    "quiet_end_hour": 8,
+}
+
+
+def _push_enabled():
+    return str(os.environ.get("PUSH_ENABLED", "0")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _get_vapid_public_key():
+    return str(os.environ.get("VAPID_PUBLIC_KEY", "")).strip()
+
+
+def _get_vapid_private_key():
+    return str(os.environ.get("VAPID_PRIVATE_KEY", "")).strip()
+
+
+def _get_vapid_subject():
+    return str(os.environ.get("VAPID_SUBJECT", "")).strip()
+
+
+def _push_vapid_configured():
+    pub = _get_vapid_public_key()
+    priv = _get_vapid_private_key()
+    subj = _get_vapid_subject()
+    if not (pub and priv and subj):
+        return False
+    if not (subj.startswith("mailto:") or subj.startswith("https://")):
+        return False
+    return True
+
+
+def _resolve_push_host_ips(hostname):
+    """Resolve push service hostname to IP strings (monkeypatchable in tests)."""
+    infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+    ips = []
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr and isinstance(sockaddr[0], str):
+            ips.append(sockaddr[0])
+    return ips
+
+
+_PUSH_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_global_public_ip(ip_str):
+    try:
+        ip_obj = ipaddress.ip_address(str(ip_str).split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _PUSH_NAT64_NET:
+        return False
+    if not ip_obj.is_global:
+        return False
+    return not (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or getattr(ip_obj, "is_site_local", False)
+    )
+
+
+def _validate_push_endpoint(endpoint, resolve_dns=True):
+    """Strictly validate & canonicalize Web Push endpoint: HTTPS, allowlisted host, global public IPs."""
+    if not isinstance(endpoint, str):
+        return None
+    if endpoint != endpoint.strip():
+        return None
+    cleaned = endpoint
+    if len(cleaned) < 16 or len(cleaned) > 2048:
+        return None
+    if any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+        if (parsed.scheme or "").lower() != "https":
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        # Reject empty port like https://fcm.googleapis.com:/...
+        if ":" in (parsed.netloc or "") and not (parsed.netloc or "").startswith("["):
+            _, port_part = parsed.netloc.rsplit(":", 1)
+            if not port_part.isdigit():
+                return None
+        if parsed.port not in (None, 443):
+            return None
+        raw_host = parsed.hostname or ""
+    except ValueError:
+        return None
+    # Reject trailing dot, consecutive dots, or empty labels
+    if not raw_host or raw_host.endswith(".") or ".." in raw_host:
+        return None
+    host = raw_host.lower()
+    if any(not lbl for lbl in host.split(".")):
+        return None
+    try:
+        ipaddress.ip_address(host)
+        return None  # Reject raw IP literals unconditionally
+    except ValueError:
+        pass
+    host_allowed = (host in _PUSH_ALLOWED_EXACT_HOSTS) or any(
+        host.endswith(suffix) and len(host) > len(suffix)
+        for suffix in _PUSH_ALLOWED_HOST_SUFFIXES
+    )
+    if not host_allowed:
+        return None
+    if resolve_dns:
+        try:
+            ips = _resolve_push_host_ips(host)
+        except Exception:
+            return None
+        if not ips:
+            return None
+        if not all(_is_global_public_ip(ip_s) for ip_s in ips):
+            return None
+    path_part = parsed.path or "/"
+    query_part = f"?{parsed.query}" if parsed.query else ""
+    return f"https://{host}{path_part}{query_part}"
+
+
+def _decode_push_b64url(value):
+    if not isinstance(value, str):
+        return None
+    if not value or value != value.strip() or len(value) > 256:
+        return None
+    if not _PUSH_KEY_B64URL_RE.match(value):
+        return None
+    if "=" in value:
+        if len(value) % 4 != 0:
+            return None
+        unpadded = value.rstrip("=")
+        pad_len = len(value) - len(unpadded)
+        if pad_len > 2 or (len(unpadded) + pad_len) % 4 != 0:
+            return None
+    else:
+        unpadded = value
+    if not unpadded or len(unpadded) % 4 == 1:
+        return None
+    padded = unpadded + ("=" * ((4 - len(unpadded) % 4) % 4))
+    try:
+        decoded = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=True)
+    except Exception:
+        return None
+    # Verify canonical base64url encoding (no non-zero trailing pad bits)
+    canonical = base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=")
+    if canonical != unpadded:
+        return None
+    return decoded
+
+
+def _validate_push_keys(p256dh, auth):
+    pub_raw = _decode_push_b64url(p256dh)
+    auth_raw = _decode_push_b64url(auth)
+    if pub_raw is None or len(pub_raw) != 65 or pub_raw[0] != 0x04:
+        return None
+    if auth_raw is None or not (16 <= len(auth_raw) <= 32):
+        return None
+    return (p256dh.strip(), auth.strip())
+
+
+def _validate_notification_prefs_payload(body):
+    if not isinstance(body, dict):
+        return (None, "Invalid request body")
+    updates = {}
+    for bool_key in ("dm_enabled", "reaction_enabled", "daily_reminder_enabled"):
+        if bool_key in body:
+            val = body.get(bool_key)
+            if not isinstance(val, bool):
+                return (None, f"{bool_key} must be a boolean")
+            updates[bool_key] = 1 if val else 0
+    for hour_key in ("reminder_hour_local", "quiet_start_hour", "quiet_end_hour"):
+        if hour_key in body:
+            val = body.get(hour_key)
+            if isinstance(val, bool) or not isinstance(val, int) or not (0 <= val <= 23):
+                return (None, f"{hour_key} must be an integer between 0 and 23")
+            updates[hour_key] = val
+    if "timezone" in body:
+        tz = body.get("timezone")
+        if not isinstance(tz, str):
+            return (None, "timezone must be a valid IANA timezone string")
+        tz_clean = tz.strip()
+        if not tz_clean or len(tz_clean) > 64:
+            return (None, "timezone must be a valid IANA timezone string")
+        try:
+            zoneinfo.ZoneInfo(tz_clean)
+        except Exception:
+            return (None, "timezone must be a valid IANA timezone string")
+        updates["timezone"] = tz_clean
+    return (updates, None)
+
+
+def _load_notification_prefs(cursor, user_id):
+    cursor.execute(
+        "SELECT dm_enabled, reaction_enabled, daily_reminder_enabled, reminder_hour_local, "
+        "timezone, quiet_start_hour, quiet_end_hour, updated_at "
+        "FROM notification_preferences WHERE user_id = ? LIMIT 1",
+        (user_id,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return dict(_PUSH_DEFAULT_PREFS)
+    d = dict(row)
+    return {
+        "dm_enabled": bool(d.get("dm_enabled")),
+        "reaction_enabled": bool(d.get("reaction_enabled")),
+        "daily_reminder_enabled": bool(d.get("daily_reminder_enabled")),
+        "reminder_hour_local": int(d.get("reminder_hour_local") if d.get("reminder_hour_local") is not None else 20),
+        "timezone": str(d.get("timezone") or "UTC"),
+        "quiet_start_hour": int(d.get("quiet_start_hour") if d.get("quiet_start_hour") is not None else 22),
+        "quiet_end_hour": int(d.get("quiet_end_hour") if d.get("quiet_end_hour") is not None else 8),
+        "updated_at": str(d.get("updated_at") or ""),
+    }
+
+
+def _current_session_id(cursor, headers):
+    tok = _extract_request_session_token(headers)
+    if not tok:
+        return None
+    cursor.execute("SELECT id FROM sessions WHERE token = ? LIMIT 1", (tok,))
+    row = cursor.fetchone()
+    return str(dict(row).get("id")) if row else None
+
+
+def _deactivate_push_subs_for_sessions(cursor, session_ids=None, user_id=None, is_pg=None):
+    """Best-effort idempotent deactivation of push subscriptions; never poisons PG tx or logs secrets."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    use_pg = bool(is_pg) if is_pg is not None else hasattr(cursor, "raw_cursor")
+    sp_name = "sp_push_cleanup"
+    try:
+        if use_pg:
+            cursor.execute(f"SAVEPOINT {sp_name}")
+        if session_ids:
+            clean_ids = [str(sid) for sid in session_ids if sid]
+            if clean_ids:
+                placeholders = ",".join("?" for _ in clean_ids)
+                if user_id:
+                    cursor.execute(
+                        f"UPDATE push_subscriptions SET is_active = 0, session_id = NULL, updated_at = ? "
+                        f"WHERE user_id = ? AND session_id IN ({placeholders})",
+                        tuple([now_iso, user_id] + clean_ids),
+                    )
+                else:
+                    cursor.execute(
+                        f"UPDATE push_subscriptions SET is_active = 0, session_id = NULL, updated_at = ? "
+                        f"WHERE session_id IN ({placeholders})",
+                        tuple([now_iso] + clean_ids),
+                    )
+        elif user_id:
+            cursor.execute(
+                "UPDATE push_subscriptions SET is_active = 0, session_id = NULL, updated_at = ? "
+                "WHERE user_id = ?",
+                (now_iso, user_id),
+            )
+        if use_pg:
+            cursor.execute(f"RELEASE SAVEPOINT {sp_name}")
+    except Exception as exc:
+        if use_pg:
+            try:
+                cursor.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                cursor.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except Exception:
+                pass
+        print("Push subscription cleanup warning:", type(exc).__name__)
+
+
+def _require_user_session_for_push(handler, body=None):
+    """Require an authenticated, non-expired user session (rejects adm_ admin-only tokens)."""
+    headers = handler.headers
+    auth = headers.get("Authorization", "")
+    tok = None
+    if auth.startswith("Bearer "):
+        tok = auth[7:].strip()
+    if not tok:
+        cookie = headers.get("Cookie", "")
+        for item in cookie.split(";"):
+            item_s = item.strip()
+            if item_s.startswith("kandid_token="):
+                tok = item_s.split("=", 1)[1].strip()
+            elif item_s.startswith("kandid_session="):
+                tok = item_s.split("=", 1)[1].strip()
+    if not tok or tok in ("null", "undefined", "") or tok.startswith("adm_"):
+        return (None, None)
+    user = get_current_user(headers, body, require_session=True)
+    if not user:
+        return (None, None)
+    now_iso = datetime.now().isoformat()
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT id FROM sessions WHERE token = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
+            (tok, user["id"], now_iso),
+        ).fetchone()
+        sess_id = str(dict(row).get("id")) if row else None
+    finally:
+        conn.close()
+    if not sess_id:
+        return (None, None)
+    return (user, sess_id)
 
 
 def _check_moment_view_access(cursor, post, user_id):
@@ -7154,6 +7488,61 @@ def _init_db_schema(conn, cursor, is_pg):
     ''')
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_saved_moments_user_created ON saved_moments(user_id, created_at DESC)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_saved_moments_post ON saved_moments(post_id)")
+
+    # Web Push Phase 1 tables (SQLite + PostgreSQL parity; no delivery worker yet)
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        session_id TEXT DEFAULT NULL,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        user_agent TEXT DEFAULT '',
+        is_active INTEGER NOT NULL DEFAULT 1,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        last_success_at TEXT DEFAULT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_subs_user_active ON push_subscriptions(user_id, is_active)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_subs_session ON push_subscriptions(session_id)")
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS notification_preferences (
+        user_id TEXT PRIMARY KEY,
+        dm_enabled INTEGER NOT NULL DEFAULT 0,
+        reaction_enabled INTEGER NOT NULL DEFAULT 0,
+        daily_reminder_enabled INTEGER NOT NULL DEFAULT 0,
+        reminder_hour_local INTEGER NOT NULL DEFAULT 20,
+        timezone TEXT NOT NULL DEFAULT 'UTC',
+        quiet_start_hour INTEGER NOT NULL DEFAULT 22,
+        quiet_end_hour INTEGER NOT NULL DEFAULT 8,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    ''')
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS push_delivery_outbox (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        category TEXT NOT NULL,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        payload_json TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT DEFAULT NULL,
+        last_error TEXT DEFAULT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        sent_at TEXT DEFAULT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_outbox_status_next ON push_delivery_outbox(status, next_attempt_at)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_push_outbox_user ON push_delivery_outbox(user_id)")
 
     # Seed Colleges
     cursor.execute("SELECT COUNT(*) FROM colleges")
@@ -12352,6 +12741,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
         "/api/admin",
         "/api/internal",
         "/api/onboarding",
+        "/api/push",
         "/api/invite/preview",
         "/api/community/moderation",
     )
@@ -16665,6 +17055,49 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "hasCapturedToday": False
             })
 
+        if path == "/api/push/vapid-public-key":
+            no_store = {"Cache-Control": "private, no-store"}
+            user, _ = _require_user_session_for_push(self)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
+            enabled = _push_enabled()
+            configured = _push_vapid_configured()
+            return self.send_json(200, {
+                "success": True,
+                "enabled": bool(enabled and configured),
+                "configured": bool(configured),
+                "publicKey": _get_vapid_public_key() if (enabled and configured) else "",
+            }, headers=no_store)
+
+        if path == "/api/push/preferences":
+            no_store = {"Cache-Control": "private, no-store"}
+            user, sess_id = _require_user_session_for_push(self)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
+            conn = get_db()
+            try:
+                cursor = conn.cursor()
+                prefs = _load_notification_prefs(cursor, user["id"])
+                cursor.execute(
+                    "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = ? AND is_active = 1",
+                    (user["id"],),
+                )
+                active_count = int(cursor.fetchone()[0] or 0)
+                cursor.execute(
+                    "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = ? AND session_id = ? AND is_active = 1",
+                    (user["id"], sess_id),
+                )
+                active_for_session = bool(int(cursor.fetchone()[0] or 0) > 0)
+            finally:
+                conn.close()
+            return self.send_json(200, {
+                "success": True,
+                "enabled": bool(_push_enabled() and _push_vapid_configured()),
+                "preferences": prefs,
+                "activeSubscriptionCount": active_count,
+                "activeForCurrentSession": active_for_session,
+            }, headers=no_store)
+
         if path == "/api/notifications":
             user = get_current_user(self.headers)
             if not user:
@@ -20145,6 +20578,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
                 revoked_count = 0
                 if status_val == "suspended":
+                    _deactivate_push_subs_for_sessions(cursor, user_id=target_id, is_pg=isinstance(conn, PostgresConnectionWrapper))
                     cursor.execute("DELETE FROM sessions WHERE user_id = ?", (target_id,))
                     revoked_count = cursor.rowcount
                     for cid in affected_cids:
@@ -20190,6 +20624,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(404, {"error": "Target user not found", "success": False})
 
             cursor = conn.cursor()
+            _deactivate_push_subs_for_sessions(cursor, user_id=target_id, is_pg=isinstance(conn, PostgresConnectionWrapper))
             cursor.execute("DELETE FROM sessions WHERE user_id = ?", (target_id,))
             revoked_count = cursor.rowcount
             conn.commit()
@@ -23704,15 +24139,27 @@ class KandidHandler(SimpleHTTPRequestHandler):
             return self.send_json(200, {"success": True, "id": rec_id})
 
         if path == "/api/auth/logout" or path == "/api/logout":
-            auth = self.headers.get("Authorization", "")
-            token = None
-            if auth.startswith("Bearer "):
-                token = auth[7:].strip()
+            token = _extract_request_session_token(self.headers)
             if token:
                 conn = get_db()
-                conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
-                conn.commit()
-                conn.close()
+                try:
+                    cur = conn.cursor()
+                    cur.execute("SELECT id, user_id FROM sessions WHERE token = ? LIMIT 1", (token,))
+                    srow = cur.fetchone()
+                    if srow:
+                        sd = dict(srow)
+                        _deactivate_push_subs_for_sessions(cur, session_ids=[sd.get("id")], user_id=sd.get("user_id"), is_pg=isinstance(conn, PostgresConnectionWrapper))
+                    conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+                    conn.commit()
+                except Exception as exc:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    print("Logout error:", type(exc).__name__)
+                    return self.send_json(500, {"success": False, "error": "Could not complete logout. Please try again."})
+                finally:
+                    conn.close()
             return self.send_json(200, {"success": True, "message": "Logged out successfully"})
 
         if path == "/api/auth/forgot-password":
@@ -24077,6 +24524,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 cursor.execute("UPDATE users SET password_hash = ?, salt = ?, email_verified = 1 WHERE id = ?", (pw_hash, salt, u["id"]))
                 
                 # Revoke all previous active sessions upon password reset for security
+                _deactivate_push_subs_for_sessions(cursor, user_id=u["id"], is_pg=isinstance(conn, PostgresConnectionWrapper))
                 cursor.execute("DELETE FROM sessions WHERE user_id = ?", (u["id"],))
                 
                 token = "token_" + u["handle"] + "_" + secrets.token_hex(24)
@@ -25702,8 +26150,12 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     return self.send_json(404, {"error": "Session not found", "success": False})
                 row_tok = str(dict(row).get("token") or "")
                 revoked_current = bool(current_token and row_tok and hmac.compare_digest(row_tok, current_token))
+                _deactivate_push_subs_for_sessions(conn.cursor(), session_ids=[target_session_id], user_id=user["id"])
                 conn.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?", (target_session_id, user["id"]))
             elif current_token:
+                cur_row = conn.execute("SELECT id FROM sessions WHERE token = ? AND user_id = ? LIMIT 1", (current_token, user["id"])).fetchone()
+                if cur_row:
+                    _deactivate_push_subs_for_sessions(conn.cursor(), session_ids=[dict(cur_row).get("id")], user_id=user["id"])
                 conn.execute("DELETE FROM sessions WHERE token = ? AND user_id = ?", (current_token, user["id"]))
                 revoked_current = True
             conn.commit()
@@ -25724,18 +26176,264 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(401, {"error": "Authentication required", "success": False})
 
             conn = get_db()
-            cur = conn.execute(
-                "DELETE FROM sessions WHERE user_id = ? AND token != ?",
-                (user["id"], current_token),
-            )
-            revoked_count = max(0, int(cur.rowcount or 0)) if cur is not None and getattr(cur, "rowcount", None) is not None else 0
-            conn.commit()
-            conn.close()
+            is_pg = isinstance(conn, PostgresConnectionWrapper)
+            try:
+                cursor = conn.cursor()
+                if is_pg:
+                    cursor.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user["id"],))
+                else:
+                    conn.execute("BEGIN IMMEDIATE")
+                other_rows = cursor.execute(
+                    "SELECT id FROM sessions WHERE user_id = ? AND token != ?",
+                    (user["id"], current_token),
+                ).fetchall()
+                other_ids = [dict(r).get("id") for r in other_rows if r]
+                if other_ids:
+                    _deactivate_push_subs_for_sessions(cursor, session_ids=other_ids, user_id=user["id"], is_pg=is_pg)
+                cur = cursor.execute(
+                    "DELETE FROM sessions WHERE user_id = ? AND token != ?",
+                    (user["id"], current_token),
+                )
+                revoked_count = max(0, int(cur.rowcount or 0)) if cur is not None and getattr(cur, "rowcount", None) is not None else 0
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
             return self.send_json(200, {
                 "success": True,
                 "revoked_count": revoked_count,
                 "message": "Signed out of other devices",
             })
+
+        if path == "/api/push/subscribe":
+            no_store = {"Cache-Control": "private, no-store"}
+            user, sess_id = _require_user_session_for_push(self, body)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
+            user_id = user["id"]
+            if not rate_limiter.check_rate_limit(f"push_sub:{user_id}", max_requests=20, window_seconds=60):
+                return self.send_json(429, {"success": False, "error": "Too many subscription requests", "code": "RATE_LIMITED"}, headers=no_store)
+            if not (_push_enabled() and _push_vapid_configured()):
+                return self.send_json(503, {"success": False, "error": "Push notifications are currently disabled", "code": "PUSH_DISABLED"}, headers=no_store)
+
+            if not isinstance(body, dict):
+                return self.send_json(400, {"success": False, "error": "Invalid request body", "code": "INVALID_SUBSCRIPTION"}, headers=no_store)
+            endpoint = _validate_push_endpoint(body.get("endpoint"))
+            if not endpoint:
+                return self.send_json(400, {"success": False, "error": "Invalid push endpoint", "code": "INVALID_ENDPOINT"}, headers=no_store)
+
+            keys_obj = body.get("keys") if isinstance(body.get("keys"), dict) else body
+            validated_keys = _validate_push_keys(keys_obj.get("p256dh"), keys_obj.get("auth"))
+            if not validated_keys:
+                return self.send_json(400, {"success": False, "error": "Invalid subscription keys", "code": "INVALID_KEYS"}, headers=no_store)
+            p256dh_val, auth_val = validated_keys
+            ua = str(self.headers.get("User-Agent") or "")[:240]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            new_id = "psub_" + secrets.token_hex(8)
+
+            conn = get_db()
+            is_pg = isinstance(conn, PostgresConnectionWrapper)
+            cursor = conn.cursor()
+            try:
+                if is_pg:
+                    cursor.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
+                    if not cursor.fetchone():
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
+                else:
+                    conn.execute("BEGIN IMMEDIATE")
+                cursor.execute(
+                    "SELECT id FROM push_subscriptions WHERE endpoint = ? AND user_id = ? AND is_active = 1 LIMIT 1",
+                    (endpoint, user_id),
+                )
+                already_active_for_user = bool(cursor.fetchone())
+                if not already_active_for_user:
+                    cursor.execute(
+                        "SELECT COUNT(*) FROM push_subscriptions WHERE user_id = ? AND is_active = 1",
+                        (user_id,),
+                    )
+                    active_count = int(cursor.fetchone()[0] or 0)
+                    if active_count >= _MAX_ACTIVE_PUSH_SUBS_PER_USER:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(429, {"success": False, "error": "Maximum active push devices reached", "code": "SUBSCRIPTION_LIMIT_REACHED"}, headers=no_store)
+
+                upsert_sql = (
+                    "INSERT INTO push_subscriptions "
+                    "(id, user_id, session_id, endpoint, p256dh, auth, user_agent, is_active, failure_count, last_success_at, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, ?) "
+                    "ON CONFLICT (endpoint) DO UPDATE SET "
+                    "id = CASE WHEN push_subscriptions.user_id = EXCLUDED.user_id THEN push_subscriptions.id ELSE EXCLUDED.id END, "
+                    "created_at = CASE WHEN push_subscriptions.user_id = EXCLUDED.user_id THEN push_subscriptions.created_at ELSE EXCLUDED.created_at END, "
+                    "user_id = EXCLUDED.user_id, "
+                    "session_id = EXCLUDED.session_id, "
+                    "p256dh = EXCLUDED.p256dh, "
+                    "auth = EXCLUDED.auth, "
+                    "user_agent = EXCLUDED.user_agent, "
+                    "is_active = 1, "
+                    "failure_count = 0, "
+                    "last_success_at = NULL, "
+                    "updated_at = EXCLUDED.updated_at"
+                )
+                if is_pg:
+                    upsert_sql += " RETURNING id"
+                cursor.execute(upsert_sql, (new_id, user_id, sess_id, endpoint, p256dh_val, auth_val, ua, now_iso, now_iso))
+                if is_pg:
+                    ret_row = cursor.fetchone()
+                    sub_id = str(dict(ret_row).get("id") or new_id) if ret_row else new_id
+                else:
+                    cursor.execute("SELECT id FROM push_subscriptions WHERE endpoint = ? AND user_id = ? LIMIT 1", (endpoint, user_id))
+                    ret_row = cursor.fetchone()
+                    if not ret_row:
+                        conn.rollback()
+                        conn.close()
+                        return self.send_json(409, {"success": False, "error": "Subscription conflict; please retry", "code": "SUBSCRIPTION_CONFLICT"}, headers=no_store)
+                    sub_id = str(dict(ret_row).get("id") or new_id)
+                conn.commit()
+                conn.close()
+                return self.send_json(201, {"success": True, "id": sub_id, "active": True}, headers=no_store)
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                conn.close()
+                print("Push subscribe error:", type(exc).__name__)
+                return self.send_json(500, {"success": False, "error": "Could not save push subscription", "code": "SUBSCRIPTION_ERROR"}, headers=no_store)
+
+        if path == "/api/push/unsubscribe":
+            no_store = {"Cache-Control": "private, no-store"}
+            user, _ = _require_user_session_for_push(self, body)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
+            user_id = user["id"]
+            if not rate_limiter.check_rate_limit(f"push_unsub:{user_id}", max_requests=30, window_seconds=60):
+                return self.send_json(429, {"success": False, "error": "Too many requests", "code": "RATE_LIMITED"}, headers=no_store)
+
+            if not isinstance(body, dict):
+                return self.send_json(400, {"success": False, "error": "Invalid request body", "code": "INVALID_INPUT"}, headers=no_store)
+            unsub_all = bool(body.get("all") is True)
+            raw_endpoint = body.get("endpoint")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            conn = get_db()
+            try:
+                cursor = conn.cursor()
+                removed = False
+                if unsub_all:
+                    cur = cursor.execute(
+                        "UPDATE push_subscriptions SET is_active = 0, session_id = NULL, updated_at = ? "
+                        "WHERE user_id = ? AND is_active = 1",
+                        (now_iso, user_id),
+                    )
+                    removed = bool(cur is not None and (cur.rowcount or 0) > 0)
+                else:
+                    if not isinstance(raw_endpoint, str) or not raw_endpoint.strip():
+                        return self.send_json(400, {"success": False, "error": "endpoint required", "code": "INVALID_ENDPOINT"}, headers=no_store)
+                    endpoint_clean = raw_endpoint.strip()
+                    if len(endpoint_clean) > 2048:
+                        return self.send_json(400, {"success": False, "error": "Invalid push endpoint", "code": "INVALID_ENDPOINT"}, headers=no_store)
+                    canon_endpoint = _validate_push_endpoint(endpoint_clean, resolve_dns=False)
+                    if canon_endpoint and canon_endpoint != endpoint_clean:
+                        cur = cursor.execute(
+                            "UPDATE push_subscriptions SET is_active = 0, session_id = NULL, updated_at = ? "
+                            "WHERE user_id = ? AND endpoint IN (?, ?) AND is_active = 1",
+                            (now_iso, user_id, canon_endpoint, endpoint_clean),
+                        )
+                    else:
+                        target_ep = canon_endpoint or endpoint_clean
+                        cur = cursor.execute(
+                            "UPDATE push_subscriptions SET is_active = 0, session_id = NULL, updated_at = ? "
+                            "WHERE user_id = ? AND endpoint = ? AND is_active = 1",
+                            (now_iso, user_id, target_ep),
+                        )
+                    removed = bool(cur is not None and (cur.rowcount or 0) > 0)
+                conn.commit()
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("Push unsubscribe error:", type(exc).__name__)
+                return self.send_json(500, {"success": False, "error": "Could not update push subscription", "code": "UNSUBSCRIBE_ERROR"}, headers=no_store)
+            finally:
+                conn.close()
+            return self.send_json(200, {"success": True, "removed": removed}, headers=no_store)
+
+        if path == "/api/push/preferences":
+            no_store = {"Cache-Control": "private, no-store"}
+            user, _ = _require_user_session_for_push(self, body)
+            if not user:
+                return self.send_json(401, {"success": False, "error": "Authentication required", "code": "UNAUTHORIZED"}, headers=no_store)
+            user_id = user["id"]
+            if not rate_limiter.check_rate_limit(f"push_prefs:{user_id}", max_requests=30, window_seconds=60):
+                return self.send_json(429, {"success": False, "error": "Too many requests", "code": "RATE_LIMITED"}, headers=no_store)
+
+            updates, err = _validate_notification_prefs_payload(body)
+            if err:
+                return self.send_json(400, {"success": False, "error": err, "code": "INVALID_PREFERENCES"}, headers=no_store)
+
+            conn = get_db()
+            is_pg = isinstance(conn, PostgresConnectionWrapper)
+            try:
+                cursor = conn.cursor()
+                if is_pg:
+                    cursor.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
+                else:
+                    conn.execute("BEGIN IMMEDIATE")
+                current = _load_notification_prefs(cursor, user_id)
+                merged = {
+                    "dm_enabled": updates["dm_enabled"] if "dm_enabled" in updates else (1 if current["dm_enabled"] else 0),
+                    "reaction_enabled": updates["reaction_enabled"] if "reaction_enabled" in updates else (1 if current["reaction_enabled"] else 0),
+                    "daily_reminder_enabled": updates["daily_reminder_enabled"] if "daily_reminder_enabled" in updates else (1 if current["daily_reminder_enabled"] else 0),
+                    "reminder_hour_local": updates.get("reminder_hour_local", current["reminder_hour_local"]),
+                    "timezone": updates.get("timezone", current["timezone"]),
+                    "quiet_start_hour": updates.get("quiet_start_hour", current["quiet_start_hour"]),
+                    "quiet_end_hour": updates.get("quiet_end_hour", current["quiet_end_hour"]),
+                }
+                now_iso = datetime.now(timezone.utc).isoformat()
+                cursor.execute(
+                    "INSERT INTO notification_preferences "
+                    "(user_id, dm_enabled, reaction_enabled, daily_reminder_enabled, reminder_hour_local, timezone, quiet_start_hour, quiet_end_hour, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (user_id) DO UPDATE SET "
+                    "dm_enabled = EXCLUDED.dm_enabled, "
+                    "reaction_enabled = EXCLUDED.reaction_enabled, "
+                    "daily_reminder_enabled = EXCLUDED.daily_reminder_enabled, "
+                    "reminder_hour_local = EXCLUDED.reminder_hour_local, "
+                    "timezone = EXCLUDED.timezone, "
+                    "quiet_start_hour = EXCLUDED.quiet_start_hour, "
+                    "quiet_end_hour = EXCLUDED.quiet_end_hour, "
+                    "updated_at = EXCLUDED.updated_at",
+                    (
+                        user_id,
+                        merged["dm_enabled"],
+                        merged["reaction_enabled"],
+                        merged["daily_reminder_enabled"],
+                        merged["reminder_hour_local"],
+                        merged["timezone"],
+                        merged["quiet_start_hour"],
+                        merged["quiet_end_hour"],
+                        now_iso,
+                    ),
+                )
+                conn.commit()
+                saved_prefs = _load_notification_prefs(cursor, user_id)
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print("Push preferences error:", type(exc).__name__)
+                return self.send_json(500, {"success": False, "error": "Could not save notification preferences", "code": "PREFERENCES_ERROR"}, headers=no_store)
+            finally:
+                conn.close()
+            return self.send_json(200, {"success": True, "preferences": saved_prefs}, headers=no_store)
 
         if path == "/api/chat/attachments":
             user = get_current_user(self.headers, body, require_session=True)
@@ -26847,6 +27545,7 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
                 # Password changes invalidate every existing bearer session. No new
                 # token is issued here, so the caller must sign in again.
+                _deactivate_push_subs_for_sessions(conn.cursor(), user_id=user["id"])
                 conn.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
                 conn.commit()
             except Exception:
@@ -27079,6 +27778,22 @@ class KandidHandler(SimpleHTTPRequestHandler):
                         cursor.execute("DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
                         cursor.execute("DELETE FROM community_room_messages WHERE user_id = ?", (user_id,))
                     cursor.execute("DELETE FROM notifications WHERE user_id = ?", (user_id,))
+                    try:
+                        if is_pg:
+                            cursor.execute("SAVEPOINT sp_push_del_cleanup")
+                        cursor.execute("DELETE FROM push_delivery_outbox WHERE user_id = ?", (user_id,))
+                        cursor.execute("DELETE FROM push_subscriptions WHERE user_id = ?", (user_id,))
+                        cursor.execute("DELETE FROM notification_preferences WHERE user_id = ?", (user_id,))
+                        if is_pg:
+                            cursor.execute("RELEASE SAVEPOINT sp_push_del_cleanup")
+                    except Exception as push_exc:
+                        if is_pg:
+                            try:
+                                cursor.execute("ROLLBACK TO SAVEPOINT sp_push_del_cleanup")
+                                cursor.execute("RELEASE SAVEPOINT sp_push_del_cleanup")
+                            except Exception:
+                                pass
+                        print("Push account-delete cleanup warning:", type(push_exc).__name__)
 
                     # 5. Friendships, blocks, mutes
                     cursor.execute("DELETE FROM friendships WHERE user_id = ? OR friend_id = ?", (user_id, user_id))

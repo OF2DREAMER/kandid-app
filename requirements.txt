@@ -5,3 +5,5 @@ google-auth>=2.27.0
 # Unicode extended grapheme clusters (UAX #29) for the 150-character bio limit.
 # The browser counts with Intl.Segmenter; the server must count the same way.
 regex>=2024.4.16
+# Web Push (VAPID) delivery dependency for Phase 2+; not imported at startup.
+pywebpush>=2.0.0
