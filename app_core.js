@@ -4865,6 +4865,70 @@ async function checkIncomingInviteUrl() {
 }
 window.checkIncomingInviteUrl = checkIncomingInviteUrl;
 
+function checkIncomingMomentUrl() {
+  var fromUrl = false;
+  var momentId = '';
+  try {
+    if (window.location && window.location.search) {
+      var params = new URLSearchParams(window.location.search);
+      var raw = params.get('moment');
+      if (raw !== null) {
+        fromUrl = true;
+        momentId = String(raw).trim();
+        params.delete('moment');
+        if (window.history && window.history.replaceState) {
+          var remaining = params.toString();
+          var cleanUrl = (window.location.pathname || '/') + (remaining ? ('?' + remaining) : '') + (window.location.hash || '');
+          var _preservedState = (window.history.state && window.history.state.__kandidNav) ? window.history.state : {};
+          window.history.replaceState(_preservedState, document.title, cleanUrl);
+        }
+      }
+    }
+  } catch (e) {}
+
+  if (momentId && (momentId.length > 200 || /[\s\x00-\x1f\x7f]/.test(momentId))) {
+    momentId = '';
+  }
+
+  if (!momentId) {
+    try {
+      momentId = (sessionStorage && sessionStorage.getItem('kandid_pending_moment_id')) || '';
+      if (momentId && (momentId.length > 200 || /[\s\x00-\x1f\x7f]/.test(momentId))) {
+        sessionStorage.removeItem('kandid_pending_moment_id');
+        momentId = '';
+      }
+    } catch (e) {}
+  }
+
+  if (!momentId) return false;
+
+  var isAuthed = Boolean(
+    state &&
+    state.currentUser &&
+    (typeof _hasActiveAuthToken === 'function' ? _hasActiveAuthToken() : Boolean(state.token))
+  );
+
+  if (!isAuthed) {
+    try {
+      if (sessionStorage) sessionStorage.setItem('kandid_pending_moment_id', momentId);
+    } catch (e) {}
+    if (fromUrl && typeof showToast === 'function') {
+      showToast('Sign in to view this moment');
+    }
+    return false;
+  }
+
+  try {
+    if (sessionStorage) sessionStorage.removeItem('kandid_pending_moment_id');
+  } catch (e) {}
+  if (typeof openMomentDetailModal === 'function') {
+    openMomentDetailModal(momentId);
+    return true;
+  }
+  return false;
+}
+window.checkIncomingMomentUrl = checkIncomingMomentUrl;
+
 async function submitTransferOwnership() {
   var commId = state.opsActiveCommunityId || state.activeCommunityId;
   var targetEl = document.getElementById('opsTransferTarget');
@@ -15063,7 +15127,7 @@ async function triggerStoryShare(platform) {
   var m = activeStoryMoment;
   closeStoryShareModal();
 
-  var shareUrl = window.location.origin + (m.id ? ('/?moment=' + m.id) : '');
+  var shareUrl = window.location.origin + (m.id ? ('/?moment=' + encodeURIComponent(m.id)) : '');
   var vibeText = document.getElementById('storyModalVibe') ? document.getElementById('storyModalVibe').textContent.replace(/"/g, '') : 'Real moments, shared just as they happened.';
   var viralCaption = 'Kindid · Unfiltered\n"' + vibeText + '"\nView on Kindid: ' + shareUrl;
 
@@ -16210,6 +16274,9 @@ window.handleGoogleCredentialResponse = async function(response) {
                 await loadYouScreen();
                 await loadNotifications();
                 await loadChatConversations();
+                if (typeof checkIncomingMomentUrl === 'function') {
+                    checkIncomingMomentUrl();
+                }
                 return;
             }
 
@@ -16975,6 +17042,9 @@ window.submitFinalOnboarding = async function() {
             if (typeof checkIncomingInviteUrl === 'function') {
                 checkIncomingInviteUrl();
             }
+            if (typeof checkIncomingMomentUrl === 'function') {
+                checkIncomingMomentUrl();
+            }
         } else {
             showToast('Activation error: ' + (res ? (res.error || res.message) : 'Please try again'));
             if (btn) {
@@ -17210,6 +17280,9 @@ window.submitUserLogin = async function() {
             if (typeof checkIncomingInviteUrl === 'function') {
                 checkIncomingInviteUrl();
             }
+            if (typeof checkIncomingMomentUrl === 'function') {
+                checkIncomingMomentUrl();
+            }
         } else {
             var errMsg = (res && res.error) ? res.error : 'Invalid username or password.';
             if (window.KandidObservability) {
@@ -17390,6 +17463,9 @@ window.submitResetPassword = async function() {
         await loadYouScreen();
         await loadNotifications();
         await loadChatConversations();
+        if (typeof checkIncomingMomentUrl === 'function') {
+            checkIncomingMomentUrl();
+        }
     } else {
         showToast(res && res.error ? res.error : 'Could not reset password.');
     }
@@ -17443,6 +17519,9 @@ document.addEventListener('DOMContentLoaded', async function() {
     }
     if (state.activeScreen === 'feed' && typeof handleNewUserFeedEntry === 'function') {
         handleNewUserFeedEntry();
+    }
+    if (typeof checkIncomingMomentUrl === 'function') {
+        checkIncomingMomentUrl();
     }
 });
 
@@ -18333,6 +18412,11 @@ function logoutUser() {
   }
   state.chatPendingSends = {};
   state._chatNeedsDomReconcileFor = null;
+  try {
+    if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+      sessionStorage.removeItem('kandid_pending_moment_id');
+    }
+  } catch (e) {}
   state._savedMomentIds = {};
   state._savedMomentsLoaded = false;
   state._savedMomentsCache = [];
