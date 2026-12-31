@@ -2304,6 +2304,144 @@ def _moment_ref(value):
     return value.strip(), False
 
 
+_UNSAFE_CAPTION_BIDI_CHARS = frozenset({
+    "\u061c",  # Arabic Letter Mark
+    "\u200e",  # Left-to-Right Mark
+    "\u200f",  # Right-to-Left Mark
+    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",  # Bidi embedding/override
+    "\u2066", "\u2067", "\u2068", "\u2069",  # Bidi isolates
+})
+
+
+def _caption_has_unsafe_control(text):
+    """Reject ASCII/C1 controls (Cc) and bidi control chars while preserving ZWJ emoji & combining marks."""
+    for ch in text:
+        if ch in _UNSAFE_CAPTION_BIDI_CHARS or unicodedata.category(ch) == "Cc":
+            return True
+    return False
+
+
+def _encode_saved_moment_cursor(saved_at, post_id):
+    raw = json.dumps([str(saved_at or ""), str(post_id or "")], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_saved_moment_cursor(token):
+    if not token:
+        return None
+    if not isinstance(token, str) or len(token) > 512:
+        raise ValueError("Invalid cursor")
+    padded = token + ("=" * ((4 - len(token) % 4) % 4))
+    payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    if not isinstance(payload, list) or len(payload) != 2:
+        raise ValueError("Invalid cursor")
+    ts, pid = payload
+    if not isinstance(ts, str) or not isinstance(pid, str) or not pid:
+        raise ValueError("Invalid cursor")
+    return (ts, pid)
+
+
+def _check_moment_view_access(cursor, post, user_id):
+    """Return (allowed, comm_row) matching GET /api/moment/<id> authorization rules.
+
+    Unauthorized and missing moments are treated identically by callers (404) so
+    private/secret existence is never revealed. Campus strings are never used as
+    authorization inputs.
+    """
+    if not post:
+        return (False, None)
+    moment_id = post.get("id") or ""
+    if (post.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+        return (False, None)
+    if (post.get("drop_id") or "").strip():
+        return (False, None)
+
+    primary_comm_ref = (post.get("primary_community_id") or "").strip()
+    context_comm_ref = (post.get("context_community_id") or "").strip()
+    cluster_row = None
+    cluster_comm_ref = ""
+    cluster_id = (post.get("cluster_id") or "").strip()
+    if cluster_id:
+        cursor.execute(
+            "SELECT community_id, visibility FROM moment_clusters WHERE id = ?",
+            (cluster_id,),
+        )
+        cluster_fetch = cursor.fetchone()
+        if cluster_fetch:
+            cluster_row = dict(cluster_fetch)
+            cluster_comm_ref = (cluster_row.get("community_id") or "").strip()
+
+    assoc_refs = []
+    for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
+        if ref and ref not in assoc_refs:
+            assoc_refs.append(ref)
+
+    comm_rows = {}
+    missing_assoc = False
+    for ref in assoc_refs:
+        crow = resolve_community_canonical(cursor, ref)
+        if crow:
+            comm_rows[ref] = dict(crow)
+        else:
+            missing_assoc = True
+
+    comm_row = None
+    for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
+        if ref and ref in comm_rows:
+            comm_row = comm_rows[ref]
+            break
+
+    is_owner = post.get("user_id") == user_id
+    if not is_owner:
+        cursor.execute("""
+            SELECT 1 FROM blocks
+            WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
+            LIMIT 1
+        """, (user_id, post.get("user_id", ""), post.get("user_id", ""), user_id))
+        if cursor.fetchone():
+            return (False, None)
+
+        if str(post.get("is_private") or "0").lower() in ("1", "true"):
+            return (False, None)
+
+        cursor.execute(
+            "SELECT 1 FROM moment_cluster_members WHERE moment_id = ? AND participation_type = 'perspective' LIMIT 1",
+            (moment_id,),
+        )
+        if cursor.fetchone():
+            return (False, None)
+
+        if missing_assoc:
+            return (False, None)
+
+        for ref in assoc_refs:
+            assoc_row = comm_rows[ref]
+            if (assoc_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+                return (False, None)
+            if (assoc_row.get("visibility") or "").lower() in ("private", "secret"):
+                cursor.execute(
+                    "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
+                    (assoc_row["id"], user_id),
+                )
+                is_member = bool(cursor.fetchone())
+                is_suspended = is_user_community_suspended(cursor, assoc_row["id"], user_id)
+                if (not is_member and assoc_row.get("creator_id") != user_id) or is_suspended:
+                    return (False, None)
+
+        if not assoc_refs:
+            if cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
+                cursor.execute(
+                    "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? LIMIT 1",
+                    (cluster_id, user_id),
+                )
+                if not cursor.fetchone():
+                    return (False, None)
+            elif (post.get("circle") or "").lower() == "community":
+                return (False, None)
+
+    return (True, comm_row)
+
+
 def _moment_reaction_access_denial(post, user, cursor):
     """Return (status, payload) when the viewer may not react, else None.
 
@@ -6936,6 +7074,21 @@ def _init_db_schema(conn, cursor, is_pg):
 
     if "audio_url" not in posts_columns:
         cursor.execute("ALTER TABLE posts ADD COLUMN audio_url TEXT DEFAULT ''")
+    _ensure_column(cursor, is_pg, posts_columns, "posts", "edited_at", "TEXT DEFAULT ''")
+
+    # Private saved moments (bookmarks) — zero vanity counts exposed
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS saved_moments (
+        user_id TEXT NOT NULL,
+        post_id TEXT NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (user_id, post_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
+    );
+    ''')
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_saved_moments_user_created ON saved_moments(user_id, created_at DESC)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_saved_moments_post ON saved_moments(post_id)")
 
     # Seed Colleges
     cursor.execute("SELECT COUNT(*) FROM colleges")
@@ -13955,136 +14108,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
 
             post = dict(row)
-            if (post.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+            allowed, comm_row = _check_moment_view_access(cursor, post, user_id)
+            if not allowed:
                 conn.close()
                 return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
 
-            # /api/feed excludes Drop moments from every feed, so a deep link
-            # must not become an alternate retrieval path for them.
-            if (post.get("drop_id") or "").strip():
-                conn.close()
-                return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-
-            # Explicit community associations only: primary_community_id,
-            # context_community_id and moment_clusters.community_id. Every
-            # association is resolved and authorized on its own and all of them
-            # must pass, so a public association can never mask a private or
-            # secret one. posts.campus, users.campus, display names and string
-            # similarity are never authorization inputs: a personal campus
-            # moment stays readable even when its campus string equals a
-            # private or secret community name, and a legacy circle='community'
-            # row without an explicit association is treated as orphaned (404
-            # for non-owners) rather than matched by campus name.
-            primary_comm_ref = (post.get("primary_community_id") or "").strip()
-            context_comm_ref = (post.get("context_community_id") or "").strip()
-            cluster_row = None
-            cluster_comm_ref = ""
-            cluster_id = (post.get("cluster_id") or "").strip()
-            if cluster_id:
-                cursor.execute(
-                    "SELECT community_id, visibility FROM moment_clusters WHERE id = ?",
-                    (cluster_id,),
-                )
-                cluster_fetch = cursor.fetchone()
-                if cluster_fetch:
-                    cluster_row = dict(cluster_fetch)
-                    cluster_comm_ref = (cluster_row.get("community_id") or "").strip()
-
-            # One authorization check per distinct association: the same
-            # community referenced by primary, context and cluster is checked
-            # once, and no check depends on resolution order.
-            assoc_refs = []
-            for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
-                if ref and ref not in assoc_refs:
-                    assoc_refs.append(ref)
-
-            # An explicit reference may hold a community id or - legacy capture
-            # data - the community's exact name. Resolution comes from the
-            # explicit reference itself, never from the post's campus string.
-            comm_rows = {}
-            missing_assoc = False
-            for ref in assoc_refs:
-                crow = resolve_community_canonical(cursor, ref)
-                if crow:
-                    comm_rows[ref] = dict(crow)
-                else:
-                    missing_assoc = True
-
-            # Community surfaced in the response (primary, else context, else
-            # the cluster's community). Presentation only - never access.
-            comm_row = None
-            for ref in (primary_comm_ref, context_comm_ref, cluster_comm_ref):
-                if ref and ref in comm_rows:
-                    comm_row = comm_rows[ref]
-                    break
-
-            is_owner = post.get("user_id") == user_id
-            if not is_owner:
-                # Bidirectional block policy, matching /api/feed and /api/react.
-                cursor.execute("""
-                    SELECT 1 FROM blocks
-                    WHERE (user_id = ? AND blocked_user_id = ?) OR (user_id = ? AND blocked_user_id = ?)
-                    LIMIT 1
-                """, (user_id, post.get("user_id", ""), post.get("user_id", ""), user_id))
-                if cursor.fetchone():
-                    conn.close()
-                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-
-                if str(post.get("is_private") or "0").lower() in ("1", "true"):
-                    conn.close()
-                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-
-                # Perspective moments are deliberately excluded from feeds.
-                cursor.execute(
-                    "SELECT 1 FROM moment_cluster_members WHERE moment_id = ? AND participation_type = 'perspective' LIMIT 1",
-                    (moment_id,),
-                )
-                if cursor.fetchone():
-                    conn.close()
-                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-
-                # An explicitly referenced community that no longer exists is
-                # inaccessible rather than silently falling back to public.
-                if missing_assoc:
-                    conn.close()
-                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-
-                # Every explicit community association must pass its own
-                # moderation and visibility/membership rules. A public
-                # association is not a licence for a private/secret one.
-                for ref in assoc_refs:
-                    assoc_row = comm_rows[ref]
-                    if (assoc_row.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
-                        conn.close()
-                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-                    if (assoc_row.get("visibility") or "").lower() in ("private", "secret"):
-                        cursor.execute(
-                            "SELECT 1 FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'active' LIMIT 1",
-                            (assoc_row["id"], user_id),
-                        )
-                        is_member = bool(cursor.fetchone())
-                        is_suspended = is_user_community_suspended(cursor, assoc_row["id"], user_id)
-                        if (not is_member and assoc_row.get("creator_id") != user_id) or is_suspended:
-                            conn.close()
-                            return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-
-                if not assoc_refs:
-                    if cluster_row and (cluster_row.get("visibility") or "").lower() in ("private", "secret"):
-                        # Private/secret context cluster with no community row:
-                        # restrict to actual cluster participants.
-                        cursor.execute(
-                            "SELECT 1 FROM moment_cluster_members WHERE cluster_id = ? AND user_id = ? LIMIT 1",
-                            (cluster_id, user_id),
-                        )
-                        if not cursor.fetchone():
-                            conn.close()
-                            return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-                    elif (post.get("circle") or "").lower() == "community":
-                        # Orphaned community post without a resolvable
-                        # community association.
-                        conn.close()
-                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
-
+            cursor.execute("SELECT 1 FROM saved_moments WHERE user_id = ? AND post_id = ? LIMIT 1", (user_id, moment_id))
+            is_saved = bool(cursor.fetchone())
             cursor.execute("SELECT emoji, COUNT(*) AS cnt FROM reactions WHERE post_id = ? GROUP BY emoji", (moment_id,))
             realmojis = {r["emoji"]: r["cnt"] for r in cursor.fetchall()}
             conn.close()
@@ -14113,8 +14143,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "exif_shutter": post.get("exif_shutter", ""),
                     "circle": post.get("circle", ""),
                     "created_at": post.get("created_at", ""),
+                    "edited_at": post.get("edited_at") or "",
                     "timeAgo": format_time_ago(post.get("created_at", "")),
                     "realmojis": realmojis,
+                    "is_saved": is_saved,
                     "primary_community_id": post.get("primary_community_id", ""),
                     "context_community_id": post.get("context_community_id", ""),
                     "community_name": comm_row.get("name", "") if comm_row else "",
@@ -16773,6 +16805,8 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     "region": m["region"],
                     "locationCity": m["location_city"],
                     "createdAt": m["created_at"],
+                    "edited_at": m.get("edited_at") or "",
+                    "editedAt": m.get("edited_at") or "",
                     "timeAgo": time_ago,
                     "exif": {
                         "iso": m.get("exif_iso", "ISO 400"),
@@ -16787,6 +16821,148 @@ class KandidHandler(SimpleHTTPRequestHandler):
                 "success": True,
                 "moments": moments
             })
+
+        if path == "/api/me/saved-moments":
+            no_store = {"Cache-Control": "private, no-store"}
+            user = get_current_user(self.headers)
+            if not user:
+                return self.send_json(401, {"error": "Unauthenticated", "success": False, "code": "UNAUTHORIZED"}, headers=no_store)
+            user_id = user["id"]
+
+            raw_limit = query.get("limit", ["50"])[0]
+            try:
+                page_limit = int(raw_limit)
+            except (TypeError, ValueError):
+                return self.send_json(400, {"error": "Invalid limit", "success": False, "code": "INVALID_LIMIT"}, headers=no_store)
+            page_limit = max(1, min(100, page_limit))
+
+            raw_cursor = query.get("cursor", [""])[0].strip()
+            try:
+                cur_key = _decode_saved_moment_cursor(raw_cursor) if raw_cursor else None
+            except Exception:
+                return self.send_json(400, {"error": "Invalid cursor", "success": False, "code": "INVALID_CURSOR"}, headers=no_store)
+
+            conn = get_db()
+            cursor = conn.cursor()
+            batch_size = max(page_limit * 2, 100)
+            max_scan = 2000
+            scanned = 0
+            scan_exhausted = False
+            accessible = []
+            scan_cursor = cur_key
+
+            while len(accessible) < page_limit + 1 and scanned < max_scan:
+                remaining_scan = max_scan - scanned
+                fetch_n = min(batch_size, remaining_scan)
+                if scan_cursor is not None:
+                    cursor.execute("""
+                        SELECT p.*, s.created_at AS saved_at
+                        FROM saved_moments s
+                        JOIN posts p ON p.id = s.post_id
+                        WHERE s.user_id = ?
+                          AND (s.created_at < ? OR (s.created_at = ? AND s.post_id < ?))
+                        ORDER BY s.created_at DESC, s.post_id DESC
+                        LIMIT ?
+                    """, (user_id, scan_cursor[0], scan_cursor[0], scan_cursor[1], fetch_n))
+                else:
+                    cursor.execute("""
+                        SELECT p.*, s.created_at AS saved_at
+                        FROM saved_moments s
+                        JOIN posts p ON p.id = s.post_id
+                        WHERE s.user_id = ?
+                        ORDER BY s.created_at DESC, s.post_id DESC
+                        LIMIT ?
+                    """, (user_id, fetch_n))
+                rows = [dict(r) for r in cursor.fetchall()]
+                if not rows:
+                    scan_exhausted = True
+                    break
+
+                for post in rows:
+                    scanned += 1
+                    scan_cursor = (post.get("saved_at") or "", post.get("id") or "")
+                    allowed, comm_row = _check_moment_view_access(cursor, post, user_id)
+                    if allowed:
+                        accessible.append((post, comm_row))
+                        if len(accessible) >= page_limit + 1:
+                            break
+
+                if len(accessible) >= page_limit + 1:
+                    break
+                if len(rows) < fetch_n:
+                    scan_exhausted = True
+                    break
+
+            has_more = False
+            next_cursor = ""
+            if len(accessible) > page_limit:
+                accessible = accessible[:page_limit]
+                last_post = accessible[-1][0]
+                has_more = True
+                next_cursor = _encode_saved_moment_cursor(last_post.get("saved_at") or "", last_post.get("id") or "")
+            elif not scan_exhausted and scan_cursor is not None:
+                has_more = True
+                next_cursor = _encode_saved_moment_cursor(scan_cursor[0], scan_cursor[1])
+
+            reactions_by_post = {}
+            if accessible:
+                post_ids = [p["id"] for p, _ in accessible]
+                placeholders = ",".join("?" for _ in post_ids)
+                cursor.execute(
+                    f"SELECT post_id, emoji, COUNT(*) AS cnt FROM reactions WHERE post_id IN ({placeholders}) GROUP BY post_id, emoji",
+                    tuple(post_ids),
+                )
+                for rr in cursor.fetchall():
+                    pid = rr["post_id"]
+                    reactions_by_post.setdefault(pid, {})[rr["emoji"]] = rr["cnt"]
+
+            conn.close()
+
+            moments = []
+            saved_ids = []
+            for post, comm_row in accessible:
+                _strip_private_location(post)
+                pid = post.get("id", "")
+                saved_ids.append(pid)
+                moments.append({
+                    "id": pid,
+                    "user_id": post.get("user_id", ""),
+                    "author_name": post.get("author_name", ""),
+                    "author_handle": post.get("author_handle", ""),
+                    "avatar_url": post.get("avatar_url", ""),
+                    "avatar_letter": post.get("avatar_letter", "K"),
+                    "campus": post.get("campus", ""),
+                    "location_city": post.get("location_city", ""),
+                    "caption": post.get("caption", ""),
+                    "main_img": post.get("main_img", ""),
+                    "mediaUrl": post.get("main_img", ""),
+                    "pip_img": post.get("pip_img", ""),
+                    "pipUrl": post.get("pip_img", ""),
+                    "audio_url": post.get("audio_url", ""),
+                    "audio_vibe": post.get("audio_vibe", ""),
+                    "audio_duration": post.get("audio_duration", ""),
+                    "exif_iso": post.get("exif_iso", ""),
+                    "exif_aperture": post.get("exif_aperture", ""),
+                    "exif_shutter": post.get("exif_shutter", ""),
+                    "circle": post.get("circle", ""),
+                    "created_at": post.get("created_at", ""),
+                    "edited_at": post.get("edited_at") or "",
+                    "saved_at": post.get("saved_at") or "",
+                    "timeAgo": format_time_ago(post.get("created_at", "")),
+                    "realmojis": reactions_by_post.get(pid, {}),
+                    "is_saved": True,
+                    "primary_community_id": post.get("primary_community_id", ""),
+                    "context_community_id": post.get("context_community_id", ""),
+                    "community_name": comm_row.get("name", "") if comm_row else "",
+                })
+
+            return self.send_json(200, {
+                "success": True,
+                "saved_ids": saved_ids,
+                "moments": moments,
+                "has_more": has_more,
+                "next_cursor": next_cursor,
+            }, headers=no_store)
 
         if path == "/api/me/memories":
             user = get_current_user(self.headers)
@@ -24810,9 +24986,158 @@ class KandidHandler(SimpleHTTPRequestHandler):
             conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
             conn.execute("DELETE FROM reactions WHERE post_id = ?", (post_id,))
             conn.execute("DELETE FROM moment_cluster_members WHERE moment_id = ?", (post_id,))
+            conn.execute("DELETE FROM saved_moments WHERE post_id = ?", (post_id,))
             conn.commit()
             conn.close()
             return self.send_json(200, {"success": True, "message": "Moment deleted successfully"})
+
+        if path == "/api/moments/edit":
+            no_store = {"Cache-Control": "private, no-store"}
+            user = get_current_user(self.headers)
+            if not user:
+                return self.send_json(401, {"error": "Unauthenticated", "success": False, "code": "UNAUTHORIZED"}, headers=no_store)
+            user_id = user["id"]
+            if not rate_limiter.check_rate_limit(f"moments_edit:{user_id}", max_requests=30, window_seconds=60):
+                return self.send_json(429, {"error": "Too many edits. Please wait a moment.", "success": False, "code": "RATE_LIMITED"}, headers=no_store)
+
+            raw_post_id = body.get("postId") if body.get("postId") is not None else body.get("post_id")
+            if not isinstance(raw_post_id, str) or not raw_post_id.strip():
+                return self.send_json(400, {"error": "postId required", "success": False, "code": "INVALID_POST_ID"}, headers=no_store)
+            post_id = raw_post_id.strip()
+
+            raw_caption = body.get("caption")
+            if raw_caption is None or not isinstance(raw_caption, str):
+                return self.send_json(400, {"error": "Caption must be a string", "success": False, "code": "INVALID_CAPTION"}, headers=no_store)
+            caption = raw_caption.strip()
+            if len(caption) > 280:
+                return self.send_json(400, {"error": "Caption must be 280 characters or fewer", "success": False, "code": "INVALID_CAPTION"}, headers=no_store)
+            if _caption_has_unsafe_control(caption):
+                return self.send_json(400, {"error": "Caption contains invalid control characters", "success": False, "code": "INVALID_CAPTION"}, headers=no_store)
+
+            conn = get_db()
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, user_id, moderation_status, drop_id FROM posts WHERE id = ?", (post_id,))
+            post = cursor.fetchone()
+            if not post:
+                conn.close()
+                return self.send_json(404, {"error": "Moment not found", "success": False, "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+            post_dict = dict(post)
+            if (post_dict.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+                conn.close()
+                return self.send_json(404, {"error": "Moment not found", "success": False, "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+            if (post_dict.get("drop_id") or "").strip():
+                conn.close()
+                return self.send_json(404, {"error": "Moment not found", "success": False, "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+            if post_dict.get("user_id") != user_id:
+                conn.close()
+                return self.send_json(403, {"error": "Unauthorized to edit this moment", "success": False, "code": "FORBIDDEN"}, headers=no_store)
+
+            edited_at = datetime.now(timezone.utc).isoformat()
+            cursor.execute(
+                "UPDATE posts SET caption = ?, edited_at = ? WHERE id = ? AND user_id = ?",
+                (caption, edited_at, post_id, user_id),
+            )
+            if cursor.rowcount == 0:
+                conn.rollback()
+                conn.close()
+                return self.send_json(404, {"error": "Moment not found", "success": False, "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+            conn.commit()
+            conn.close()
+            return self.send_json(200, {
+                "success": True,
+                "moment": {
+                    "id": post_id,
+                    "caption": caption,
+                    "edited_at": edited_at,
+                },
+            }, headers=no_store)
+
+        if path == "/api/moments/save":
+            no_store = {"Cache-Control": "private, no-store"}
+            user = get_current_user(self.headers)
+            if not user:
+                return self.send_json(401, {"error": "Unauthenticated", "success": False, "code": "UNAUTHORIZED"}, headers=no_store)
+            user_id = user["id"]
+            if not rate_limiter.check_rate_limit(f"moments_save:{user_id}", max_requests=60, window_seconds=60):
+                return self.send_json(429, {"error": "Too many save actions. Please wait a moment.", "success": False, "code": "RATE_LIMITED"}, headers=no_store)
+
+            raw_post_id = body.get("postId") if body.get("postId") is not None else body.get("post_id")
+            if not isinstance(raw_post_id, str) or not raw_post_id.strip():
+                return self.send_json(400, {"error": "postId required", "success": False, "code": "INVALID_POST_ID"}, headers=no_store)
+            post_id = raw_post_id.strip()
+
+            explicit_saved = body.get("saved")
+            if explicit_saved is not None and not isinstance(explicit_saved, bool):
+                return self.send_json(400, {"error": "saved must be a boolean", "success": False, "code": "INVALID_SAVED"}, headers=no_store)
+
+            conn = get_db()
+            is_pg = isinstance(conn, PostgresConnectionWrapper)
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM saved_moments WHERE user_id = ? AND post_id = ? LIMIT 1", (user_id, post_id))
+            currently_saved = bool(cursor.fetchone())
+            target_saved = (not currently_saved) if explicit_saved is None else explicit_saved
+
+            if target_saved:
+                if is_pg:
+                    cursor.execute("SELECT * FROM posts WHERE id = ? FOR SHARE", (post_id,))
+                else:
+                    cursor.execute("SELECT * FROM posts WHERE id = ?", (post_id,))
+                row = cursor.fetchone()
+                if not row:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                allowed, _ = _check_moment_view_access(cursor, dict(row), user_id)
+                if not allowed:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    conn.close()
+                    return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                now_iso = datetime.now(timezone.utc).isoformat()
+                try:
+                    if is_pg:
+                        cursor.execute(
+                            "INSERT INTO saved_moments (user_id, post_id, created_at) "
+                            "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM posts WHERE id = ?) "
+                            "ON CONFLICT (user_id, post_id) DO NOTHING",
+                            (user_id, post_id, now_iso, post_id),
+                        )
+                    else:
+                        cursor.execute(
+                            "INSERT OR IGNORE INTO saved_moments (user_id, post_id, created_at) "
+                            "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM posts WHERE id = ?)",
+                            (user_id, post_id, now_iso, post_id),
+                        )
+                    if not is_pg and cursor.rowcount == 0:
+                        cursor.execute("SELECT 1 FROM posts WHERE id = ? LIMIT 1", (post_id,))
+                        if not cursor.fetchone():
+                            conn.rollback()
+                            conn.close()
+                            return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                except Exception as exc:
+                    if getattr(exc, "pgcode", None) == "23503" or type(exc).__name__ in ("ForeignKeyViolation", "IntegrityError"):
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        conn.close()
+                        return self.send_json(404, {"success": False, "error": "Moment not found", "code": "MOMENT_NOT_FOUND"}, headers=no_store)
+                    raise
+            else:
+                cursor.execute("DELETE FROM saved_moments WHERE user_id = ? AND post_id = ?", (user_id, post_id))
+
+            conn.commit()
+            conn.close()
+            return self.send_json(200, {
+                "success": True,
+                "postId": post_id,
+                "saved": target_saved,
+            }, headers=no_store)
 
         if path in ["/api/friends/connect", "/api/connect", "/api/friend/request"]:
             user = get_current_user(self.headers)
@@ -26634,8 +26959,13 @@ class KandidHandler(SimpleHTTPRequestHandler):
                     for pid in post_ids:
                         cursor.execute("DELETE FROM reactions WHERE post_id = ?", (pid,))
                         cursor.execute("DELETE FROM moment_cluster_members WHERE moment_id = ?", (pid,))
+                    # Delete posts before saved_moments to match POST /api/moments/save
+                    # lock order (posts -> saved_moments) and prevent PG deadlocks.
                     cursor.execute("DELETE FROM posts WHERE user_id = ?", (user_id,))
+                    for pid in post_ids:
+                        cursor.execute("DELETE FROM saved_moments WHERE post_id = ?", (pid,))
                     cursor.execute("DELETE FROM reactions WHERE user_id = ?", (user_id,))
+                    cursor.execute("DELETE FROM saved_moments WHERE user_id = ?", (user_id,))
 
                     # 3. Delete cluster memberships
                     cursor.execute("DELETE FROM moment_cluster_members WHERE user_id = ?", (user_id,))

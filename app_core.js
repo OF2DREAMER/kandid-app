@@ -13480,6 +13480,10 @@ async function loadYouScreen() {
     // Load Real Moments & Real Journal Previews
     await loadMyMoments();
     if (!_isScopedAsyncRequestCurrent(youCtx)) return;
+    if (typeof loadSavedMoments === 'function') {
+      await loadSavedMoments({ silent: true });
+      if (!_isScopedAsyncRequestCurrent(youCtx)) return;
+    }
     await loadYouJournalThumbnails();
     if (!_isScopedAsyncRequestCurrent(youCtx)) return;
     await loadProgressScreen();
@@ -13924,6 +13928,168 @@ function _updateMomentViewerCount() {
   countEl.textContent = (idx + 1) + '/' + total;
 }
 
+function _formatViewerCaptionHtml(caption) {
+  var raw = String(caption || '').trim();
+  if (!raw) return '';
+  return '<p class="moment-viewer-caption text-[12px] text-zinc-200 font-normal leading-relaxed">"' + escapeHtml(raw) + '"</p>';
+}
+
+function _isMomentSavedInState(m) {
+  if (!m || !m.id) return false;
+  var key = String(m.id);
+  if (state && state._savedMomentIds && Object.prototype.hasOwnProperty.call(state._savedMomentIds, key)) {
+    return Boolean(state._savedMomentIds[key]);
+  }
+  return Boolean(m.is_saved);
+}
+
+function _renderSavedMomentsGrid(moments, grid) {
+  if (!grid) return;
+  grid.innerHTML = '';
+  var hasMore = Boolean(state && state._savedMomentsHasMore && state._savedMomentsNextCursor);
+  if (!moments || moments.length === 0) {
+    if (!hasMore) {
+      grid.innerHTML =
+        '<div class="w-full py-6 px-4 rounded-[14px] border border-neutral-800/80 bg-[#121215] text-center space-y-1.5 flex-shrink-0">' +
+          '<div class="text-[10px] text-zinc-400 font-mono-meta tracking-wider">NO SAVED MOMENTS YET</div>' +
+          '<div class="text-[11px] text-zinc-500">Tap ⋯ on any moment to save it privately here.</div>' +
+        '</div>';
+      return;
+    }
+  } else {
+    moments.forEach(function(m) {
+      var article = document.createElement('article');
+      article.className = 'you-moment-card group';
+      var imgUrl = _safeYouMediaUrl(m.main_img || m.mediaUrl || m.media_url || m.mainImg || '');
+      var pipUrl = _safeYouMediaUrl(m.pip_img || m.pipUrl || m.pip_url || m.pipImg || '');
+      var handleStr = escapeHtml(String(m.author_handle || m.authorHandle || 'member').replace(/^@/, ''));
+      var timeStr = escapeHtml(_resolveYouMomentTime(m));
+      var mediaHtml = _buildYouMomentMediaHtml(imgUrl, pipUrl, handleStr, { isThumb: false });
+
+      article.innerHTML =
+        mediaHtml +
+        '<div class="absolute inset-0 bg-gradient-to-t from-black/85 via-transparent to-transparent pointer-events-none" aria-hidden="true"></div>' +
+        '<div class="absolute bottom-2.5 left-2.5 right-2.5 pointer-events-none">' +
+          '<p class="text-[9px] font-extrabold text-amber-400 tracking-wider uppercase">' + timeStr + '</p>' +
+          '<p class="text-xs font-bold text-white truncate mt-0.5">@' + handleStr + '</p>' +
+        '</div>';
+
+      article.onclick = function() {
+        openMomentDetail(m, moments);
+      };
+      grid.appendChild(article);
+    });
+  }
+  if (hasMore) {
+    var moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'you-moment-card flex flex-col items-center justify-center gap-1.5 border border-zinc-800 bg-zinc-950 text-amber-400 text-[10px] font-bold tracking-[0.15em] uppercase cursor-pointer flex-shrink-0';
+    moreBtn.textContent = 'LOAD MORE';
+    moreBtn.onclick = function() {
+      if (typeof loadSavedMoments === 'function') {
+        loadSavedMoments({ append: true, cursor: state._savedMomentsNextCursor });
+      }
+    };
+    grid.appendChild(moreBtn);
+  }
+}
+
+async function loadSavedMoments(opts) {
+  var isAppend = Boolean(opts && opts.append && opts.cursor);
+  var savedCtx = (typeof _beginScopedAsyncRequest === 'function')
+    ? _beginScopedAsyncRequest({ bucket: 'scoped', channel: 'youSavedMoments' })
+    : null;
+  var reqEpoch = (typeof _getFeedSessionEpoch === 'function') ? _getFeedSessionEpoch() : 0;
+  var reqToken = (typeof _getActiveAuthTokenValue === 'function') ? _getActiveAuthTokenValue() : '';
+  var url = '/api/me/saved-moments?limit=50' + (isAppend ? ('&cursor=' + encodeURIComponent(String(opts.cursor))) : '');
+  var res = null;
+  try {
+    res = await apiRequest(url);
+  } catch (e) {
+    res = null;
+  }
+  if (savedCtx && typeof _isScopedAsyncRequestCurrent === 'function' && !_isScopedAsyncRequestCurrent(savedCtx)) return null;
+  if (
+    (typeof _getFeedSessionEpoch === 'function' && _getFeedSessionEpoch() !== reqEpoch) ||
+    (typeof _getActiveAuthTokenValue === 'function' && _getActiveAuthTokenValue() !== reqToken)
+  ) {
+    return null;
+  }
+  if (!res || !res.success || !Array.isArray(res.moments)) {
+    if (!(opts && opts.silent)) showToast('Could not load saved moments');
+    return null;
+  }
+  var merged = [];
+  var seen = {};
+  if (isAppend && Array.isArray(state._savedMomentsCache)) {
+    state._savedMomentsCache.forEach(function(item) {
+      if (!item || !item.id) return;
+      var k = String(item.id);
+      if (!seen[k]) {
+        seen[k] = true;
+        merged.push(item);
+      }
+    });
+  }
+  res.moments.forEach(function(item) {
+    if (!item || !item.id) return;
+    var k = String(item.id);
+    if (!seen[k]) {
+      seen[k] = true;
+      merged.push(item);
+    }
+  });
+  var map = isAppend && state._savedMomentIds ? Object.assign({}, state._savedMomentIds) : {};
+  (Array.isArray(res.saved_ids) ? res.saved_ids : res.moments.map(function(x) { return x && x.id; })).forEach(function(id) {
+    if (id) map[String(id)] = true;
+  });
+  state._savedMomentIds = map;
+  state._savedMomentsLoaded = true;
+  state._savedMomentsCache = merged;
+  state._savedMomentsHasMore = Boolean(res.has_more && res.next_cursor);
+  state._savedMomentsNextCursor = state._savedMomentsHasMore ? String(res.next_cursor) : '';
+  res.moments.forEach(function(item) {
+    if (item && item.id) {
+      if (!state.momentCache) state.momentCache = {};
+      state.momentCache[String(item.id)] = Object.assign({}, item, { is_saved: true });
+    }
+  });
+  var grid = document.getElementById('youSavedMomentsGrid');
+  if (grid) _renderSavedMomentsGrid(merged, grid);
+  return merged;
+}
+window.loadSavedMoments = loadSavedMoments;
+
+function switchYouMomentsTab(tab) {
+  var next = tab === 'saved' ? 'saved' : 'recent';
+  state._youMomentsTab = next;
+  var recentBtn = document.getElementById('youTabRecentBtn');
+  var savedBtn = document.getElementById('youTabSavedBtn');
+  var viewAllBtn = document.getElementById('youMomentsViewAllBtn');
+  var recentGrid = document.getElementById('youMomentsGrid');
+  var savedGrid = document.getElementById('youSavedMomentsGrid');
+  var activeCls = 'px-2.5 py-1 rounded-full border border-amber-500/40 bg-amber-500/10 text-[10px] font-bold tracking-[0.15em] text-amber-400 uppercase cursor-pointer transition';
+  var idleCls = 'px-2.5 py-1 rounded-full border border-zinc-800 bg-zinc-950 text-[10px] font-bold tracking-[0.15em] text-zinc-400 uppercase cursor-pointer transition';
+  if (recentBtn) {
+    recentBtn.className = next === 'recent' ? activeCls : idleCls;
+    recentBtn.setAttribute('aria-selected', next === 'recent' ? 'true' : 'false');
+  }
+  if (savedBtn) {
+    savedBtn.className = next === 'saved' ? activeCls : idleCls;
+    savedBtn.setAttribute('aria-selected', next === 'saved' ? 'true' : 'false');
+  }
+  if (viewAllBtn) viewAllBtn.style.display = next === 'recent' ? 'flex' : 'none';
+  if (recentGrid) recentGrid.style.display = next === 'recent' ? 'flex' : 'none';
+  if (savedGrid) savedGrid.style.display = next === 'saved' ? 'flex' : 'none';
+  if (next === 'saved') {
+    if (Array.isArray(state._savedMomentsCache) && state._savedMomentsLoaded && savedGrid) {
+      _renderSavedMomentsGrid(state._savedMomentsCache, savedGrid);
+    }
+    loadSavedMoments({ silent: Boolean(state._savedMomentsLoaded) });
+  }
+}
+window.switchYouMomentsTab = switchYouMomentsTab;
+
 function _buildMomentViewerCardEl(m, cardIdx) {
   var card = document.createElement('article');
   card.className = 'moment-viewer-card moment-article bg-[#0b0b0d] border border-zinc-800/80 rounded-3xl p-2.5 flex flex-col gap-2 shadow-2xl relative select-none';
@@ -13935,10 +14101,10 @@ function _buildMomentViewerCardEl(m, cardIdx) {
   var cardTime = (typeof formatFeedCardTime === 'function')
     ? escapeHtml(rawCreated ? formatFeedCardTime(rawCreated) : formatFeedCardTime(m.timeAgo || m.time_ago || ''))
     : escapeHtml(String(m.timeAgo || m.time_ago || 'just now').toLowerCase());
-  var rawCaption = String(m.caption || '').trim();
-  var captionHtml = rawCaption
-    ? '<p class="text-[12px] text-zinc-200 font-normal leading-relaxed">"' + escapeHtml(rawCaption) + '"</p>'
+  var editedTagHtml = (m.edited_at || m.editedAt)
+    ? '<span class="moment-viewer-edited-tag text-[10px] text-zinc-500"> · Edited</span>'
     : '';
+  var captionHtml = _formatViewerCaptionHtml(m.caption);
 
   var rawMain = m.main_img || m.mediaUrl || m.media_url || m.mainImg || '';
   var rawPip = m.pip_img || m.pipUrl || m.pip_url || m.pipImg || '';
@@ -14025,7 +14191,7 @@ function _buildMomentViewerCardEl(m, cardIdx) {
           '<div class="w-6 h-6 shrink-0 rounded-full bg-zinc-800 overflow-hidden border border-zinc-700 flex items-center justify-center text-[9px]">' + avatarHtml + '</div>' +
           '<div class="min-w-0 flex flex-col leading-tight">' +
             '<span class="min-w-0 truncate text-[11px] text-zinc-300 font-semibold">@' + authorHandle + '</span>' +
-            '<span class="text-[10px] text-zinc-500 select-none shrink-0 whitespace-nowrap moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(rawCreated) + '">' + cardTime + '</span>' +
+            '<span class="moment-viewer-time-row text-[10px] text-zinc-500 select-none shrink-0 whitespace-nowrap"><span class="moment-live-timestamp" data-time-style="compact" data-created-at="' + escapeHtml(rawCreated) + '">' + cardTime + '</span>' + editedTagHtml + '</span>' +
           '</div>' +
         '</div>' +
         '<div class="shrink-0 flex items-center gap-1.5">' +
@@ -14059,7 +14225,7 @@ function _buildMomentViewerCardEl(m, cardIdx) {
 
 function closeMomentViewerSheets() {
   _momentViewerActiveSheet = '';
-  ['momentViewerSheetBackdrop', 'momentViewerMoreSheet', 'momentViewerDetailsSheet', 'momentViewerDeleteSheet'].forEach(function(id) {
+  ['momentViewerSheetBackdrop', 'momentViewerMoreSheet', 'momentViewerDetailsSheet', 'momentViewerEditSheet', 'momentViewerDeleteSheet'].forEach(function(id) {
     var el = document.getElementById(id);
     if (el) el.style.display = 'none';
   });
@@ -14106,38 +14272,242 @@ function _momentSheetRowHtml(icon, label, sub, onclickJs, isDanger) {
   );
 }
 
+function _renderMomentViewerMenuList(m) {
+  var listEl = document.getElementById('momentViewerMoreList');
+  if (!listEl || !m) return;
+  var isOwner = _isMomentOwner(m);
+  var isSaved = _isMomentSavedInState(m);
+  var safeId = jsAttr(m.id || '');
+  var saveRow = _momentSheetRowHtml(
+    isSaved ? '★' : '☆',
+    isSaved ? 'Saved' : 'Save Moment',
+    isSaved ? 'Remove from your private Saved tab' : 'Keep privately in your Profile Saved tab',
+    "toggleSaveMomentFromViewer('" + safeId + "')",
+    false
+  );
+  if (isOwner) {
+    listEl.innerHTML =
+      _momentSheetRowHtml('✎', 'Edit Moment', 'Update caption (shows Edited)', "openMomentViewerEdit('" + safeId + "')", false) +
+      saveRow +
+      _momentSheetRowHtml('↗', 'Share', 'Story card or WhatsApp Status', "closeMomentViewerSheets(); openStoryShareModal('" + safeId + "')", false) +
+      _momentSheetRowHtml('🔗', 'Copy Link', 'Copy shareable link to this moment', "copyMomentViewerLink('" + safeId + "')", false) +
+      _momentSheetRowHtml('ℹ️', 'Post Details', 'Real capture time, source & location', "openMomentViewerDetails('" + safeId + "')", false) +
+      '<div class="moment-viewer-sheet-divider my-1"></div>' +
+      _momentSheetRowHtml('🗑', 'Delete Moment', 'Remove permanently after confirmation', "openMomentViewerDeleteConfirm('" + safeId + "')", true);
+  } else {
+    listEl.innerHTML =
+      saveRow +
+      _momentSheetRowHtml('↗', 'Share', 'Story card or WhatsApp Status', "closeMomentViewerSheets(); openStoryShareModal('" + safeId + "')", false) +
+      _momentSheetRowHtml('🔗', 'Copy Link', 'Copy shareable link to this moment', "copyMomentViewerLink('" + safeId + "')", false) +
+      _momentSheetRowHtml('ℹ️', 'Post Details', 'Real capture time, source & location', "openMomentViewerDetails('" + safeId + "')", false) +
+      '<div class="moment-viewer-sheet-divider my-1"></div>' +
+      _momentSheetRowHtml('🚫', 'Hide this Moment', 'Remove from this view', "hideMomentFromViewer('" + safeId + "')", false) +
+      (m.user_id
+        ? _momentSheetRowHtml('⚑', 'Report Content', 'Send to safety team for review', "reportMomentFromViewer('" + safeId + "')", true)
+        : '');
+  }
+}
+
 function openMomentViewerMenu(momentId) {
   var m = _findViewerMoment(momentId);
   if (!m) return;
   state.activeDetailMoment = m;
   var titleEl = document.getElementById('momentViewerMoreTitle');
-  var listEl = document.getElementById('momentViewerMoreList');
   var isOwner = _isMomentOwner(m);
   if (titleEl) titleEl.textContent = isOwner ? 'Manage Moment' : 'Post Options';
-  if (listEl) {
-    var safeId = jsAttr(m.id || '');
-    if (isOwner) {
-      listEl.innerHTML =
-        _momentSheetRowHtml('↗', 'Share', 'Story card or WhatsApp Status', "closeMomentViewerSheets(); openStoryShareModal('" + safeId + "')", false) +
-        _momentSheetRowHtml('🔗', 'Copy Link', 'Copy shareable link to this moment', "copyMomentViewerLink('" + safeId + "')", false) +
-        _momentSheetRowHtml('ℹ️', 'Post Details', 'Real capture time, source & location', "openMomentViewerDetails('" + safeId + "')", false) +
-        '<div class="moment-viewer-sheet-divider my-1"></div>' +
-        _momentSheetRowHtml('🗑', 'Delete Moment', 'Remove permanently after confirmation', "openMomentViewerDeleteConfirm('" + safeId + "')", true);
-    } else {
-      listEl.innerHTML =
-        _momentSheetRowHtml('↗', 'Share', 'Story card or WhatsApp Status', "closeMomentViewerSheets(); openStoryShareModal('" + safeId + "')", false) +
-        _momentSheetRowHtml('🔗', 'Copy Link', 'Copy shareable link to this moment', "copyMomentViewerLink('" + safeId + "')", false) +
-        _momentSheetRowHtml('ℹ️', 'Post Details', 'Real capture time, source & location', "openMomentViewerDetails('" + safeId + "')", false) +
-        '<div class="moment-viewer-sheet-divider my-1"></div>' +
-        _momentSheetRowHtml('🚫', 'Hide this Moment', 'Remove from this view', "hideMomentFromViewer('" + safeId + "')", false) +
-        (m.user_id
-          ? _momentSheetRowHtml('⚑', 'Report Content', 'Send to safety team for review', "reportMomentFromViewer('" + safeId + "')", true)
-          : '');
-    }
-  }
+  _renderMomentViewerMenuList(m);
   _showMomentViewerSheet('momentViewerMoreSheet');
+  if (!state._savedMomentsLoaded && typeof loadSavedMoments === 'function') {
+    var openId = String(m.id || '');
+    loadSavedMoments({ silent: true }).then(function() {
+      if (_momentViewerActiveSheet === 'momentViewerMoreSheet' && state.activeDetailMoment && String(state.activeDetailMoment.id || '') === openId) {
+        _renderMomentViewerMenuList(state.activeDetailMoment);
+      }
+    });
+  }
 }
 window.openMomentViewerMenu = openMomentViewerMenu;
+
+function updateMomentViewerEditCount() {
+  var input = document.getElementById('momentViewerEditCaptionInput');
+  var countEl = document.getElementById('momentViewerEditCharCount');
+  if (!countEl) return;
+  var len = input ? String(input.value || '').length : 0;
+  countEl.textContent = len + '/280';
+}
+window.updateMomentViewerEditCount = updateMomentViewerEditCount;
+
+function openMomentViewerEdit(momentId) {
+  var m = _findViewerMoment(momentId);
+  if (!m || !_isMomentOwner(m)) return;
+  state.activeDetailMoment = m;
+  var input = document.getElementById('momentViewerEditCaptionInput');
+  if (input) input.value = String(m.caption || '');
+  updateMomentViewerEditCount();
+  _showMomentViewerSheet('momentViewerEditSheet');
+  if (input && typeof input.focus === 'function') {
+    try { input.focus(); } catch (e) {}
+  }
+}
+window.openMomentViewerEdit = openMomentViewerEdit;
+
+async function confirmMomentViewerEdit() {
+  var m = state.activeDetailMoment;
+  if (!m || !m.id || !_isMomentOwner(m)) return;
+  var input = document.getElementById('momentViewerEditCaptionInput');
+  var saveBtn = document.getElementById('momentViewerSaveEditBtn');
+  var nextCaption = input ? String(input.value || '').replace(/[\r\n]+/g, ' ').trim() : '';
+  if (nextCaption.length > 280) {
+    showToast('Caption must be 280 characters or fewer');
+    return;
+  }
+  var mutEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+  var mutToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
+  var postId = String(m.id);
+  if (saveBtn) saveBtn.disabled = true;
+  var res = null;
+  try {
+    res = await apiRequest('/api/moments/edit', {
+      method: 'POST',
+      body: JSON.stringify({ postId: postId, caption: nextCaption })
+    });
+  } catch (e) {
+    res = null;
+  }
+  if (saveBtn) saveBtn.disabled = false;
+  if (
+    (typeof _getFeedSessionEpoch === 'function' && _getFeedSessionEpoch() !== mutEpoch) ||
+    (typeof _getActiveAuthTokenValue === 'function' && _getActiveAuthTokenValue() !== mutToken)
+  ) {
+    return;
+  }
+  if (!res || !res.success || !res.moment) {
+    showToast((res && res.error) ? res.error : 'Could not update caption');
+    return;
+  }
+  var updatedCaption = res.moment.caption;
+  var editedAt = res.moment.edited_at || '';
+  m.caption = updatedCaption;
+  m.edited_at = editedAt;
+  if (state.momentCache && state.momentCache[postId]) {
+    state.momentCache[postId].caption = updatedCaption;
+    state.momentCache[postId].edited_at = editedAt;
+  }
+  _momentViewerList.forEach(function(item) {
+    if (item && String(item.id) === postId) {
+      item.caption = updatedCaption;
+      item.edited_at = editedAt;
+    }
+  });
+  if (Array.isArray(state._savedMomentsCache)) {
+    state._savedMomentsCache.forEach(function(item) {
+      if (item && String(item.id) === postId) {
+        item.caption = updatedCaption;
+        item.edited_at = editedAt;
+      }
+    });
+  }
+  var feed = document.getElementById('momentDetailScrollFeed');
+  if (feed && typeof feed.querySelectorAll === 'function') {
+    var cards = feed.querySelectorAll('article.moment-viewer-card');
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i] && cards[i].dataset && String(cards[i].dataset.postId) === postId) {
+        var capEl = typeof cards[i].querySelector === 'function' ? cards[i].querySelector('.moment-viewer-caption') : null;
+        if (updatedCaption) {
+          if (capEl) {
+            capEl.textContent = '"' + updatedCaption + '"';
+          } else {
+            var metaWrap = typeof cards[i].querySelector === 'function' ? cards[i].querySelector('.space-y-1\\.5') : null;
+            if (metaWrap && typeof document.createElement === 'function' && typeof metaWrap.insertBefore === 'function') {
+              var newCap = document.createElement('p');
+              newCap.className = 'moment-viewer-caption text-[12px] text-zinc-200 font-normal leading-relaxed';
+              newCap.textContent = '"' + updatedCaption + '"';
+              metaWrap.insertBefore(newCap, metaWrap.firstChild || null);
+            }
+          }
+        } else if (capEl && typeof capEl.remove === 'function') {
+          capEl.remove();
+        }
+        var timeRow = typeof cards[i].querySelector === 'function' ? cards[i].querySelector('.moment-viewer-time-row') : null;
+        if (timeRow && editedAt && !(typeof timeRow.querySelector === 'function' && timeRow.querySelector('.moment-viewer-edited-tag'))) {
+          var tag = document.createElement('span');
+          tag.className = 'moment-viewer-edited-tag text-[10px] text-zinc-500';
+          tag.textContent = ' · Edited';
+          timeRow.appendChild(tag);
+        }
+      }
+    }
+  }
+  closeMomentViewerSheets();
+  showToast('Caption updated');
+  if (typeof loadFeedMoments === 'function') loadFeedMoments('foryou');
+  if (typeof loadMyMoments === 'function') loadMyMoments();
+}
+window.confirmMomentViewerEdit = confirmMomentViewerEdit;
+
+var _saveToggleSeqByPost = {};
+
+async function toggleSaveMomentFromViewer(momentId) {
+  var m = _findViewerMoment(momentId);
+  if (!m || !m.id) return;
+  var postId = String(m.id);
+  var currentlySaved = _isMomentSavedInState(m);
+  var nextSaved = !currentlySaved;
+  var mutEpoch = typeof _getFeedSessionEpoch === 'function' ? _getFeedSessionEpoch() : 0;
+  var mutToken = typeof _getActiveAuthTokenValue === 'function' ? _getActiveAuthTokenValue() : '';
+  var toggleSeq = (_saveToggleSeqByPost[postId] || 0) + 1;
+  _saveToggleSeqByPost[postId] = toggleSeq;
+  closeMomentViewerSheets();
+  var res = null;
+  try {
+    res = await apiRequest('/api/moments/save', {
+      method: 'POST',
+      body: JSON.stringify({ postId: postId, saved: nextSaved })
+    });
+  } catch (e) {
+    res = null;
+  }
+  if (
+    (typeof _getFeedSessionEpoch === 'function' && _getFeedSessionEpoch() !== mutEpoch) ||
+    (typeof _getActiveAuthTokenValue === 'function' && _getActiveAuthTokenValue() !== mutToken) ||
+    _saveToggleSeqByPost[postId] !== toggleSeq
+  ) {
+    return;
+  }
+  if (!res || !res.success) {
+    showToast((res && res.error) ? res.error : 'Could not update saved state');
+    return;
+  }
+  var savedNow = Boolean(res.saved);
+  if (!state._savedMomentIds) state._savedMomentIds = {};
+  if (savedNow) {
+    state._savedMomentIds[postId] = true;
+  } else {
+    state._savedMomentIds[postId] = false;
+  }
+  m.is_saved = savedNow;
+  if (state.momentCache && state.momentCache[postId]) state.momentCache[postId].is_saved = savedNow;
+  _momentViewerList.forEach(function(item) {
+    if (item && String(item.id) === postId) item.is_saved = savedNow;
+  });
+  // Update local saved cache immediately so a failed follow-up refresh never resurrects stale items
+  var existingCache = Array.isArray(state._savedMomentsCache) ? state._savedMomentsCache : [];
+  if (savedNow) {
+    var deduped = existingCache.filter(function(item) { return item && String(item.id) !== postId; });
+    state._savedMomentsCache = [Object.assign({}, m, { is_saved: true })].concat(deduped);
+  } else {
+    state._savedMomentsCache = existingCache.filter(function(item) { return item && String(item.id) !== postId; });
+  }
+  var savedGridNow = document.getElementById('youSavedMomentsGrid');
+  if (savedGridNow && typeof _renderSavedMomentsGrid === 'function') {
+    _renderSavedMomentsGrid(state._savedMomentsCache, savedGridNow);
+  }
+  showToast(savedNow ? 'Saved to your profile' : 'Removed from saved');
+  if (typeof loadSavedMoments === 'function') {
+    await loadSavedMoments({ silent: true });
+  }
+}
+window.toggleSaveMomentFromViewer = toggleSaveMomentFromViewer;
 
 function openMomentViewerDetails(momentId) {
   var m = _findViewerMoment(momentId);
@@ -14152,6 +14522,12 @@ function openMomentViewerDetails(momentId) {
     ? (typeof formatTimeAgoClean === 'function' ? formatTimeAgoClean(rawCreated) : rawCreated)
     : (m.timeAgo || m.time_ago || '');
   if (capturedLabel) rows.push(['Captured', capturedLabel]);
+
+  var rawEdited = m.edited_at || m.editedAt || '';
+  if (rawEdited) {
+    var editedLabel = typeof formatTimeAgoClean === 'function' ? formatTimeAgoClean(rawEdited) : rawEdited;
+    rows.push(['Edited', editedLabel]);
+  }
 
   var hasMain = Boolean(m.main_img || m.mediaUrl || m.media_url || m.mainImg);
   var hasPip = Boolean(m.pip_img || m.pipUrl || m.pip_url || m.pipImg);
@@ -14754,6 +15130,7 @@ async function handleDeleteCurrentMoment() {
     if (typeof loadFeedMoments === 'function') loadFeedMoments('foryou');
     if (typeof loadCampusScreen === 'function') loadCampusScreen();
     if (typeof loadYouScreen === 'function') loadYouScreen();
+    if (typeof loadSavedMoments === 'function' && state._savedMomentsLoaded) loadSavedMoments({ silent: true });
   } else {
     showToast('Failed to delete: ' + (res ? res.error : 'Network error'));
   }
@@ -17956,6 +18333,16 @@ function logoutUser() {
   }
   state.chatPendingSends = {};
   state._chatNeedsDomReconcileFor = null;
+  state._savedMomentIds = {};
+  state._savedMomentsLoaded = false;
+  state._savedMomentsCache = [];
+  state._savedMomentsHasMore = false;
+  state._savedMomentsNextCursor = '';
+  if (typeof _saveToggleSeqByPost !== 'undefined') _saveToggleSeqByPost = {};
+  state._youMomentsTab = 'recent';
+  var savedGridEl = document.getElementById('youSavedMomentsGrid');
+  if (savedGridEl) savedGridEl.innerHTML = '';
+  if (typeof switchYouMomentsTab === 'function') switchYouMomentsTab('recent');
   state.chatLastReadReceipt = null;
   state.chatReadInFlight = null;
   state.token = null;

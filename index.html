@@ -1184,10 +1184,16 @@ html.kandid-auth-checking #appContainer {
                 </div>
             </section>
 
-            <!-- Recent Moments Header -->
-            <section class="px-5 mt-6 flex justify-between items-center" aria-labelledby="recent-moments-heading" id="youMomentsSection">
-                <h3 id="recent-moments-heading" class="text-[11px] font-bold tracking-[0.15em] text-gray-400 uppercase">RECENT MOMENTS</h3>
-                <button type="button" onclick="openMemoryArchive()" class="text-[11px] font-bold text-amber-500 hover:underline flex items-center space-x-1 transition cursor-pointer">
+            <!-- Recent / Saved Moments Header -->
+            <section class="px-5 mt-6 flex justify-between items-center gap-2" aria-labelledby="recent-moments-heading" id="youMomentsSection">
+                <div class="flex items-center gap-2 min-w-0">
+                    <h3 id="recent-moments-heading" class="hidden">RECENT MOMENTS</h3>
+                    <div class="inline-flex items-center gap-1.5" role="tablist" aria-label="Profile moments tabs">
+                        <button type="button" id="youTabRecentBtn" role="tab" aria-selected="true" onclick="switchYouMomentsTab('recent')" class="px-2.5 py-1 rounded-full border border-amber-500/40 bg-amber-500/10 text-[10px] font-bold tracking-[0.15em] text-amber-400 uppercase cursor-pointer transition">RECENT</button>
+                        <button type="button" id="youTabSavedBtn" role="tab" aria-selected="false" onclick="switchYouMomentsTab('saved')" class="px-2.5 py-1 rounded-full border border-zinc-800 bg-zinc-950 text-[10px] font-bold tracking-[0.15em] text-zinc-400 uppercase cursor-pointer transition">SAVED</button>
+                    </div>
+                </div>
+                <button type="button" id="youMomentsViewAllBtn" onclick="openMemoryArchive()" class="text-[11px] font-bold text-amber-500 hover:underline flex items-center space-x-1 transition cursor-pointer shrink-0">
                     <span>VIEW ALL</span>
                     <i class="fa-solid fa-arrow-right text-[8px]" aria-hidden="true"></i>
                 </button>
@@ -1197,6 +1203,9 @@ html.kandid-auth-checking #appContainer {
             <div class="px-5 mt-3">
                 <section class="flex gap-2.5 overflow-x-auto no-scrollbar" id="youMomentsGrid" aria-label="Recent moments list">
                     <!-- Dynamically populated via loadYouScreen() -->
+                </section>
+                <section class="flex gap-2.5 overflow-x-auto no-scrollbar" id="youSavedMomentsGrid" aria-label="Saved moments list" style="display:none;">
+                    <!-- Dynamically populated via loadSavedMoments() -->
                 </section>
             </div>
 
@@ -1880,6 +1889,21 @@ html.kandid-auth-checking #appContainer {
               <span class="w-8" aria-hidden="true"></span>
             </div>
             <div id="momentViewerDetailsRows" class="rounded-2xl bg-zinc-950 border border-zinc-800 divide-y divide-zinc-900 text-xs"></div>
+          </div>
+
+          <!-- Edit Moment Sheet (Owner caption edit only — keeps dual-cam authenticity intact) -->
+          <div id="momentViewerEditSheet" class="moment-viewer-sheet" style="display:none;" role="dialog" aria-modal="true" aria-label="Edit moment caption">
+            <div class="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-3"></div>
+            <div class="flex items-center justify-between px-1 mb-2.5">
+              <button type="button" onclick="openMomentViewerMenu(state.activeDetailMoment && state.activeDetailMoment.id)" class="text-xs text-zinc-400 hover:text-white cursor-pointer">Back</button>
+              <h3 class="text-sm font-semibold text-zinc-100">Edit Caption</h3>
+              <span id="momentViewerEditCharCount" class="text-[10px] font-mono-tag text-zinc-500">0/280</span>
+            </div>
+            <textarea id="momentViewerEditCaptionInput" rows="3" maxlength="280" placeholder="Add a short caption..." oninput="updateMomentViewerEditCount()" class="w-full rounded-2xl bg-zinc-950 border border-zinc-800 focus:border-amber-500 px-3 py-2.5 text-xs text-zinc-100 placeholder-zinc-500 outline-none resize-none"></textarea>
+            <div class="grid grid-cols-2 gap-2 pt-3">
+              <button type="button" onclick="closeMomentViewerSheets()" class="py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-medium cursor-pointer transition">Cancel</button>
+              <button type="button" id="momentViewerSaveEditBtn" onclick="confirmMomentViewerEdit()" class="py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-semibold cursor-pointer transition">Save</button>
+            </div>
           </div>
 
           <!-- Delete Confirmation Sheet (replaces raw card button & browser confirm) -->
