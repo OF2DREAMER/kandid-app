@@ -57,6 +57,7 @@ import server  # noqa: E402
 
 for _k in ("ENVIRONMENT", "BREVO_API_KEY", "RESEND_API_KEY"):
     os.environ.pop(_k, None)
+os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
 
 _ORIG_DB = server.DB_FILE
 _ORIG_URL = server.DATABASE_URL
@@ -88,6 +89,7 @@ DELHI = (28.6139, 77.2090)         # ~1740 km
 
 def tearDownModule():
     os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+    os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
     for key, value in _ORIGINAL_ENV.items():
         if value is None:
             os.environ.pop(key, None)
@@ -1351,6 +1353,7 @@ class NearbyGeographicFeedTest(unittest.TestCase):
             conn.close()
 
         prev = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        prev_mode = os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
         try:
             hit_429 = False
             for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT + 5):
@@ -1373,6 +1376,8 @@ class NearbyGeographicFeedTest(unittest.TestCase):
             server.rate_limiter.buckets.clear()
             if prev is not None:
                 os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = prev
+            if prev_mode is not None:
+                os.environ["KANDID_PUBLIC_INGRESS_MODE"] = prev_mode
 
     def test_53_memories_detail_never_exposes_raw_coordinates(self):
         conn = server.get_db()
@@ -1723,6 +1728,199 @@ class NearbyGeographicFeedTest(unittest.TestCase):
         self.assertIsNone(no_row[2])
         self.assertEqual(no_row[3], "")
         self.assertEqual(no_row[4], "Near Bengaluru")
+
+    def test_63_public_ingress_rate_limit_separates_clients_and_ignores_rotating_xff(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_rl_mode_ok", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        prev = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        prev_mode = os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
+        os.environ["KANDID_PUBLIC_INGRESS_MODE"] = server.RENDER_FREE_PUBLIC_INGRESS_MODE
+        try:
+            for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT):
+                status, body, _ = self._request(
+                    NEARBY_ENDPOINT,
+                    method="POST",
+                    body=_nearby_body(lat=12.0 + i * 0.05),
+                    headers_extra={
+                        "CF-Connecting-IP": "198.51.100.10",
+                        "X-Forwarded-For": f"203.0.113.{(i % 250) + 1}",
+                    },
+                )
+                self.assertEqual(status, 200, body)
+
+            status_a, body_a, _ = self._request(
+                NEARBY_ENDPOINT,
+                method="POST",
+                body=_nearby_body(lat=13.5),
+                headers_extra={
+                    "CF-Connecting-IP": "198.51.100.10",
+                    "X-Forwarded-For": "203.0.113.99",
+                },
+            )
+            self.assertEqual(status_a, 429, body_a)
+            self.assertEqual(body_a.get("code"), "NEARBY_RATE_LIMITED")
+
+            status_b, body_b, _ = self._request(
+                NEARBY_ENDPOINT,
+                method="POST",
+                body=_nearby_body(lat=13.5),
+                headers_extra={
+                    "CF-Connecting-IP": "198.51.100.11",
+                    "X-Forwarded-For": "203.0.113.99",
+                },
+            )
+            self.assertEqual(status_b, 200, body_b)
+        finally:
+            server.rate_limiter.buckets.clear()
+            if prev is not None:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = prev
+            if prev_mode is not None:
+                os.environ["KANDID_PUBLIC_INGRESS_MODE"] = prev_mode
+            else:
+                os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
+
+    def test_64_public_ingress_peer_backstop_does_not_share_global_limit(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_rl_peer_isolation", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        prev = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        prev_mode = os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
+        os.environ["KANDID_PUBLIC_INGRESS_MODE"] = server.RENDER_FREE_PUBLIC_INGRESS_MODE
+        try:
+            client_ips = [f"198.51.100.{20 + i}" for i in range(5)]
+            for client_ip in client_ips:
+                for _ in range(server.NEARBY_RATE_LIMIT_PER_CLIENT):
+                    status, body, _ = self._request(
+                        NEARBY_ENDPOINT,
+                        method="POST",
+                        body=_nearby_body(lat=VIEWER_LAT, lon=VIEWER_LON, limit=1),
+                        headers_extra={"CF-Connecting-IP": client_ip},
+                    )
+                    self.assertEqual(status, 200, body)
+
+            # The 301st request from another valid client must not hit a shared
+            # 300/minute peer bucket; the old bucket blocked this request.
+            status_sixth, body_sixth, _ = self._request(
+                NEARBY_ENDPOINT,
+                method="POST",
+                body=_nearby_body(lat=VIEWER_LAT, lon=VIEWER_LON, limit=1),
+                headers_extra={"CF-Connecting-IP": "198.51.100.25"},
+            )
+            self.assertEqual(status_sixth, 200, body_sixth)
+
+            # Existing per-client limit is still enforced for the first client.
+            status_limited, body_limited, _ = self._request(
+                NEARBY_ENDPOINT,
+                method="POST",
+                body=_nearby_body(lat=VIEWER_LAT, lon=VIEWER_LON, limit=1),
+                headers_extra={"CF-Connecting-IP": client_ips[0]},
+            )
+            self.assertEqual(status_limited, 429, body_limited)
+            self.assertEqual(body_limited.get("code"), "NEARBY_RATE_LIMITED")
+            self.assertFalse(any(key.startswith("nearby:peer:") for key in server.rate_limiter.buckets))
+        finally:
+            server.rate_limiter.buckets.clear()
+            if prev is not None:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = prev
+            if prev_mode is not None:
+                os.environ["KANDID_PUBLIC_INGRESS_MODE"] = prev_mode
+            else:
+                os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
+
+    def test_65_public_ingress_missing_or_invalid_header_uses_shared_peer_client_bucket(self):
+        conn = server.get_db()
+        try:
+            _seed(conn, "p_rl_peer_fallback", coords=HERE, created_at=_ts(1))
+            conn.commit()
+        finally:
+            conn.close()
+
+        prev = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        prev_mode = os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
+        os.environ["KANDID_PUBLIC_INGRESS_MODE"] = server.RENDER_FREE_PUBLIC_INGRESS_MODE
+        try:
+            for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT):
+                headers = {} if i % 2 == 0 else {
+                    "CF-Connecting-IP": "not-an-ip",
+                    "X-Forwarded-For": f"203.0.113.{(i % 250) + 1}",
+                }
+                status, body, _ = self._request(
+                    NEARBY_ENDPOINT,
+                    method="POST",
+                    body=_nearby_body(lat=VIEWER_LAT, lon=VIEWER_LON, limit=1),
+                    headers_extra=headers,
+                )
+                self.assertEqual(status, 200, body)
+
+            status_limited, body_limited, _ = self._request(
+                NEARBY_ENDPOINT,
+                method="POST",
+                body=_nearby_body(lat=VIEWER_LAT, lon=VIEWER_LON, limit=1),
+                headers_extra={"CF-Connecting-IP": "203.0.113.1, 203.0.113.2"},
+            )
+            self.assertEqual(status_limited, 429, body_limited)
+            self.assertEqual(body_limited.get("code"), "NEARBY_RATE_LIMITED")
+
+            # A client with a valid distinct CF address still has its own bucket.
+            status_valid, body_valid, _ = self._request(
+                NEARBY_ENDPOINT,
+                method="POST",
+                body=_nearby_body(lat=VIEWER_LAT, lon=VIEWER_LON, limit=1),
+                headers_extra={"CF-Connecting-IP": "198.51.100.30"},
+            )
+            self.assertEqual(status_valid, 200, body_valid)
+            self.assertFalse(any(key.startswith("nearby:peer:") for key in server.rate_limiter.buckets))
+        finally:
+            server.rate_limiter.buckets.clear()
+            if prev is not None:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = prev
+            if prev_mode is not None:
+                os.environ["KANDID_PUBLIC_INGRESS_MODE"] = prev_mode
+            else:
+                os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
+
+    def test_66_peer_key_backstop_retains_300_limit_when_public_ingress_disabled(self):
+        """Verify the nearby:peer key-level 300/minute backstop only.
+
+        The effective disabled-mode HTTP route limit is 60/minute because
+        nearby:ip is evaluated first and, without a trusted proxy, uses the same
+        socket peer address as nearby:peer.
+        """
+        prev_mode = os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
+        prev_trusted = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        try:
+            handler = _FakeHandler("198.51.100.40", {"CF-Connecting-IP": "203.0.113.1"})
+            keys = server._nearby_rate_limit_keys("u_near_viewer", handler)
+            peer_keys = [(k, limit) for k, limit in keys if k.startswith("nearby:peer:")]
+            self.assertEqual(len(peer_keys), 1)
+            peer_key, limit = peer_keys[0]
+            self.assertEqual(limit, 300)
+            self.assertEqual(server.NEARBY_RATE_LIMIT_PER_PEER, 300)
+
+            limiter = server.RateLimiter()
+            for _ in range(300):
+                self.assertTrue(limiter.check_rate_limit(
+                    peer_key, max_requests=limit, window_seconds=server.NEARBY_RATE_WINDOW_SECONDS
+                ))
+            self.assertFalse(limiter.check_rate_limit(
+                peer_key, max_requests=limit, window_seconds=server.NEARBY_RATE_WINDOW_SECONDS
+            ))
+        finally:
+            if prev_trusted is not None:
+                os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = prev_trusted
+            if prev_mode is not None:
+                os.environ["KANDID_PUBLIC_INGRESS_MODE"] = prev_mode
+            else:
+                os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
 
 
 class NearbyGeographicFeedPostgresTest(unittest.TestCase):
@@ -3841,6 +4039,7 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             conn.close()
 
         prev = os.environ.pop("KANDID_TRUSTED_PROXY_CIDRS", None)
+        prev_mode = os.environ.pop("KANDID_PUBLIC_INGRESS_MODE", None)
         try:
             hit_429 = False
             for i in range(server.NEARBY_RATE_LIMIT_PER_CLIENT + 5):
@@ -3863,6 +4062,8 @@ class NearbyGeographicFeedPostgresTest(unittest.TestCase):
             server.rate_limiter.buckets.clear()
             if prev is not None:
                 os.environ["KANDID_TRUSTED_PROXY_CIDRS"] = prev
+            if prev_mode is not None:
+                os.environ["KANDID_PUBLIC_INGRESS_MODE"] = prev_mode
 
     def test_53_memories_detail_never_exposes_raw_coordinates(self):
         conn = server.get_db()

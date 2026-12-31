@@ -9186,7 +9186,25 @@ def _strip_private_location(payload):
 # used when the request provably arrived through a proxy we control. The
 # allowlist is configuration (comma-separated CIDRs); empty means "no trusted
 # proxy", which disables the fallback rather than trusting an unverified header.
+# Edge geolocation headers (CF-IPCity, CF-Region, CF-Region-Code) stay behind
+# this peer allowlist and are NOT enabled by the public-ingress mode below.
 NEARBY_TRUSTED_PROXY_ENV = "KANDID_TRUSTED_PROXY_CIDRS"
+
+# Public visitor-IP provenance is a deployment property, never inferred from a
+# header. Render confirms that its Free public ingress routes requests through
+# Cloudflare and Render load balancers, rejects a client-supplied
+# CF-Connecting-IP at that edge, and publishes no proxy CIDRs to allowlist.
+# Only the explicitly named verified deployment may trust a single validated
+# CF-Connecting-IP. Paid/private Render deployments can receive requests that
+# bypass Cloudflare, so a calling service could supply its own CF-Connecting-IP.
+# Any other or unset value keeps the safe socket-peer fallback.
+PUBLIC_INGRESS_MODE_ENV = "KANDID_PUBLIC_INGRESS_MODE"
+RENDER_FREE_PUBLIC_INGRESS_MODE = "render_free_public"
+
+
+def _render_free_public_ingress_enabled():
+    mode = (os.environ.get(PUBLIC_INGRESS_MODE_ENV) or "").strip().lower()
+    return mode == RENDER_FREE_PUBLIC_INGRESS_MODE
 
 
 def _trusted_proxy_networks():
@@ -9245,49 +9263,53 @@ def _verified_viewer_city(headers, handler):
 NEARBY_RATE_WINDOW_SECONDS = 60
 NEARBY_RATE_LIMIT_PER_USER = 90
 NEARBY_RATE_LIMIT_PER_CLIENT = 60
-# Backstop keyed on the socket peer, which a client cannot forge. Behind the CDN
-# every request shares an edge address, so this only bites a spoofing flood; it
-# exists so a forged forwarding header cannot buy unlimited probes.
+# Backstop keyed on the socket peer for modes where public-ingress client
+# identity is not trusted. It is not applied in render_free_public mode: the
+# validated CF-Connecting-IP already keys the per-client bucket, while Render's
+# shared load-balancer socket peer would turn this into a global visitor cap.
 NEARBY_RATE_LIMIT_PER_PEER = 300
 
 
 def _client_ip_for_rate_limit(handler):
-    """Client IP for a rate-limit bucket, gated on trusted proxy provenance.
+    """Client IP for rate-limit, session, OTP and audit persistence.
 
-    Forwarding headers are only consulted when the immediate socket peer is
-    inside ``KANDID_TRUSTED_PROXY_CIDRS``. Arbitrary ``CF-Connecting-IP`` is
-    never trusted directly because upstream proxies (e.g. Render without
-    Cloudflare) can pass a client-supplied header straight through.
-    ``X-Forwarded-For`` is parsed right-to-left across all header lines,
-    skipping trusted proxy hops and stopping at the first untrusted valid IP
-    address. Malformed hops or missing/invalid proxy config fall back to the
-    socket peer IP.
+    Only the verified Render Free public-ingress deployment mode may trust the
+    edge visitor IP. In that mode Cloudflare rejects a client-supplied
+    ``CF-Connecting-IP`` and Render publishes no proxy CIDRs, so the helper reads
+    exactly one stripped ``CF-Connecting-IP`` value and validates it with
+    ``ipaddress.ip_address``. Multiple header lines, comma-separated lists,
+    empty values and malformed addresses are rejected and fall back to the
+    socket peer.
+
+    ``X-Forwarded-For`` is never read for client identification. In every other
+    or unset deployment mode (including unknown and paid Render services) this
+    helper returns the socket peer without reading forwarding headers.
     """
     peer_ip = _request_peer_ip(handler)
+    if not _render_free_public_ingress_enabled():
+        return peer_ip
     headers = getattr(handler, "headers", None)
-    networks = _trusted_proxy_networks()
-    if headers is None or not networks or not peer_ip:
-        return peer_ip
-    try:
-        peer_addr = ipaddress.ip_address(peer_ip)
-    except ValueError:
-        return peer_ip
-    if not any(peer_addr in network for network in networks):
+    if headers is None:
         return peer_ip
 
     get_all = getattr(headers, "get_all", None)
-    xff_values = get_all("X-Forwarded-For") if callable(get_all) else None
-    xff_raw = ",".join(xff_values) if xff_values else (headers.get("X-Forwarded-For") or "")
-    hops = [part.strip() for part in xff_raw.split(",") if part.strip()]
-    for candidate in reversed(hops):
-        try:
-            addr = ipaddress.ip_address(candidate)
-        except ValueError:
-            # Malformed hop prevents safe provenance tracing -> fall back to peer.
+    if callable(get_all):
+        values = get_all("CF-Connecting-IP") or []
+        if len(values) != 1:
             return peer_ip
-        if not any(addr in network for network in networks):
-            return str(addr)
-    return peer_ip
+        raw = values[0]
+    else:
+        raw = headers.get("CF-Connecting-IP")
+    if raw is None:
+        return peer_ip
+
+    candidate = str(raw).strip()
+    if not candidate or "," in candidate:
+        return peer_ip
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return peer_ip
 
 
 _EPHEMERAL_NEARBY_CURSOR_SECRET = os.urandom(32)
@@ -9313,12 +9335,18 @@ def _nearby_rate_limit_keys(user_id, handler):
     if user_id:
         keys.append(("nearby:user:" + str(user_id), NEARBY_RATE_LIMIT_PER_USER))
     keys.append((_hashed_rate_limit_key("nearby:ip", _client_ip_for_rate_limit(handler)), NEARBY_RATE_LIMIT_PER_CLIENT))
-    try:
-        peer = handler.client_address[0]
-    except Exception:
-        peer = ""
-    if peer:
-        keys.append((_hashed_rate_limit_key("nearby:peer", peer), NEARBY_RATE_LIMIT_PER_PEER))
+    # In verified public-ingress mode the per-client key is the validated CF
+    # address. Render's socket peer is shared by all public visitors, so a
+    # peer bucket here would let a few visitors exhaust one 300/minute bucket
+    # for everyone. Missing or invalid CF headers fall back to the peer in the
+    # per-client key above and still share its 60/minute limit.
+    if not _render_free_public_ingress_enabled():
+        try:
+            peer = handler.client_address[0]
+        except Exception:
+            peer = ""
+        if peer:
+            keys.append((_hashed_rate_limit_key("nearby:peer", peer), NEARBY_RATE_LIMIT_PER_PEER))
     return keys
 
 

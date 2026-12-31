@@ -1945,17 +1945,17 @@ class CommunityPermanentDeletionTests(DeletionHarness, unittest.TestCase):
             parsed = body_part
         return status, parsed
 
-    # --- 43 deletion audit IP uses trusted-proxy right-to-left policy ---
-    def test_43_deletion_audit_ip_uses_trusted_proxy_right_to_left_helper(self):
-        spoof_headers = {
+    # --- 43 deletion audit IP uses the public-ingress helper ---
+    def test_43_deletion_audit_ip_uses_cf_connecting_ip_in_render_mode_and_peer_fallback(self):
+        headers = {
             "X-Forwarded-For": "1.1.1.1, 203.0.113.42, 10.0.0.9",
-            "CF-Connecting-IP": "8.8.8.8",
+            "CF-Connecting-IP": "203.0.113.42",
         }
-        with patch.dict(os.environ, {"KANDID_TRUSTED_PROXY_CIDRS": "127.0.0.1/32, 10.0.0.0/8"}, clear=False):
+        with patch.dict(os.environ, {"KANDID_PUBLIC_INGRESS_MODE": server.RENDER_FREE_PUBLIC_INGRESS_MODE}, clear=False):
             fx = self._setup_community("auditip_trusted")
             payload = {"community_id": fx["cid"], "community_name": fx["name"], "confirmation": "DELETE"}
             status, body = self._req_with_headers(
-                "/api/community/delete", "POST", fx["owner_tok"], payload, spoof_headers
+                "/api/community/delete", "POST", fx["owner_tok"], payload, headers
             )
             self.assertEqual(status, 200, body)
             rows = self._all(
@@ -1964,12 +1964,15 @@ class CommunityPermanentDeletionTests(DeletionHarness, unittest.TestCase):
             )
             self.assertEqual(rows, [("203.0.113.42",)])
 
-        env = {k: v for k, v in os.environ.items() if k != "KANDID_TRUSTED_PROXY_CIDRS"}
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("KANDID_TRUSTED_PROXY_CIDRS", "KANDID_PUBLIC_INGRESS_MODE")
+        }
         with patch.dict(os.environ, env, clear=True):
             fx2 = self._setup_community("auditip_untrusted")
             payload2 = {"community_id": fx2["cid"], "community_name": fx2["name"], "confirmation": "DELETE"}
             status2, body2 = self._req_with_headers(
-                "/api/community/delete", "POST", fx2["owner_tok"], payload2, spoof_headers
+                "/api/community/delete", "POST", fx2["owner_tok"], payload2, headers
             )
             self.assertEqual(status2, 200, body2)
             rows2 = self._all(
