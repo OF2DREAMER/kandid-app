@@ -1840,50 +1840,57 @@ html.kandid-auth-checking #appContainer {
         </div>
       </div>
 
-      <!-- Moment Detail Viewer Modal -->
-      <div class="modal-fullscreen" id="momentDetailModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="momentDetailCampus" onclick="if(event.target===this) closeMomentDetail()">
-        <div class="moment-detail-card w-full max-w-[360px] bg-zinc-950 border border-zinc-800 rounded-3xl p-3.5 shadow-2xl">
-          <div class="flex justify-between items-center pb-2 border-b border-zinc-900 gap-2">
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span>
-              <span class="text-[10px] font-mono-tag text-zinc-300 font-bold truncate" id="momentDetailCampus">KINDID</span>
-            </div>
-            <button type="button" class="w-8 h-8 rounded-full bg-zinc-900/80 border border-zinc-800 text-zinc-400 hover:text-white font-mono-tag text-xs flex items-center justify-center shrink-0 cursor-pointer transition-colors" onclick="closeMomentDetail()" aria-label="Close moment detail">✕</button>
-          </div>
-          <!-- 4:5 Photographic Canvas with PiP -->
-          <div class="moment-detail-stage aspect-[4/5] rounded-2xl overflow-hidden relative border border-zinc-800 bg-black">
-            <img src="" id="momentDetailMainImg" class="w-full h-full object-cover" alt="Moment photo" decoding="async" onerror="this.style.opacity='0';">
-            <div class="moment-detail-pip absolute top-3 left-3 w-20 h-28 rounded-xl overflow-hidden border-2 border-white/40 shadow-xl bg-black cursor-pointer" onclick="swapMomentDetailPip()" title="Tap to swap views">
-              <img src="" id="momentDetailPipImg" class="w-full h-full object-cover" alt="Front camera view" decoding="async" onerror="this.style.opacity='0';">
-            </div>
-            <div class="moment-detail-meta-bar absolute bottom-2.5 left-2.5 right-2.5 flex justify-between items-center gap-2 text-[10px] text-zinc-300 font-mono-tag bg-black/75 px-2.5 py-1 rounded-lg backdrop-blur">
-              <span id="momentDetailExif" class="truncate">RAW DUAL CAPTURE</span>
-              <span id="momentDetailTime" class="text-amber-400 font-bold shrink-0">TODAY</span>
-            </div>
-          </div>
-          <p class="text-xs text-zinc-200 font-normal leading-relaxed px-0.5" id="momentDetailCaption"></p>
-
-          <!-- Audio Player Bar (if moment has audio) -->
-          <div id="momentDetailAudioBar" style="display:none;" class="bg-zinc-900 border border-amber-500/30 rounded-xl px-3 py-2 flex items-center justify-between gap-2 shadow-inner">
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"></span>
-              <span class="text-[10px] text-zinc-300 font-mono-tag font-bold truncate">3.0s Ambient Sound</span>
-            </div>
-            <button type="button" id="momentDetailPlayAudioBtn" class="px-2.5 py-1 bg-amber-500 hover:bg-amber-400 active:scale-95 text-black font-extrabold text-[10px] font-mono-tag rounded-lg flex items-center gap-1 transition shadow-sm cursor-pointer shrink-0" onclick="playCurrentModalAudio()">
-              <span>▶ PLAY</span>
+      <!-- Moment Detail Viewer Modal (BeReal-style vertical scroll reusing FOR YOU card design) -->
+      <div class="modal-fullscreen" id="momentDetailModal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="momentDetailTitle" onclick="if(event.target===this) closeMomentDetail()">
+        <div class="moment-viewer-shell w-full max-w-[420px] flex flex-col bg-black relative overflow-hidden">
+          <!-- Sticky Minimal Header -->
+          <div class="moment-viewer-header flex items-center justify-between px-3.5 py-2.5 bg-black border-b border-zinc-900 shrink-0">
+            <button type="button" class="moment-viewer-tap-target w-7 h-7 rounded-full bg-zinc-900/80 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white flex items-center justify-center shrink-0 cursor-pointer transition-colors" onclick="closeMomentDetail()" aria-label="Close moments viewer">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
             </button>
+            <div class="flex items-center gap-2 min-w-0">
+              <span id="momentDetailTitle" class="text-[11px] font-mono-tag font-bold tracking-[0.2em] text-zinc-100 uppercase">MOMENTS</span>
+              <span id="momentDetailCount" class="text-[10px] font-mono-tag text-zinc-500"></span>
+            </div>
+            <div class="w-7 shrink-0" aria-hidden="true"></div>
           </div>
 
-          <!-- Bottom Action Row: Author Tag, Share Button & Delete Button -->
-          <div class="flex items-center justify-between pt-2 border-t border-zinc-900 gap-2">
-            <span class="text-[11px] text-zinc-400 font-mono-tag min-w-0 flex-1 truncate" id="momentDetailAuthorHandle">@author</span>
-            <div class="flex items-center gap-1.5 shrink-0">
-              <button type="button" id="momentDetailShareWhatsAppBtn" class="px-2.5 py-1.5 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-amber-400 font-mono-tag text-[10px] font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1 shadow-sm active:scale-95 whitespace-nowrap" onclick="shareCurrentModalToWhatsAppStatus()" title="Share to WhatsApp Status" aria-label="Share to WhatsApp Status">
-                <span>↗</span> <span>WhatsApp</span>
-              </button>
-              <button type="button" id="momentDetailDeleteBtn" class="px-2.5 py-1.5 bg-red-950/40 hover:bg-red-900/60 border border-red-500/40 text-red-400 hover:text-red-300 font-mono-tag text-[10px] font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1 whitespace-nowrap" onclick="handleDeleteCurrentMoment()">
-                <span>🗑️</span> <span>Delete</span>
-              </button>
+          <!-- Vertical Snap-Friendly Scroll Stream of FOR YOU-style Cards -->
+          <div id="momentDetailScrollFeed" class="moment-viewer-scroll flex-1 overflow-y-auto px-3 py-3 space-y-4"></div>
+
+          <!-- Nested Sheet Backdrop -->
+          <div id="momentViewerSheetBackdrop" class="moment-viewer-sheet-backdrop" style="display:none;" onclick="closeMomentViewerSheets()"></div>
+
+          <!-- Per-Moment Three-Dot Action Sheet -->
+          <div id="momentViewerMoreSheet" class="moment-viewer-sheet" style="display:none;" role="dialog" aria-modal="true" aria-label="Moment options">
+            <div class="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-3"></div>
+            <div class="flex items-center justify-between px-1 mb-2.5">
+              <h3 id="momentViewerMoreTitle" class="text-sm font-semibold text-zinc-100">Manage Moment</h3>
+              <button type="button" onclick="closeMomentViewerSheets()" class="text-xs text-zinc-400 hover:text-white cursor-pointer">Done</button>
+            </div>
+            <div id="momentViewerMoreList" class="space-y-1.5"></div>
+          </div>
+
+          <!-- Post Details Sheet (Real stored metadata only — zero fake EXIF, zero counts) -->
+          <div id="momentViewerDetailsSheet" class="moment-viewer-sheet" style="display:none;" role="dialog" aria-modal="true" aria-label="Post details">
+            <div class="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-3"></div>
+            <div class="flex items-center justify-between px-1 mb-2.5">
+              <button type="button" onclick="openMomentViewerMenu(state.activeDetailMoment && state.activeDetailMoment.id)" class="text-xs text-zinc-400 hover:text-white cursor-pointer">Back</button>
+              <h3 class="text-sm font-semibold text-zinc-100">Post Details</h3>
+              <span class="w-8" aria-hidden="true"></span>
+            </div>
+            <div id="momentViewerDetailsRows" class="rounded-2xl bg-zinc-950 border border-zinc-800 divide-y divide-zinc-900 text-xs"></div>
+          </div>
+
+          <!-- Delete Confirmation Sheet (replaces raw card button & browser confirm) -->
+          <div id="momentViewerDeleteSheet" class="moment-viewer-sheet text-center border-t border-red-500/30" style="display:none;" role="dialog" aria-modal="true" aria-label="Confirm delete moment">
+            <div class="w-10 h-1 rounded-full bg-zinc-700 mx-auto mb-3"></div>
+            <div class="w-10 h-10 mx-auto mb-2.5 rounded-full bg-red-500/15 border border-red-500/30 flex items-center justify-center text-red-400 text-base" aria-hidden="true">🗑</div>
+            <h3 class="text-sm font-semibold text-white">Delete this moment?</h3>
+            <p class="text-xs text-zinc-400 mt-1 px-2">This removes the photo, caption, and reactions permanently from your journal and feed.</p>
+            <div class="grid grid-cols-2 gap-2 pt-4">
+              <button type="button" onclick="closeMomentViewerSheets()" class="py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 text-xs font-medium cursor-pointer transition">Cancel</button>
+              <button type="button" id="momentViewerConfirmDeleteBtn" onclick="confirmMomentViewerDelete()" class="py-2.5 rounded-xl bg-red-500 hover:bg-red-600 text-white text-xs font-semibold cursor-pointer transition">Delete</button>
             </div>
           </div>
         </div>
