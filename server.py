@@ -2442,6 +2442,16 @@ _PUSH_VALID_DELIVERY_FINAL_STATUSES = frozenset({"pending", "sent", "failed", "s
 _PUSH_MAX_DELIVERY_ATTEMPTS = 5
 _PUSH_MAX_OUTBOX_CLAIM_ATTEMPTS = 25
 _PUSH_EXPIRE_BATCH_LIMIT = 50
+_PUSH_HTTP_TIMEOUT = (5.0, 10.0)
+_PUSH_DEFAULT_TTL_SECONDS = 3600
+_PUSH_EVENT_MAX_AGE_SECONDS = 86400
+_PUSH_RETRY_BASE_SECONDS = 30
+_PUSH_RETRY_MAX_SECONDS = 1800
+_PUSH_AUTH_BREAKER_THRESHOLD = 3
+_PUSH_AUTH_BREAKER_COOLDOWN_SECONDS = 900
+_PUSH_VAPID_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_PUSH_AUTH_BREAKER_LOCK = threading.Lock()
+_PUSH_AUTH_BREAKER_STATE = {"consecutive_failures": 0, "open_until_monotonic": 0.0}
 _PUSH_REACT_RATE_LIMIT_MAX = 30
 _PUSH_REACT_RATE_LIMIT_WINDOW = 60
 _PUSH_GENERIC_PAYLOADS = {
@@ -3285,12 +3295,15 @@ def _finalize_push_delivery_claim(
     last_error=None,
     sent_at=None,
     now_utc=None,
+    refund_attempt=False,
 ):
     """Finalize a per-subscription delivery row only if caller still owns claim_token.
 
     Timestamp inputs (next_attempt_at, sent_at, now_utc) must be timezone-aware
     datetime instances, strict ISO-8601 strings with explicit timezone, or None
-    (raises ValueError otherwise).
+    (raises ValueError otherwise). Setting refund_attempt=True (allowed only for
+    status='pending') decrements attempts by 1 so non-delivery deferrals such as
+    QUIET_HOURS or an open auth circuit breaker do not exhaust max attempts.
     """
     if not delivery_id or not claim_token or status not in _PUSH_VALID_DELIVERY_FINAL_STATUSES:
         return False
@@ -3304,6 +3317,7 @@ def _finalize_push_delivery_claim(
     if not isinstance(last_http_status, bool) and isinstance(last_http_status, int) and 100 <= last_http_status <= 599:
         http_code = last_http_status
     safe_err = _push_sanitize_error(last_error)
+    attempts_expr = "CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END" if (refund_attempt and status == "pending") else "attempts"
     conn = get_db()
     is_pg = isinstance(conn, PostgresConnectionWrapper)
     try:
@@ -3311,11 +3325,12 @@ def _finalize_push_delivery_claim(
         if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         cursor.execute(
-            """
+            f"""
             UPDATE push_deliveries
             SET status = ?,
                 claim_token = NULL,
                 lease_expires_at = NULL,
+                attempts = {attempts_expr},
                 next_attempt_at = ?,
                 last_http_status = ?,
                 last_error = ?,
@@ -3618,6 +3633,911 @@ def _enqueue_reaction_push_event(post_id, owner_id, actor_id, now_utc=None):
         now_utc=now_utc,
         extra_eligibility_fn=_check_reaction_access,
     )
+
+
+# =====================================================================
+# WEB PUSH STAGE 3A — SENDER & TRANSPORT LAYER (NO WORKER / NO POLLING)
+# =====================================================================
+
+def _validate_vapid_subject(subject):
+    """Validate VAPID 'sub' claim: mailto:email or https://hostname, no whitespace/Cc/Cf/creds/IP."""
+    if not isinstance(subject, str):
+        return None
+    s = subject.strip()
+    if not s or s != subject or len(s) > 256:
+        return None
+    if any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf") for ch in s):
+        return None
+    if s.startswith("mailto:"):
+        addr = s[7:]
+        if not addr or any(ch in addr for ch in ("?", "/", "#", "\\")):
+            return None
+        if not _PUSH_VAPID_EMAIL_RE.match(addr) or addr.count("@") != 1:
+            return None
+        local, domain = addr.rsplit("@", 1)
+        if not local or local.startswith(".") or local.endswith(".") or ".." in local:
+            return None
+        if not domain or "." not in domain or domain.startswith(".") or domain.endswith(".") or ".." in domain:
+            return None
+        if any(not lbl for lbl in domain.split(".")):
+            return None
+        return s
+    if s.startswith("https://"):
+        try:
+            parsed = urlsplit(s)
+            if (parsed.scheme or "").lower() != "https" or parsed.username is not None or parsed.password is not None:
+                return None
+            netloc = parsed.netloc or ""
+            if ":" in netloc and not netloc.startswith("["):
+                _, port_part = netloc.rsplit(":", 1)
+                if not port_part.isascii() or not port_part.isdigit():
+                    return None
+            port = parsed.port
+            if port is not None and not (1 <= port <= 65535):
+                return None
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            return None
+        if not host or host.startswith(".") or host.endswith(".") or ".." in host or "." not in host:
+            return None
+        if any(not lbl for lbl in host.split(".")):
+            return None
+        try:
+            ipaddress.ip_address(host)
+            return None
+        except ValueError:
+            pass
+        return s
+    return None
+
+
+def _validate_vapid_keypair(public_key_b64u, private_key_str, subject):
+    """Strictly validate VAPID P-256 public/private keypair match and subject claim.
+
+    Returns (vapid_obj, clean_subject, None) on success or (None, None, safe_code) on error.
+    Never returns raw key material or underlying cryptographic exception text.
+    """
+    clean_sub = _validate_vapid_subject(subject)
+    if not clean_sub:
+        return (None, None, "VAPID_INVALID_SUBJECT")
+    if not isinstance(public_key_b64u, str) or not isinstance(private_key_str, str):
+        return (None, None, "VAPID_MISSING_KEYS")
+    pub_raw = _decode_push_b64url(public_key_b64u)
+    if pub_raw is None or len(pub_raw) != 65 or pub_raw[0] != 0x04:
+        return (None, None, "VAPID_INVALID_PUBLIC_KEY")
+    priv_val = private_key_str.strip()
+    if not priv_val or len(priv_val) > 4096:
+        return (None, None, "VAPID_INVALID_PRIVATE_KEY")
+    try:
+        from py_vapid import Vapid
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+    except Exception:
+        return (None, None, "VAPID_DEPENDENCY_UNAVAILABLE")
+    try:
+        if "-----BEGIN" in priv_val:
+            if "PRIVATE KEY-----" not in priv_val:
+                return (None, None, "VAPID_INVALID_PRIVATE_KEY")
+            vapid_obj = Vapid.from_pem(priv_val.encode("ascii"))
+        else:
+            if priv_val != private_key_str or any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in priv_val):
+                return (None, None, "VAPID_INVALID_PRIVATE_KEY")
+            vapid_obj = Vapid.from_string(priv_val)
+    except Exception:
+        return (None, None, "VAPID_INVALID_PRIVATE_KEY")
+    priv_key = getattr(vapid_obj, "private_key", None)
+    if not isinstance(priv_key, ec.EllipticCurvePrivateKey) or not isinstance(priv_key.curve, ec.SECP256R1):
+        return (None, None, "VAPID_INVALID_CURVE")
+    try:
+        derived_pub = priv_key.public_key().public_bytes(
+            encoding=serialization.Encoding.X962,
+            format=serialization.PublicFormat.UncompressedPoint,
+        )
+    except Exception:
+        return (None, None, "VAPID_INVALID_KEYPAIR")
+    if not hmac.compare_digest(derived_pub, pub_raw):
+        return (None, None, "VAPID_KEYPAIR_MISMATCH")
+    return (vapid_obj, clean_sub, None)
+
+
+def _load_validated_vapid_config():
+    """Load and validate VAPID credentials from environment variables."""
+    return _validate_vapid_keypair(
+        _get_vapid_public_key(),
+        _get_vapid_private_key(),
+        _get_vapid_subject(),
+    )
+
+
+def _push_auth_breaker_is_open(now_mono=None):
+    cur = time.monotonic() if now_mono is None else float(now_mono)
+    with _PUSH_AUTH_BREAKER_LOCK:
+        return cur < _PUSH_AUTH_BREAKER_STATE["open_until_monotonic"]
+
+
+def _push_auth_breaker_remaining_seconds(now_mono=None):
+    cur = time.monotonic() if now_mono is None else float(now_mono)
+    with _PUSH_AUTH_BREAKER_LOCK:
+        rem = _PUSH_AUTH_BREAKER_STATE["open_until_monotonic"] - cur
+        return max(0.0, rem)
+
+
+def _push_auth_breaker_record_failure(now_mono=None):
+    cur = time.monotonic() if now_mono is None else float(now_mono)
+    with _PUSH_AUTH_BREAKER_LOCK:
+        count = int(_PUSH_AUTH_BREAKER_STATE["consecutive_failures"]) + 1
+        _PUSH_AUTH_BREAKER_STATE["consecutive_failures"] = count
+        if count >= _PUSH_AUTH_BREAKER_THRESHOLD:
+            _PUSH_AUTH_BREAKER_STATE["open_until_monotonic"] = cur + _PUSH_AUTH_BREAKER_COOLDOWN_SECONDS
+            return True
+        return False
+
+
+def _push_auth_breaker_record_success():
+    with _PUSH_AUTH_BREAKER_LOCK:
+        _PUSH_AUTH_BREAKER_STATE["consecutive_failures"] = 0
+        _PUSH_AUTH_BREAKER_STATE["open_until_monotonic"] = 0.0
+
+
+def _push_auth_breaker_reset():
+    _push_auth_breaker_record_success()
+
+
+def _build_no_redirect_push_session(timeout=_PUSH_HTTP_TIMEOUT):
+    """Build a requests.Session enforcing trust_env=False, allow_redirects=False, and (connect, read) timeout."""
+    import math
+    import requests
+
+    forced_timeout = (5.0, 10.0)
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        try:
+            c_to, r_to = float(timeout[0]), float(timeout[1])
+            if math.isfinite(c_to) and math.isfinite(r_to) and c_to > 0 and r_to > 0:
+                forced_timeout = (c_to, r_to)
+        except (TypeError, ValueError):
+            pass
+
+    class _NoRedirectPushSession(requests.Session):
+        def __init__(self):
+            super().__init__()
+            self.trust_env = False
+            self.max_redirects = 0
+
+        def request(self, method, url, **kwargs):
+            kwargs["allow_redirects"] = False
+            kwargs["timeout"] = forced_timeout
+            return super().request(method, url, **kwargs)
+
+        def send(self, request, **kwargs):
+            kwargs["allow_redirects"] = False
+            kwargs["timeout"] = forced_timeout
+            return super().send(request, **kwargs)
+
+    return _NoRedirectPushSession()
+
+
+def _check_push_endpoint_for_send(endpoint):
+    """Validate push endpoint and distinguish transient DNS failure from SSRF/policy block.
+
+    Returns (canonical_endpoint_or_none, status) where status is 'ok', 'dns_error', or 'blocked'.
+    """
+    canonical = _validate_push_endpoint(endpoint, resolve_dns=False)
+    if not canonical:
+        return (None, "blocked")
+    try:
+        host = (urlsplit(canonical).hostname or "").lower()
+    except ValueError:
+        return (None, "blocked")
+    if not host:
+        return (None, "blocked")
+    try:
+        ips = _resolve_push_host_ips(host)
+    except Exception:
+        return (None, "dns_error")
+    if not ips:
+        return (None, "dns_error")
+    if not all(_is_global_public_ip(ip_s) for ip_s in ips):
+        return (None, "blocked")
+    return (canonical, "ok")
+
+
+def _send_web_push_via_pywebpush(
+    subscription_info,
+    data_json,
+    vapid_obj,
+    subject,
+    ttl=_PUSH_DEFAULT_TTL_SECONDS,
+    timeout=_PUSH_HTTP_TIMEOUT,
+    session=None,
+):
+    """Send one encrypted Web Push request via pywebpush; return strictly sanitized metadata."""
+    if not isinstance(subscription_info, dict):
+        return {"status_code": None, "retry_after": None, "error_code": "INVALID_SUBSCRIPTION"}
+    canonical_ep, ep_status = _check_push_endpoint_for_send(subscription_info.get("endpoint"))
+    if ep_status == "dns_error":
+        return {"status_code": None, "retry_after": None, "error_code": "PUSH_DNS_ERROR"}
+    if not canonical_ep:
+        return {"status_code": None, "retry_after": None, "error_code": "PUSH_ENDPOINT_BLOCKED"}
+    keys_obj = subscription_info.get("keys") if isinstance(subscription_info.get("keys"), dict) else {}
+    validated_keys = _validate_push_keys(keys_obj.get("p256dh"), keys_obj.get("auth"))
+    if not validated_keys:
+        return {"status_code": None, "retry_after": None, "error_code": "INVALID_KEYS"}
+    clean_sub = _validate_vapid_subject(subject)
+    if not clean_sub or vapid_obj is None:
+        return {"status_code": None, "retry_after": None, "error_code": "VAPID_NOT_CONFIGURED"}
+
+    try:
+        import requests
+        from py_vapid import Vapid01
+        from pywebpush import webpush, WebPushException
+    except Exception:
+        return {"status_code": None, "retry_after": None, "error_code": "PUSH_DEPENDENCY_UNAVAILABLE"}
+    if not isinstance(vapid_obj, Vapid01):
+        return {"status_code": None, "retry_after": None, "error_code": "VAPID_NOT_CONFIGURED"}
+
+    owns_session = session is None
+    active_session = session if session is not None else _build_no_redirect_push_session(timeout=timeout)
+    try:
+        resp = webpush(
+            subscription_info={
+                "endpoint": canonical_ep,
+                "keys": {"p256dh": validated_keys[0], "auth": validated_keys[1]},
+            },
+            data=str(data_json or "{}"),
+            vapid_private_key=vapid_obj,
+            vapid_claims={"sub": clean_sub},
+            ttl=max(0, int(ttl)),
+            timeout=timeout,
+            requests_session=active_session,
+        )
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, bool) or not isinstance(code, int):
+            code = None
+        ra = None
+        headers = getattr(resp, "headers", None)
+        if headers and hasattr(headers, "get"):
+            ra = headers.get("Retry-After")
+        return {"status_code": code, "retry_after": ra, "error_code": None}
+    except WebPushException as exc:
+        code = getattr(exc, "status_code", None)
+        if isinstance(code, bool) or not isinstance(code, int):
+            code = None
+        ra = getattr(exc, "retry_after", None)
+        # Never inspect or persist str(exc), exc.message, or response.text.
+        return {"status_code": code, "retry_after": ra, "error_code": "WEBPUSH_EXCEPTION"}
+    except requests.exceptions.Timeout:
+        return {"status_code": None, "retry_after": None, "error_code": "PUSH_TIMEOUT"}
+    except requests.exceptions.ConnectionError:
+        return {"status_code": None, "retry_after": None, "error_code": "PUSH_CONNECTION_ERROR"}
+    except Exception as exc:
+        return {"status_code": None, "retry_after": None, "error_code": _push_sanitize_error(f"PUSH_SEND_{type(exc).__name__}")}
+    finally:
+        if owns_session:
+            try:
+                active_session.close()
+            except Exception:
+                pass
+
+
+def _parse_retry_after_seconds(value, cur_utc, max_seconds=_PUSH_RETRY_MAX_SECONDS):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value <= 0:
+            return None
+        return min(int(max_seconds), value)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or len(raw) > 64:
+        return None
+    if raw.isascii() and raw.isdigit():
+        try:
+            n = int(raw)
+        except ValueError:
+            return None
+        return max(1, min(int(max_seconds), n))
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = int((dt.astimezone(timezone.utc) - cur_utc).total_seconds())
+        return max(1, min(int(max_seconds), delta))
+    except Exception:
+        return None
+
+
+def _compute_push_backoff_seconds(attempts):
+    exp = max(0, int(attempts or 1) - 1)
+    return min(_PUSH_RETRY_MAX_SECONDS, _PUSH_RETRY_BASE_SECONDS * (2 ** exp))
+
+
+def _classify_push_send_result(result, attempts, cur_utc):
+    """Classify sanitized transport result into delivery status, retry time, and side effects."""
+    res = result if isinstance(result, dict) else {}
+    raw_code = res.get("status_code")
+    http_code = raw_code if (not isinstance(raw_code, bool) and isinstance(raw_code, int) and 100 <= raw_code <= 599) else None
+    raw_err = _push_sanitize_error(res.get("error_code"))
+    att_num = max(1, int(attempts or 1))
+
+    if http_code in (200, 201, 202):
+        return {
+            "action": "sent",
+            "delivery_status": "sent",
+            "deactivate_sub": False,
+            "trip_auth_breaker": False,
+            "next_attempt_at": None,
+            "http_status": http_code,
+            "error_code": None,
+        }
+    if http_code in (404, 410):
+        return {
+            "action": "gone",
+            "delivery_status": "gone",
+            "deactivate_sub": True,
+            "trip_auth_breaker": False,
+            "next_attempt_at": None,
+            "http_status": http_code,
+            "error_code": "SUBSCRIPTION_GONE",
+        }
+    if http_code in (401, 403):
+        return {
+            "action": "auth_error",
+            "delivery_status": "failed",
+            "deactivate_sub": False,
+            "trip_auth_breaker": True,
+            "next_attempt_at": None,
+            "http_status": http_code,
+            "error_code": "VAPID_AUTH_ERROR",
+        }
+    if http_code == 429:
+        if att_num < _PUSH_MAX_DELIVERY_ATTEMPTS:
+            wait_s = _parse_retry_after_seconds(res.get("retry_after"), cur_utc)
+            if wait_s is None:
+                wait_s = _compute_push_backoff_seconds(att_num)
+            return {
+                "action": "retry",
+                "delivery_status": "pending",
+                "deactivate_sub": False,
+                "trip_auth_breaker": False,
+                "next_attempt_at": cur_utc + timedelta(seconds=wait_s),
+                "http_status": http_code,
+                "error_code": "PUSH_RATE_LIMITED",
+            }
+        return {
+            "action": "failed",
+            "delivery_status": "failed",
+            "deactivate_sub": False,
+            "trip_auth_breaker": False,
+            "next_attempt_at": None,
+            "http_status": http_code,
+            "error_code": "MAX_ATTEMPTS_EXCEEDED",
+        }
+    if (http_code is not None and 500 <= http_code <= 599) or (http_code is None and raw_err in ("PUSH_TIMEOUT", "PUSH_CONNECTION_ERROR", "PUSH_DNS_ERROR")):
+        if att_num < _PUSH_MAX_DELIVERY_ATTEMPTS:
+            wait_s = _compute_push_backoff_seconds(att_num)
+            err_code = raw_err if http_code is None else f"PUSH_HTTP_{http_code}"
+            return {
+                "action": "retry",
+                "delivery_status": "pending",
+                "deactivate_sub": False,
+                "trip_auth_breaker": False,
+                "next_attempt_at": cur_utc + timedelta(seconds=wait_s),
+                "http_status": http_code,
+                "error_code": err_code,
+            }
+        return {
+            "action": "failed",
+            "delivery_status": "failed",
+            "deactivate_sub": False,
+            "trip_auth_breaker": False,
+            "next_attempt_at": None,
+            "http_status": http_code,
+            "error_code": "MAX_ATTEMPTS_EXCEEDED",
+        }
+    if http_code is not None and 300 <= http_code <= 399:
+        return {
+            "action": "failed",
+            "delivery_status": "failed",
+            "deactivate_sub": False,
+            "trip_auth_breaker": False,
+            "next_attempt_at": None,
+            "http_status": http_code,
+            "error_code": "PUSH_REDIRECT_BLOCKED",
+        }
+    if http_code == 413:
+        err_code = "PUSH_PAYLOAD_TOO_LARGE"
+    elif http_code == 400:
+        err_code = "PUSH_BAD_REQUEST"
+    elif http_code is not None:
+        err_code = f"PUSH_HTTP_{http_code}"
+    else:
+        err_code = raw_err or "PUSH_SEND_FAILED"
+    return {
+        "action": "failed",
+        "delivery_status": "failed",
+        "deactivate_sub": False,
+        "trip_auth_breaker": False,
+        "next_attempt_at": None,
+        "http_status": http_code,
+        "error_code": err_code,
+    }
+
+
+def _parse_push_dedupe_key(category, dedupe_key, expected_owner_id):
+    """Strictly parse dm:{msg_id} or reaction:{owner_id}:{actor_id}:{post_id}; fail closed."""
+    if not isinstance(dedupe_key, str) or not isinstance(expected_owner_id, str):
+        return None
+    owner_expected = expected_owner_id.strip()
+    if not owner_expected or owner_expected != expected_owner_id:
+        return None
+    if not dedupe_key or dedupe_key != dedupe_key.strip():
+        return None
+    if any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in dedupe_key):
+        return None
+    if category == "dm":
+        if not dedupe_key.startswith("dm:"):
+            return None
+        _, msg_id = dedupe_key.split(":", 1)
+        if not msg_id or ":" in msg_id:
+            return None
+        return {"category": "dm", "msg_id": msg_id}
+    if category == "reaction":
+        if not dedupe_key.startswith("reaction:"):
+            return None
+        parts = dedupe_key.split(":", 3)
+        if len(parts) != 4:
+            return None
+        _, owner_id, actor_id, post_id = parts
+        if not owner_id or not actor_id or not post_id or ":" in post_id:
+            return None
+        if owner_id != owner_expected or actor_id == owner_id:
+            return None
+        return {"category": "reaction", "owner_id": owner_id, "actor_id": actor_id, "post_id": post_id}
+    return None
+
+
+def _parse_push_event_timestamp_utc(value):
+    """Parse outbox/delivery TEXT timestamp to aware UTC datetime, or None on malformed input."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if (value.tzinfo is None or value.utcoffset() is None) else value.astimezone(timezone.utc)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _recheck_push_delivery_eligibility(outbox_row, delivery_row, now_utc=None):
+    """Re-verify delivery-time eligibility and close DB before returning.
+
+    Returns tuple: (decision, reason_code, defer_until_utc, subscription_info)
+    where decision is one of 'send', 'defer', 'skip', 'expired'.
+    """
+    if not _push_enabled():
+        return ("skip", "PUSH_DISABLED", None, None)
+    cur_utc = _normalize_push_now_utc(now_utc)
+    if not isinstance(outbox_row, dict) or not isinstance(delivery_row, dict):
+        return ("skip", "INVALID_ROW", None, None)
+    outbox_id = str(outbox_row.get("id") or "").strip()
+    owner_id = str(outbox_row.get("user_id") or "").strip()
+    category = str(outbox_row.get("category") or "").strip()
+    sub_id = str(delivery_row.get("subscription_id") or "").strip()
+    if not outbox_id or not owner_id or not sub_id:
+        return ("skip", "INVALID_ROW", None, None)
+
+    created_dt = _parse_push_event_timestamp_utc(outbox_row.get("created_at"))
+    if created_dt is not None and (cur_utc - created_dt).total_seconds() >= _PUSH_EVENT_MAX_AGE_SECONDS:
+        return ("expired", "EVENT_EXPIRED", None, None)
+
+    parsed_key = _parse_push_dedupe_key(category, outbox_row.get("dedupe_key"), owner_id)
+    if not parsed_key:
+        return ("skip", "INVALID_DEDUPE_KEY", None, None)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id, created_at FROM push_delivery_outbox WHERE id = ? LIMIT 1", (outbox_id,))
+        ob_live = cursor.fetchone()
+        if not ob_live or str(dict(ob_live).get("user_id") or "") != owner_id:
+            return ("skip", "OUTBOX_MISSING", None, None)
+        ob_created_dt = _parse_push_event_timestamp_utc(dict(ob_live).get("created_at"))
+        if ob_created_dt is None or (cur_utc - ob_created_dt).total_seconds() >= _PUSH_EVENT_MAX_AGE_SECONDS:
+            return ("expired", "EVENT_EXPIRED", None, None)
+
+        cursor.execute(
+            """
+            SELECT ps.id, ps.user_id, ps.session_id, ps.endpoint, ps.p256dh, ps.auth, ps.is_active,
+                   s.id AS live_session_id, s.expires_at
+            FROM push_subscriptions ps
+            LEFT JOIN sessions s ON s.id = ps.session_id AND s.user_id = ps.user_id
+            WHERE ps.id = ?
+            LIMIT 1
+            """,
+            (sub_id,),
+        )
+        sub_row = cursor.fetchone()
+        if not sub_row:
+            return ("skip", "SUBSCRIPTION_MISSING", None, None)
+        sub_d = dict(sub_row)
+        if str(sub_d.get("user_id") or "") != owner_id:
+            return ("skip", "SUBSCRIPTION_OWNERSHIP_MISMATCH", None, None)
+        if int(sub_d.get("is_active") or 0) != 1 or not sub_d.get("session_id"):
+            return ("skip", "SUBSCRIPTION_INACTIVE", None, None)
+        if not sub_d.get("live_session_id"):
+            return ("skip", "SESSION_EXPIRED", None, None)
+        if not _is_push_session_unexpired(sub_d.get("expires_at"), cur_utc):
+            return ("skip", "SESSION_EXPIRED", None, None)
+
+        cursor.execute("SELECT id, account_status, role FROM users WHERE id = ? LIMIT 1", (owner_id,))
+        if not _is_push_user_row_active(cursor.fetchone()):
+            return ("skip", "RECIPIENT_INACTIVE", None, None)
+
+        prefs = _load_notification_prefs(cursor, owner_id)
+        pref_key = "dm_enabled" if category == "dm" else "reaction_enabled"
+        if not prefs.get(pref_key):
+            return ("skip", "PREF_DISABLED", None, None)
+        if _is_in_quiet_hours(prefs, cur_utc):
+            return ("defer", "QUIET_HOURS", _next_quiet_end_utc(prefs, cur_utc), None)
+
+        if category == "dm":
+            msg_id = parsed_key["msg_id"]
+            cursor.execute(
+                """
+                SELECT sender_id, receiver_id, COALESCE(is_deleted_for_everyone, 0) AS is_del,
+                       COALESCE(receiver_state, 'active') AS r_state
+                FROM messages
+                WHERE id = ?
+                LIMIT 1
+                """,
+                (msg_id,),
+            )
+            m_row = cursor.fetchone()
+            if not m_row:
+                return ("skip", "CONTENT_DELETED", None, None)
+            m_d = dict(m_row)
+            sender_id = str(m_d.get("sender_id") or "")
+            if str(m_d.get("receiver_id") or "") != owner_id or not sender_id or sender_id == owner_id:
+                return ("skip", "CONTENT_INVALID", None, None)
+            if int(m_d.get("is_del") or 0) != 0 or str(m_d.get("r_state") or "active") != "active":
+                return ("skip", "CONTENT_DELETED", None, None)
+            cursor.execute("SELECT id, account_status, role FROM users WHERE id = ? LIMIT 1", (sender_id,))
+            if not _is_push_user_row_active(cursor.fetchone()):
+                return ("skip", "ACTOR_INACTIVE", None, None)
+            if _is_push_pair_blocked(cursor, sender_id, owner_id):
+                return ("skip", "BLOCKED", None, None)
+        else:
+            actor_id = parsed_key["actor_id"]
+            post_id = parsed_key["post_id"]
+            cursor.execute("SELECT id, account_status, role FROM users WHERE id = ? LIMIT 1", (actor_id,))
+            if not _is_push_user_row_active(cursor.fetchone()):
+                return ("skip", "ACTOR_INACTIVE", None, None)
+            if _is_push_pair_blocked(cursor, actor_id, owner_id):
+                return ("skip", "BLOCKED", None, None)
+            cursor.execute(
+                "SELECT id, user_id, primary_community_id, context_community_id, cluster_id, "
+                "campus, circle, is_private, moderation_status, drop_id "
+                "FROM posts WHERE id = ? LIMIT 1",
+                (post_id,),
+            )
+            p_row = cursor.fetchone()
+            if not p_row:
+                return ("skip", "CONTENT_DELETED", None, None)
+            post_dict = dict(p_row)
+            if str(post_dict.get("user_id") or "") != owner_id:
+                return ("skip", "CONTENT_INVALID", None, None)
+            if (post_dict.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+                return ("skip", "CONTENT_MODERATED", None, None)
+            if str(post_dict.get("is_private") or "0").lower() in ("1", "true"):
+                return ("skip", "CONTENT_PRIVATE", None, None)
+            if _moment_reaction_access_denial(post_dict, {"id": actor_id}, cursor) is not None:
+                return ("skip", "CONTENT_INACCESSIBLE", None, None)
+            cursor.execute(
+                "SELECT 1 FROM reactions WHERE post_id = ? AND user_id = ? LIMIT 1",
+                (post_id, actor_id),
+            )
+            if not cursor.fetchone():
+                return ("skip", "CONTENT_DELETED", None, None)
+
+        raw_endpoint = sub_d.get("endpoint")
+        raw_p256dh = sub_d.get("p256dh")
+        raw_auth = sub_d.get("auth")
+    finally:
+        conn.close()
+
+    # Validate endpoint syntax/allowlist + keys outside DB connection; DNS resolution
+    # runs once immediately before outbound send (after the auth circuit-breaker check).
+    canonical_ep = _validate_push_endpoint(raw_endpoint, resolve_dns=False)
+    if not canonical_ep:
+        return ("skip", "ENDPOINT_INVALID", None, None)
+    validated_keys = _validate_push_keys(raw_p256dh, raw_auth)
+    if not validated_keys:
+        return ("skip", "KEYS_INVALID", None, None)
+    return (
+        "send",
+        None,
+        None,
+        {"endpoint": canonical_ep, "keys": {"p256dh": validated_keys[0], "auth": validated_keys[1]}},
+    )
+
+
+def _record_push_subscription_result(sub_id, owner_id, outcome, now_utc=None):
+    """Update last_success_at/failure_count, or deactivate single sub on 404/410 ('gone')."""
+    if not sub_id or not owner_id or outcome not in ("sent", "gone", "transient_failure"):
+        return False
+    now_iso = _push_utc_iso(_normalize_push_now_utc(now_utc))
+    conn = get_db()
+    is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        cursor = conn.cursor()
+        if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        if outcome == "sent":
+            cursor.execute(
+                """
+                UPDATE push_subscriptions
+                SET last_success_at = ?, failure_count = 0, updated_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (now_iso, now_iso, str(sub_id), str(owner_id)),
+            )
+        elif outcome == "gone":
+            cursor.execute(
+                """
+                UPDATE push_subscriptions
+                SET is_active = 0, session_id = NULL, failure_count = failure_count + 1, updated_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (now_iso, str(sub_id), str(owner_id)),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE push_subscriptions
+                SET failure_count = failure_count + 1, updated_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (now_iso, str(sub_id), str(owner_id)),
+            )
+        updated = (cursor.rowcount or 0) == 1
+        conn.commit()
+        return updated
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _compute_push_outbox_aggregate(delivery_rows, now_utc=None):
+    """Deterministically reduce per-subscription push_deliveries into (status, next_attempt_at, last_error)."""
+    cur_utc = _normalize_push_now_utc(now_utc)
+    if not delivery_rows:
+        return ("skipped", None, "NO_DELIVERIES")
+    statuses = [str(dict(r).get("status") or "") for r in delivery_rows]
+    pending_rows = [dict(r) for r in delivery_rows if str(dict(r).get("status") or "") == "pending"]
+    processing_rows = [dict(r) for r in delivery_rows if str(dict(r).get("status") or "") == "processing"]
+    if pending_rows or processing_rows:
+        wake_times = []
+        for r in pending_rows:
+            dt = _parse_push_event_timestamp_utc(r.get("next_attempt_at"))
+            wake_times.append(dt if dt is not None else cur_utc)
+        for r in processing_rows:
+            dt = _parse_push_event_timestamp_utc(r.get("lease_expires_at"))
+            wake_times.append(dt if dt is not None else (cur_utc + timedelta(seconds=60)))
+        return ("pending", min(wake_times), None)
+
+    has_sent = "sent" in statuses
+    has_gone = "gone" in statuses
+    has_failed = "failed" in statuses
+    if has_sent:
+        if has_gone or has_failed:
+            return ("partial", None, "PARTIAL_DELIVERY")
+        return ("sent", None, None)
+    if has_gone and not has_failed:
+        return ("failed", None, "ALL_SUBS_GONE")
+    if has_failed:
+        fail_errs = {str(dict(r).get("last_error") or "") for r in delivery_rows if str(dict(r).get("status") or "") == "failed"}
+        if fail_errs == {"VAPID_AUTH_ERROR"}:
+            return ("failed", None, "VAPID_AUTH_ERROR")
+        return ("failed", None, "ALL_DELIVERIES_FAILED")
+    return ("skipped", None, "ALL_DELIVERIES_SKIPPED")
+
+
+def _process_single_push_delivery_claim(
+    outbox_row,
+    delivery_row,
+    vapid_obj=None,
+    subject=None,
+    now_utc=None,
+    transport_fn=None,
+    ttl=_PUSH_DEFAULT_TTL_SECONDS,
+):
+    """Process one already-claimed push_deliveries row with DB closed during outbound HTTP.
+
+    Caller must own delivery_row['claim_token']. Updates push_subscriptions only if
+    claim-token-guarded finalization succeeds so stale workers cannot clobber newer state.
+    """
+    cur_utc = _normalize_push_now_utc(now_utc)
+    delivery_id = str(delivery_row.get("id") or "")
+    claim_token = str(delivery_row.get("claim_token") or "")
+    sub_id = str(delivery_row.get("subscription_id") or "")
+    owner_id = str(outbox_row.get("user_id") or "")
+    attempts = int(delivery_row.get("attempts") or 1)
+    if not delivery_id or not claim_token:
+        return {"action": "ignored", "finalized": False, "error_code": "MISSING_CLAIM"}
+
+    decision, reason, defer_until, sub_info = _recheck_push_delivery_eligibility(outbox_row, delivery_row, now_utc=cur_utc)
+    if decision in ("skip", "expired"):
+        ok = _finalize_push_delivery_claim(
+            delivery_id, claim_token, "skipped", last_error=reason, now_utc=cur_utc
+        )
+        return {"action": decision, "finalized": ok, "error_code": reason}
+    if decision == "defer":
+        # Non-delivery deferral (QUIET_HOURS) refunds the claim attempt so rows cannot strand at attempts == 5.
+        ok = _finalize_push_delivery_claim(
+            delivery_id, claim_token, "pending", next_attempt_at=defer_until, last_error=reason, now_utc=cur_utc, refund_attempt=True
+        )
+        return {"action": "defer", "finalized": ok, "error_code": reason}
+
+    if _push_auth_breaker_is_open():
+        # Auth circuit-open deferral refunds the claim attempt before any DNS lookup so rows recover after cooldown.
+        wait_s = max(1, int(_push_auth_breaker_remaining_seconds()) + 1)
+        ok = _finalize_push_delivery_claim(
+            delivery_id,
+            claim_token,
+            "pending",
+            next_attempt_at=cur_utc + timedelta(seconds=wait_s),
+            last_error="VAPID_AUTH_CIRCUIT_OPEN",
+            now_utc=cur_utc,
+            refund_attempt=True,
+        )
+        return {"action": "circuit_open", "finalized": ok, "error_code": "VAPID_AUTH_CIRCUIT_OPEN"}
+
+    # DB is guaranteed closed here; perform exactly one DNS/SSRF check immediately before send.
+    payload_str = str(outbox_row.get("payload_json") or "{}")
+    if transport_fn is not None:
+        checked_ep, ep_status = _check_push_endpoint_for_send(sub_info.get("endpoint"))
+        if ep_status == "dns_error":
+            raw_result = {"status_code": None, "retry_after": None, "error_code": "PUSH_DNS_ERROR"}
+        elif not checked_ep:
+            raw_result = {"status_code": None, "retry_after": None, "error_code": "PUSH_ENDPOINT_BLOCKED"}
+        else:
+            checked_sub_info = {"endpoint": checked_ep, "keys": sub_info["keys"]}
+            raw_result = transport_fn(checked_sub_info, payload_str, vapid_obj, subject, ttl)
+    else:
+        raw_result = _send_web_push_via_pywebpush(sub_info, payload_str, vapid_obj, subject, ttl=ttl)
+
+    verdict = _classify_push_send_result(raw_result, attempts, cur_utc)
+    finalized = _finalize_push_delivery_claim(
+        delivery_id,
+        claim_token,
+        verdict["delivery_status"],
+        next_attempt_at=verdict["next_attempt_at"],
+        last_http_status=verdict["http_status"],
+        last_error=verdict["error_code"],
+        sent_at=cur_utc if verdict["action"] == "sent" else None,
+        now_utc=cur_utc,
+    )
+    if finalized:
+        if verdict["action"] == "sent":
+            _push_auth_breaker_record_success()
+            _record_push_subscription_result(sub_id, owner_id, "sent", now_utc=cur_utc)
+        elif verdict["action"] == "gone":
+            _record_push_subscription_result(sub_id, owner_id, "gone", now_utc=cur_utc)
+        elif verdict["trip_auth_breaker"]:
+            _push_auth_breaker_record_failure()
+        elif verdict["action"] == "retry":
+            _record_push_subscription_result(sub_id, owner_id, "transient_failure", now_utc=cur_utc)
+    return {
+        "action": verdict["action"],
+        "finalized": finalized,
+        "http_status": verdict["http_status"],
+        "error_code": verdict["error_code"],
+    }
+
+
+def _finalize_push_outbox_from_deliveries(outbox_id, claim_token, now_utc=None):
+    """Aggregate push_deliveries state and finalize the claimed outbox row safely."""
+    if not outbox_id or not claim_token:
+        return None
+    cur_utc = _normalize_push_now_utc(now_utc)
+    now_iso = _push_utc_iso(cur_utc)
+    conn = get_db()
+    is_pg = isinstance(conn, PostgresConnectionWrapper)
+    try:
+        cursor = conn.cursor()
+        if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        lock_ob = " FOR UPDATE" if is_pg else ""
+        cursor.execute(
+            f"SELECT id, created_at, status, claim_token FROM push_delivery_outbox WHERE id = ? LIMIT 1{lock_ob}",
+            (str(outbox_id),),
+        )
+        ob_row = cursor.fetchone()
+        if not ob_row:
+            conn.commit()
+            return None
+        ob_d = dict(ob_row)
+        if str(ob_d.get("status") or "") != "processing" or str(ob_d.get("claim_token") or "") != str(claim_token):
+            conn.commit()
+            return None
+
+        cursor.execute(
+            "SELECT id, status, next_attempt_at, lease_expires_at, last_error, sent_at FROM push_deliveries WHERE outbox_id = ?",
+            (str(outbox_id),),
+        )
+        deliveries = [dict(r) for r in cursor.fetchall()]
+
+        created_dt = _parse_push_event_timestamp_utc(ob_d.get("created_at"))
+        is_expired = (created_dt is None) or ((cur_utc - created_dt).total_seconds() >= _PUSH_EVENT_MAX_AGE_SECONDS)
+        has_sent = any(d.get("status") == "sent" for d in deliveries)
+        if is_expired and not has_sent:
+            cursor.execute(
+                """
+                UPDATE push_deliveries
+                SET status = 'skipped', claim_token = NULL, lease_expires_at = NULL,
+                    last_error = 'EVENT_EXPIRED', updated_at = ?
+                WHERE outbox_id = ? AND status = 'pending'
+                """,
+                (now_iso, str(outbox_id)),
+            )
+            agg_status, next_dt, last_err = ("expired", None, "EVENT_EXPIRED")
+        else:
+            agg_status, next_dt, last_err = _compute_push_outbox_aggregate(deliveries, now_utc=cur_utc)
+
+        next_iso = _push_utc_iso(next_dt) if next_dt is not None else None
+        sent_iso = None
+        if agg_status in ("sent", "partial"):
+            sent_candidates = [_parse_push_event_timestamp_utc(d.get("sent_at")) for d in deliveries if d.get("status") == "sent"]
+            valid_sents = [dt for dt in sent_candidates if dt is not None]
+            sent_iso = _push_utc_iso(min(valid_sents)) if valid_sents else now_iso
+
+        cursor.execute(
+            """
+            UPDATE push_delivery_outbox
+            SET status = ?,
+                claim_token = NULL,
+                lease_expires_at = NULL,
+                next_attempt_at = ?,
+                last_error = ?,
+                sent_at = COALESCE(sent_at, ?),
+                updated_at = ?
+            WHERE id = ?
+              AND status = 'processing'
+              AND claim_token = ?
+            """,
+            (agg_status, next_iso, _push_sanitize_error(last_err), sent_iso, now_iso, str(outbox_id), str(claim_token)),
+        )
+        updated = (cursor.rowcount or 0) == 1
+        if updated:
+            conn.commit()
+        else:
+            conn.rollback()
+        return {"updated": updated, "status": agg_status if updated else None, "next_attempt_at": next_iso if updated else None, "last_error": last_err if updated else None}
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
 
 
 def _check_moment_view_access(cursor, post, user_id):
