@@ -2444,6 +2444,20 @@ _PUSH_MAX_OUTBOX_CLAIM_ATTEMPTS = 25
 _PUSH_EXPIRE_BATCH_LIMIT = 50
 _PUSH_REACT_RATE_LIMIT_MAX = 30
 _PUSH_REACT_RATE_LIMIT_WINDOW = 60
+_PUSH_GENERIC_PAYLOADS = {
+    "dm": {
+        "title": "New message",
+        "body": "You have a new message.",
+        "url": "/",
+        "category": "dm",
+    },
+    "reaction": {
+        "title": "New reaction",
+        "body": "Someone reacted to your moment.",
+        "url": "/",
+        "category": "reaction",
+    },
+}
 _PUSH_STRICT_ISO_TZ_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|z|[+-]\d{2}:\d{2})$"
 )
@@ -3324,6 +3338,286 @@ def _finalize_push_delivery_claim(
         raise
     finally:
         conn.close()
+
+
+def _is_push_user_row_active(row):
+    if not row:
+        return False
+    d = dict(row)
+    status_val = str(d.get("account_status") or "active").strip().lower()
+    role_val = str(d.get("role") or "").strip().lower()
+    if status_val in ("suspended", "banned", "deleted") or role_val == "banned":
+        return False
+    return True
+
+
+def _is_push_pair_blocked(cursor, user_a, user_b):
+    cursor.execute(
+        """
+        SELECT 1 FROM blocks
+        WHERE (user_id = ? AND blocked_user_id = ?)
+           OR (user_id = ? AND blocked_user_id = ?)
+        LIMIT 1
+        """,
+        (user_a, user_b, user_b, user_a),
+    )
+    return bool(cursor.fetchone())
+
+
+def _is_push_session_unexpired(expires_at, cur_utc):
+    """Compare sessions.expires_at against aware UTC cur_utc; fail closed on malformed values.
+
+    Existing session writers persist naive local timestamps (datetime.now().isoformat()).
+    Naive values are therefore interpreted as host local time via astimezone(timezone.utc),
+    while timezone-aware values (offsets or Z) are converted directly to UTC.
+    """
+    if expires_at is None:
+        return True
+    if isinstance(expires_at, datetime):
+        exp_dt = expires_at
+    elif isinstance(expires_at, str):
+        raw = expires_at.strip()
+        if not raw:
+            return False
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        try:
+            exp_dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+    else:
+        return False
+    if exp_dt.tzinfo is None or exp_dt.utcoffset() is None:
+        exp_utc = exp_dt.astimezone(timezone.utc)
+    else:
+        exp_utc = exp_dt.astimezone(timezone.utc)
+    return exp_utc > cur_utc
+
+
+def _enqueue_push_event(category, recipient_user_id, actor_user_id, dedupe_key, now_utc=None, extra_eligibility_fn=None):
+    """Best-effort post-commit enqueue of a generic push event and per-subscription deliveries.
+
+    Enforces PUSH_ENABLED gating, recipient/actor account status, bidirectional blocks,
+    caller-supplied eligibility checks, per-category preferences, quiet-hours deferral,
+    and session validity. Seeds push_deliveries in the same transaction ONLY when a new
+    push_delivery_outbox row is inserted (ON CONFLICT (dedupe_key) DO NOTHING).
+    """
+    if not _push_enabled():
+        return False
+    if category not in _PUSH_GENERIC_PAYLOADS:
+        return False
+    recipient_id = str(recipient_user_id or "").strip()
+    actor_id = str(actor_user_id or "").strip()
+    dedupe_val = str(dedupe_key or "").strip()
+    if not recipient_id or not actor_id or not dedupe_val or recipient_id == actor_id:
+        return False
+
+    cur_utc = _normalize_push_now_utc(now_utc)
+    now_iso = _push_utc_iso(cur_utc)
+    payload_json = json.dumps(_PUSH_GENERIC_PAYLOADS[category], separators=(",", ":"), sort_keys=True)
+    pref_key = "dm_enabled" if category == "dm" else "reaction_enabled"
+    max_attempts = 3
+
+    for attempt in range(max_attempts):
+        conn = get_db()
+        is_pg = isinstance(conn, PostgresConnectionWrapper)
+        try:
+            cursor = conn.cursor()
+            if not is_pg and isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+
+            # Consistent lock order matching subscribe / seed / delete-account:
+            # users (sorted ascending) -> posts (if applicable) -> push_subscriptions (sorted ascending).
+            lock_user_ids = sorted({recipient_id, actor_id})
+            user_rows = {}
+            if is_pg:
+                for uid in lock_user_ids:
+                    cursor.execute(
+                        "SELECT id, account_status, role FROM users WHERE id = ? FOR KEY SHARE",
+                        (uid,),
+                    )
+                    ur = cursor.fetchone()
+                    if ur:
+                        user_rows[uid] = dict(ur)
+            else:
+                placeholders = ",".join("?" for _ in lock_user_ids)
+                cursor.execute(
+                    f"SELECT id, account_status, role FROM users WHERE id IN ({placeholders})",
+                    tuple(lock_user_ids),
+                )
+                for ur in cursor.fetchall():
+                    d = dict(ur)
+                    user_rows[str(d["id"])] = d
+
+            if not _is_push_user_row_active(user_rows.get(recipient_id)):
+                conn.commit()
+                return False
+            if not _is_push_user_row_active(user_rows.get(actor_id)):
+                conn.commit()
+                return False
+            if _is_push_pair_blocked(cursor, actor_id, recipient_id):
+                conn.commit()
+                return False
+
+            if extra_eligibility_fn is not None and not extra_eligibility_fn(cursor, is_pg):
+                conn.commit()
+                return False
+
+            prefs = _load_notification_prefs(cursor, recipient_id)
+            if not prefs.get(pref_key):
+                conn.commit()
+                return False
+
+            next_attempt_iso = None
+            if _is_in_quiet_hours(prefs, cur_utc):
+                next_attempt_iso = _push_utc_iso(_next_quiet_end_utc(prefs, cur_utc))
+
+            sub_lock_suffix = "\n                FOR KEY SHARE OF ps" if is_pg else ""
+            cursor.execute(
+                f"""
+                SELECT ps.id, s.expires_at
+                FROM push_subscriptions ps
+                JOIN sessions s ON s.id = ps.session_id AND s.user_id = ps.user_id
+                WHERE ps.user_id = ?
+                  AND ps.is_active = 1
+                  AND ps.session_id IS NOT NULL
+                ORDER BY ps.id ASC{sub_lock_suffix}
+                """,
+                (recipient_id,),
+            )
+            sub_ids = []
+            for r in cursor.fetchall():
+                if not r:
+                    continue
+                rd = dict(r)
+                if _is_push_session_unexpired(rd.get("expires_at"), cur_utc):
+                    sub_ids.append(str(rd["id"]))
+            if not sub_ids:
+                conn.commit()
+                return False
+
+            outbox_id = "pob_" + secrets.token_hex(8)
+            cursor.execute(
+                """
+                INSERT INTO push_delivery_outbox (
+                    id, user_id, category, dedupe_key, payload_json,
+                    status, attempts, next_attempt_at, last_error,
+                    claim_token, lease_expires_at, created_at, updated_at, sent_at
+                )
+                VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, ?, ?, NULL)
+                ON CONFLICT (dedupe_key) DO NOTHING
+                """,
+                (outbox_id, recipient_id, category, dedupe_val, payload_json, next_attempt_iso, now_iso, now_iso),
+            )
+            if (cursor.rowcount or 0) != 1:
+                conn.commit()
+                return False
+
+            for sid in sub_ids:
+                deliv_id = "pdlv_" + secrets.token_hex(8)
+                cursor.execute(
+                    """
+                    INSERT INTO push_deliveries (
+                        id, outbox_id, subscription_id, status, attempts,
+                        next_attempt_at, claim_token, lease_expires_at,
+                        last_http_status, last_error, sent_at, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'pending', 0, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                    ON CONFLICT (outbox_id, subscription_id) DO NOTHING
+                    """,
+                    (deliv_id, outbox_id, sid, now_iso, now_iso),
+                )
+            conn.commit()
+            return True
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            pgcode = getattr(exc, "pgcode", None)
+            if is_pg and pgcode in ("23503", "40001", "40P01") and attempt + 1 < max_attempts:
+                continue
+            raise
+        finally:
+            conn.close()
+    return False
+
+
+def _enqueue_dm_push_event(msg_id, sender_id, receiver_id, now_utc=None):
+    """Best-effort post-commit enqueue for a newly persisted DM."""
+    msg_val = str(msg_id or "").strip()
+    sender_val = str(sender_id or "").strip()
+    receiver_val = str(receiver_id or "").strip()
+    if not msg_val or not sender_val or not receiver_val or sender_val == receiver_val:
+        return False
+
+    def _check_dm_exists(cursor, _is_pg):
+        cursor.execute(
+            """
+            SELECT 1 FROM messages
+            WHERE id = ?
+              AND sender_id = ?
+              AND receiver_id = ?
+              AND COALESCE(is_deleted_for_everyone, 0) = 0
+              AND COALESCE(receiver_state, 'active') = 'active'
+            LIMIT 1
+            """,
+            (msg_val, sender_val, receiver_val),
+        )
+        return bool(cursor.fetchone())
+
+    return _enqueue_push_event(
+        category="dm",
+        recipient_user_id=receiver_val,
+        actor_user_id=sender_val,
+        dedupe_key=f"dm:{msg_val}",
+        now_utc=now_utc,
+        extra_eligibility_fn=_check_dm_exists,
+    )
+
+
+def _enqueue_reaction_push_event(post_id, owner_id, actor_id, now_utc=None):
+    """Best-effort post-commit enqueue for a Moment reaction (never self-notifies)."""
+    post_val = str(post_id or "").strip()
+    owner_val = str(owner_id or "").strip()
+    actor_val = str(actor_id or "").strip()
+    if not post_val or not owner_val or not actor_val or owner_val == actor_val:
+        return False
+
+    def _check_reaction_access(cursor, is_pg):
+        post_lock = " FOR KEY SHARE" if is_pg else ""
+        cursor.execute(
+            f"SELECT id, user_id, primary_community_id, context_community_id, cluster_id, "
+            f"campus, circle, is_private, moderation_status, drop_id "
+            f"FROM posts WHERE id = ?{post_lock}",
+            (post_val,),
+        )
+        p_row = cursor.fetchone()
+        if not p_row:
+            return False
+        post_dict = dict(p_row)
+        if str(post_dict.get("user_id") or "") != owner_val:
+            return False
+        if (post_dict.get("moderation_status") or "").lower() in ("hidden", "removed", "suspended"):
+            return False
+        if str(post_dict.get("is_private") or "0").lower() in ("1", "true"):
+            return False
+        if _moment_reaction_access_denial(post_dict, {"id": actor_val}, cursor) is not None:
+            return False
+        cursor.execute(
+            "SELECT 1 FROM reactions WHERE post_id = ? AND user_id = ? LIMIT 1",
+            (post_val, actor_val),
+        )
+        return bool(cursor.fetchone())
+
+    return _enqueue_push_event(
+        category="reaction",
+        recipient_user_id=owner_val,
+        actor_user_id=actor_val,
+        dedupe_key=f"reaction:{owner_val}:{actor_val}:{post_val}",
+        now_utc=now_utc,
+        extra_eligibility_fn=_check_reaction_access,
+    )
 
 
 def _check_moment_view_access(cursor, post, user_id):
@@ -26586,6 +26880,11 @@ class KandidHandler(SimpleHTTPRequestHandler):
             # so the card can re-render without a second request.
             pill_users, pill_emojis, pill_mine = load_reaction_pill(cursor, [post_id], user_id)
             conn.close()
+            if reaction_persisted and post_dict.get("user_id") and post_dict["user_id"] != user_id:
+                try:
+                    _enqueue_reaction_push_event(post_id, post_dict["user_id"], user_id)
+                except Exception as _push_err:
+                    print("Reaction push enqueue error:", type(_push_err).__name__)
             return self.send_json(200, {
                 "success": True,
                 "realmojis": tallies,
@@ -27986,6 +28285,10 @@ class KandidHandler(SimpleHTTPRequestHandler):
 
                 conn.commit()
                 conn.close()
+                try:
+                    _enqueue_dm_push_event(msg_id, sender_id, receiver_id)
+                except Exception as _push_err:
+                    print("DM push enqueue error:", type(_push_err).__name__)
                 return self.send_json(201, {
                     "success": True,
                     "message": {
