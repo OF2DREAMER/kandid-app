@@ -32,6 +32,9 @@ import ipaddress
 import shlex
 import stat
 import errno
+import signal
+import select
+import random
 import contextvars
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, urlsplit
@@ -2449,6 +2452,18 @@ _PUSH_RETRY_BASE_SECONDS = 30
 _PUSH_RETRY_MAX_SECONDS = 1800
 _PUSH_AUTH_BREAKER_THRESHOLD = 3
 _PUSH_AUTH_BREAKER_COOLDOWN_SECONDS = 900
+_PUSH_NON_DELIVERY_DEFERRAL_ERRORS = frozenset({"QUIET_HOURS", "VAPID_AUTH_CIRCUIT_OPEN"})
+_PUSH_WORKER_IDLE_BACKOFF_SECONDS = (30, 60, 120, 300, 600)
+_PUSH_WORKER_DB_ERROR_BACKOFF_SECONDS = (15, 30, 60, 120)
+_PUSH_WORKER_DEFAULT_OUTBOX_LEASE_SECONDS = 180
+_PUSH_WORKER_DEFAULT_DELIVERY_LEASE_SECONDS = 60
+_PUSH_WORKER_DEFAULT_HEADROOM_SECONDS = 35.0
+_PUSH_WORKER_DEFAULT_MAX_IDLE_SECONDS = 600
+_PUSH_WORKER_DEFAULT_SHUTDOWN_JOIN_SECONDS = 18.0
+_PUSH_WORKER_LOCK = threading.Lock()
+_PUSH_WORKER_WAKE_EVENT = threading.Event()
+_PUSH_WORKER_STOP_EVENT = threading.Event()
+_PUSH_WORKER_THREAD = None
 _PUSH_VAPID_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _PUSH_AUTH_BREAKER_LOCK = threading.Lock()
 _PUSH_AUTH_BREAKER_STATE = {"consecutive_failures": 0, "open_until_monotonic": 0.0}
@@ -3543,6 +3558,15 @@ def _enqueue_push_event(category, recipient_user_id, actor_user_id, dedupe_key, 
                     (deliv_id, outbox_id, sid, now_iso, now_iso),
                 )
             conn.commit()
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if next_attempt_iso is None:
+                try:
+                    _wake_push_worker()
+                except Exception:
+                    pass
             return True
         except Exception as exc:
             try:
@@ -4452,8 +4476,15 @@ def _process_single_push_delivery_claim(
     }
 
 
-def _finalize_push_outbox_from_deliveries(outbox_id, claim_token, now_utc=None):
-    """Aggregate push_deliveries state and finalize the claimed outbox row safely."""
+def _finalize_push_outbox_from_deliveries(outbox_id, claim_token, now_utc=None, refund_attempt=False):
+    """Aggregate push_deliveries state and finalize the claimed outbox row safely.
+
+    Setting refund_attempt=True decrements push_delivery_outbox.attempts by 1 ONLY
+    when the DB confirms a pure non-delivery deferral: outbox is not expired, no
+    delivery is currently 'processing', at least one 'pending' delivery exists, every
+    'pending' delivery has last_error in _PUSH_NON_DELIVERY_DEFERRAL_ERRORS, and the
+    aggregated next_attempt_at is strictly at least 1 second in the future.
+    """
     if not outbox_id or not claim_token:
         return None
     cur_utc = _normalize_push_now_utc(now_utc)
@@ -4493,13 +4524,60 @@ def _finalize_push_outbox_from_deliveries(outbox_id, claim_token, now_utc=None):
                 UPDATE push_deliveries
                 SET status = 'skipped', claim_token = NULL, lease_expires_at = NULL,
                     last_error = 'EVENT_EXPIRED', updated_at = ?
-                WHERE outbox_id = ? AND status = 'pending'
+                WHERE outbox_id = ?
+                  AND (
+                      status = 'pending'
+                      OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+                  )
                 """,
-                (now_iso, str(outbox_id)),
+                (now_iso, str(outbox_id), now_iso),
             )
-            agg_status, next_dt, last_err = ("expired", None, "EVENT_EXPIRED")
+            for d in deliveries:
+                st = d.get("status")
+                l_exp = d.get("lease_expires_at")
+                if st == "pending" or (st == "processing" and l_exp is not None and l_exp <= now_iso):
+                    d["status"] = "skipped"
+                    d["last_error"] = "EVENT_EXPIRED"
+                    d["next_attempt_at"] = None
+                    d["lease_expires_at"] = None
+            if any(d.get("status") == "processing" for d in deliveries):
+                agg_status, next_dt, last_err = _compute_push_outbox_aggregate(deliveries, now_utc=cur_utc)
+            else:
+                agg_status, next_dt, last_err = ("expired", None, "EVENT_EXPIRED")
         else:
+            if is_expired and has_sent:
+                cursor.execute(
+                    """
+                    UPDATE push_deliveries
+                    SET status = 'skipped', claim_token = NULL, lease_expires_at = NULL,
+                        last_error = 'EVENT_EXPIRED', updated_at = ?
+                    WHERE outbox_id = ? AND status = 'pending'
+                    """,
+                    (now_iso, str(outbox_id)),
+                )
+                for d in deliveries:
+                    if d.get("status") == "pending":
+                        d["status"] = "skipped"
+                        d["last_error"] = "EVENT_EXPIRED"
+                        d["next_attempt_at"] = None
             agg_status, next_dt, last_err = _compute_push_outbox_aggregate(deliveries, now_utc=cur_utc)
+
+        can_refund = (
+            bool(refund_attempt)
+            and not is_expired
+            and agg_status == "pending"
+            and next_dt is not None
+            and (next_dt - cur_utc).total_seconds() >= 1.0
+            and bool(deliveries)
+            and all(d.get("status") != "processing" for d in deliveries)
+            and any(d.get("status") == "pending" for d in deliveries)
+            and all(
+                str(d.get("last_error") or "") in _PUSH_NON_DELIVERY_DEFERRAL_ERRORS
+                for d in deliveries
+                if d.get("status") == "pending"
+            )
+        )
+        attempts_expr = "CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END" if can_refund else "attempts"
 
         next_iso = _push_utc_iso(next_dt) if next_dt is not None else None
         sent_iso = None
@@ -4509,11 +4587,12 @@ def _finalize_push_outbox_from_deliveries(outbox_id, claim_token, now_utc=None):
             sent_iso = _push_utc_iso(min(valid_sents)) if valid_sents else now_iso
 
         cursor.execute(
-            """
+            f"""
             UPDATE push_delivery_outbox
             SET status = ?,
                 claim_token = NULL,
                 lease_expires_at = NULL,
+                attempts = {attempts_expr},
                 next_attempt_at = ?,
                 last_error = ?,
                 sent_at = COALESCE(sent_at, ?),
@@ -4529,7 +4608,13 @@ def _finalize_push_outbox_from_deliveries(outbox_id, claim_token, now_utc=None):
             conn.commit()
         else:
             conn.rollback()
-        return {"updated": updated, "status": agg_status if updated else None, "next_attempt_at": next_iso if updated else None, "last_error": last_err if updated else None}
+        return {
+            "updated": updated,
+            "status": agg_status if updated else None,
+            "next_attempt_at": next_iso if updated else None,
+            "last_error": last_err if updated else None,
+            "refunded": bool(updated and can_refund),
+        }
     except Exception:
         try:
             conn.rollback()
@@ -4538,6 +4623,548 @@ def _finalize_push_outbox_from_deliveries(outbox_id, claim_token, now_utc=None):
         raise
     finally:
         conn.close()
+
+
+# =====================================================================
+# WEB PUSH STAGE 3B — IN-PROCESS BACKGROUND WORKER & SHUTDOWN
+# Disabled by default (PUSH_ENABLED=0): no thread is created and zero
+# worker DB queries run when disabled or when VAPID config is invalid.
+# =====================================================================
+
+def _get_push_worker_int_env(name, default, min_val, max_val):
+    try:
+        val = int(str(os.environ.get(name, str(default))).strip())
+    except (TypeError, ValueError):
+        val = int(default)
+    return max(int(min_val), min(int(max_val), val))
+
+
+def _get_push_worker_config():
+    headroom = max(
+        float(_PUSH_WORKER_DEFAULT_HEADROOM_SECONDS),
+        float(_PUSH_HTTP_TIMEOUT[0] + _PUSH_HTTP_TIMEOUT[1]) + 20.0,
+    )
+    min_delivery_lease = max(30, int(sum(_PUSH_HTTP_TIMEOUT)) + 15)
+    delivery_lease = _get_push_worker_int_env(
+        "PUSH_WORKER_DELIVERY_LEASE_SECONDS",
+        _PUSH_WORKER_DEFAULT_DELIVERY_LEASE_SECONDS,
+        min_delivery_lease,
+        300,
+    )
+    min_outbox_lease = max(60, int(delivery_lease + headroom))
+    outbox_lease = _get_push_worker_int_env(
+        "PUSH_WORKER_OUTBOX_LEASE_SECONDS",
+        _PUSH_WORKER_DEFAULT_OUTBOX_LEASE_SECONDS,
+        min_outbox_lease,
+        900,
+    )
+    max_idle = _get_push_worker_int_env(
+        "PUSH_WORKER_MAX_IDLE_SECONDS",
+        _PUSH_WORKER_DEFAULT_MAX_IDLE_SECONDS,
+        30,
+        _PUSH_WORKER_IDLE_BACKOFF_SECONDS[-1],
+    )
+    min_shutdown_join = max(5, int(sum(_PUSH_HTTP_TIMEOUT)) + 3)
+    shutdown_join = _get_push_worker_int_env(
+        "PUSH_WORKER_SHUTDOWN_JOIN_SECONDS",
+        int(_PUSH_WORKER_DEFAULT_SHUTDOWN_JOIN_SECONDS),
+        min_shutdown_join,
+        60,
+    )
+    return {
+        "outbox_lease_seconds": outbox_lease,
+        "delivery_lease_seconds": delivery_lease,
+        "max_idle_seconds": max_idle,
+        "shutdown_join_seconds": float(shutdown_join),
+        "min_headroom_seconds": headroom,
+    }
+
+
+def _push_worker_log(event_name, **fields):
+    """Emit sanitized push worker operational log (no keys, endpoints, tokens, PII, or raw errors)."""
+    allowed_keys = {
+        "reason",
+        "error_code",
+        "error_category",
+        "claimed_outbox",
+        "processed_deliveries",
+        "outbox_status",
+        "refunded",
+        "headroom_paused",
+        "stopped_early",
+        "backoff_seconds",
+        "outbox_lease_seconds",
+        "delivery_lease_seconds",
+        "max_idle_seconds",
+        "joined",
+    }
+    safe_parts = []
+    for k in sorted(fields.keys()):
+        if k not in allowed_keys:
+            continue
+        v = fields[k]
+        if isinstance(v, bool):
+            safe_val = "true" if v else "false"
+        elif isinstance(v, (int, float)):
+            safe_val = str(round(v, 2) if isinstance(v, float) else v)
+        else:
+            raw_s = str(v or "")
+            safe_val = re.sub(r"[^A-Za-z0-9_.:-]", "_", raw_s)[:64]
+        safe_parts.append(f"{k}={safe_val}")
+    suffix = (" " + " ".join(safe_parts)) if safe_parts else ""
+    print(f"[PUSH_WORKER] event={event_name}{suffix}")
+
+
+def _classify_push_worker_error(exc):
+    """Classify worker exception into a safe category without exposing raw exception text."""
+    if isinstance(exc, PostgresPoolExhaustedError):
+        return "pool_exhausted"
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        if "connection pool exhausted" in msg or "pool exhausted" in msg:
+            return "pool_exhausted"
+        if "database" in msg or "postgresql" in msg:
+            return "db_unavailable"
+    pgcode = getattr(exc, "pgcode", None)
+    if pgcode:
+        return "db_error"
+    if isinstance(exc, sqlite3.Error):
+        return "db_error"
+    exc_mod = type(exc).__module__ or ""
+    if "psycopg" in exc_mod or "pg8000" in exc_mod or "sqlite" in exc_mod:
+        return "db_error"
+    return "unexpected_error"
+
+
+def _compute_push_idle_wait_seconds(idle_step, max_idle_seconds=_PUSH_WORKER_DEFAULT_MAX_IDLE_SECONDS):
+    cap = max(30, int(max_idle_seconds))
+    idx = max(0, min(int(idle_step), len(_PUSH_WORKER_IDLE_BACKOFF_SECONDS) - 1))
+    return float(min(_PUSH_WORKER_IDLE_BACKOFF_SECONDS[idx], cap))
+
+
+def _compute_push_db_error_backoff_seconds(err_step, rng_fn=None):
+    idx = max(0, min(int(err_step), len(_PUSH_WORKER_DB_ERROR_BACKOFF_SECONDS) - 1))
+    base = float(_PUSH_WORKER_DB_ERROR_BACKOFF_SECONDS[idx])
+    jitter = float(rng_fn()) if callable(rng_fn) else random.uniform(0.85, 1.15)
+    jitter = max(0.85, min(1.15, jitter))
+    return max(1.0, min(float(_PUSH_WORKER_DB_ERROR_BACKOFF_SECONDS[-1]), base * jitter))
+
+
+def _wake_push_worker():
+    """Best-effort local wake signal for the push worker after a new outbox row commits."""
+    if not _push_enabled():
+        return False
+    _PUSH_WORKER_WAKE_EVENT.set()
+    return True
+
+
+def _run_push_worker_cycle(
+    vapid_obj,
+    subject,
+    outbox_lease_seconds=_PUSH_WORKER_DEFAULT_OUTBOX_LEASE_SECONDS,
+    delivery_lease_seconds=_PUSH_WORKER_DEFAULT_DELIVERY_LEASE_SECONDS,
+    min_headroom_seconds=_PUSH_WORKER_DEFAULT_HEADROOM_SECONDS,
+    transport_fn=None,
+    now_utc_fn=None,
+    monotonic_fn=None,
+    stop_event=None,
+    max_deliveries_per_outbox=None,
+):
+    """Claim and process at most one outbox row, one delivery at a time.
+
+    Always closes DB connections before outbound HTTP, verifies remaining outbox
+    lease headroom before starting each delivery, finalizes outbox aggregate state
+    before returning, and releases thread-local pooled connections in finally.
+    """
+    stop_ev = stop_event if stop_event is not None else _PUSH_WORKER_STOP_EVENT
+    mono = monotonic_fn if callable(monotonic_fn) else time.monotonic
+    cur_now = (lambda: _normalize_push_now_utc(now_utc_fn())) if callable(now_utc_fn) else (lambda: _normalize_push_now_utc(None))
+
+    if not _push_enabled():
+        return {"status": "disabled", "claimed_outbox": 0, "processed_deliveries": 0}
+    if stop_ev.is_set():
+        return {"status": "stopping", "claimed_outbox": 0, "processed_deliveries": 0}
+
+    ob_id = None
+    ob_token = None
+    processed = 0
+    actions = {}
+    all_pure_deferral = True
+    stopped_early = False
+    headroom_paused = False
+    outbox_finalized = False
+    fin_res = None
+    try:
+        ob_lease = max(1, int(outbox_lease_seconds))
+        deliv_lease = max(1, int(delivery_lease_seconds))
+        headroom = max(0.0, float(min_headroom_seconds))
+        outbox_deadline_mono = mono() + float(ob_lease)
+        outbox_rows = _claim_push_outbox_batch(
+            batch_limit=1,
+            lease_seconds=ob_lease,
+            now_utc=cur_now(),
+        )
+        if not outbox_rows:
+            return {"status": "idle", "claimed_outbox": 0, "processed_deliveries": 0}
+        ob = outbox_rows[0]
+        ob_id = str(ob.get("id") or "")
+        ob_token = str(ob.get("claim_token") or "")
+        deliv_limit = max(1, int(max_deliveries_per_outbox if max_deliveries_per_outbox is not None else _MAX_ACTIVE_PUSH_SUBS_PER_USER))
+
+        for _ in range(deliv_limit):
+            if stop_ev.is_set() or not _push_enabled():
+                stopped_early = True
+                break
+            remaining_mono = outbox_deadline_mono - mono()
+            if remaining_mono < headroom:
+                headroom_paused = True
+                break
+            eff_deliv_lease = min(deliv_lease, max(1, int(remaining_mono)))
+            deliv_rows = _claim_push_delivery_batch(
+                outbox_id=ob_id,
+                batch_limit=1,
+                lease_seconds=eff_deliv_lease,
+                now_utc=cur_now(),
+            )
+            if not deliv_rows:
+                break
+            res = _process_single_push_delivery_claim(
+                ob,
+                deliv_rows[0],
+                vapid_obj=vapid_obj,
+                subject=subject,
+                now_utc=cur_now(),
+                transport_fn=transport_fn,
+            )
+            processed += 1
+            act = str(res.get("action") or "unknown")
+            actions[act] = actions.get(act, 0) + 1
+            if act not in ("defer", "circuit_open") or not res.get("finalized"):
+                all_pure_deferral = False
+
+        refund_req = (processed > 0 and all_pure_deferral) or (
+            processed == 0 and not stopped_early and not headroom_paused
+        )
+        fin_res = _finalize_push_outbox_from_deliveries(
+            ob_id,
+            ob_token,
+            now_utc=cur_now(),
+            refund_attempt=refund_req,
+        )
+        outbox_finalized = True
+        ob_status = str((fin_res or {}).get("status") or "unupdated")
+        refunded = bool((fin_res or {}).get("refunded"))
+        _push_worker_log(
+            "cycle_completed",
+            claimed_outbox=1,
+            processed_deliveries=processed,
+            outbox_status=ob_status,
+            refunded=refunded,
+            headroom_paused=headroom_paused,
+            stopped_early=stopped_early,
+        )
+        return {
+            "status": "claimed",
+            "claimed_outbox": 1,
+            "processed_deliveries": processed,
+            "actions": actions,
+            "outbox_status": ob_status,
+            "refunded": refunded,
+            "headroom_paused": headroom_paused,
+            "stopped_early": stopped_early,
+            "finalize": fin_res,
+        }
+    except Exception:
+        if ob_id and ob_token and not outbox_finalized:
+            try:
+                _finalize_push_outbox_from_deliveries(ob_id, ob_token, now_utc=cur_now(), refund_attempt=False)
+            except Exception:
+                pass
+        raise
+    finally:
+        try:
+            _release_checked_out_pooled_connections()
+        except Exception:
+            pass
+
+
+def _push_worker_loop(
+    vapid_obj,
+    subject,
+    stop_event=None,
+    wake_event=None,
+    config=None,
+    transport_fn=None,
+    now_utc_fn=None,
+    monotonic_fn=None,
+    rng_fn=None,
+    max_iterations=None,
+):
+    """Long-running push delivery loop with adaptive idle backoff and DB-error backoff."""
+    stop_ev = stop_event if stop_event is not None else _PUSH_WORKER_STOP_EVENT
+    wake_ev = wake_event if wake_event is not None else _PUSH_WORKER_WAKE_EVENT
+    cfg = config if isinstance(config, dict) else _get_push_worker_config()
+    max_idle = int(cfg.get("max_idle_seconds") or _PUSH_WORKER_DEFAULT_MAX_IDLE_SECONDS)
+    ob_lease = int(cfg.get("outbox_lease_seconds") or _PUSH_WORKER_DEFAULT_OUTBOX_LEASE_SECONDS)
+    deliv_lease = int(cfg.get("delivery_lease_seconds") or _PUSH_WORKER_DEFAULT_DELIVERY_LEASE_SECONDS)
+    headroom = float(cfg.get("min_headroom_seconds") or _PUSH_WORKER_DEFAULT_HEADROOM_SECONDS)
+
+    idle_step = 0
+    db_err_step = 0
+    iterations = 0
+    try:
+        while not stop_ev.is_set():
+            if max_iterations is not None and iterations >= int(max_iterations):
+                break
+            iterations += 1
+            if not _push_enabled():
+                _push_worker_log("stopped", reason="push_disabled")
+                break
+            wake_ev.clear()
+            try:
+                result = _run_push_worker_cycle(
+                    vapid_obj,
+                    subject,
+                    outbox_lease_seconds=ob_lease,
+                    delivery_lease_seconds=deliv_lease,
+                    min_headroom_seconds=headroom,
+                    transport_fn=transport_fn,
+                    now_utc_fn=now_utc_fn,
+                    monotonic_fn=monotonic_fn,
+                    stop_event=stop_ev,
+                )
+            except Exception as exc:
+                err_cat = _classify_push_worker_error(exc)
+                err_wait = _compute_push_db_error_backoff_seconds(db_err_step, rng_fn=rng_fn)
+                db_err_step = min(db_err_step + 1, len(_PUSH_WORKER_DB_ERROR_BACKOFF_SECONDS) - 1)
+                _push_worker_log("cycle_error", error_category=err_cat, backoff_seconds=err_wait)
+                stop_ev.wait(timeout=err_wait)
+                continue
+            finally:
+                try:
+                    _release_checked_out_pooled_connections()
+                except Exception:
+                    pass
+
+            status = result.get("status")
+            if status == "disabled":
+                _push_worker_log("stopped", reason="push_disabled")
+                break
+            if status == "stopping" or stop_ev.is_set():
+                break
+            if status == "claimed":
+                idle_step = 0
+                db_err_step = 0
+                continue
+
+            # status == "idle": wait adaptively until wake/stop or idle backoff elapses.
+            db_err_step = 0
+            wait_s = _compute_push_idle_wait_seconds(idle_step, max_idle_seconds=max_idle)
+            idle_step = min(idle_step + 1, len(_PUSH_WORKER_IDLE_BACKOFF_SECONDS) - 1)
+            woken = wake_ev.wait(timeout=wait_s)
+            if stop_ev.is_set():
+                break
+            if woken:
+                idle_step = 0
+    finally:
+        try:
+            _release_checked_out_pooled_connections()
+        except Exception:
+            pass
+
+
+def _start_push_worker(
+    vapid_obj=None,
+    subject=None,
+    config=None,
+    transport_fn=None,
+    now_utc_fn=None,
+    monotonic_fn=None,
+    abort_if_stopped=False,
+    shutdown_requested_fn=None,
+):
+    """Start at most one daemon push worker thread; fail closed when disabled or misconfigured."""
+    global _PUSH_WORKER_THREAD
+    if not _push_enabled():
+        _push_worker_log("disabled")
+        return False
+
+    def _should_abort():
+        if abort_if_stopped and _PUSH_WORKER_STOP_EVENT.is_set():
+            return True
+        if callable(shutdown_requested_fn) and bool(shutdown_requested_fn()):
+            return True
+        return False
+
+    if _should_abort():
+        _push_worker_log("start_refused", reason="shutdown_requested")
+        return False
+
+    if vapid_obj is None or subject is None:
+        v_obj, v_sub, v_err = _load_validated_vapid_config()
+        if v_err or v_obj is None or not v_sub:
+            _push_worker_log("start_refused", error_code=v_err or "VAPID_INVALID")
+            return False
+        vapid_obj, subject = v_obj, v_sub
+
+    cfg = config if isinstance(config, dict) else _get_push_worker_config()
+    with _PUSH_WORKER_LOCK:
+        if _should_abort():
+            _push_worker_log("start_refused", reason="shutdown_requested")
+            return False
+        existing = _PUSH_WORKER_THREAD
+        if existing is not None and existing.is_alive():
+            return False
+        _PUSH_WORKER_STOP_EVENT.clear()
+        _PUSH_WORKER_WAKE_EVENT.clear()
+        t = threading.Thread(
+            target=_push_worker_loop,
+            kwargs={
+                "vapid_obj": vapid_obj,
+                "subject": subject,
+                "stop_event": _PUSH_WORKER_STOP_EVENT,
+                "wake_event": _PUSH_WORKER_WAKE_EVENT,
+                "config": cfg,
+                "transport_fn": transport_fn,
+                "now_utc_fn": now_utc_fn,
+                "monotonic_fn": monotonic_fn,
+            },
+            name="push-delivery-worker",
+            daemon=True,
+        )
+        _PUSH_WORKER_THREAD = t
+        t.start()
+    _push_worker_log(
+        "started",
+        outbox_lease_seconds=cfg.get("outbox_lease_seconds"),
+        delivery_lease_seconds=cfg.get("delivery_lease_seconds"),
+        max_idle_seconds=cfg.get("max_idle_seconds"),
+    )
+    return True
+
+
+def _stop_push_worker(timeout=None):
+    """Signal push worker to stop and join it within a bounded timeout."""
+    global _PUSH_WORKER_THREAD
+    _PUSH_WORKER_STOP_EVENT.set()
+    _PUSH_WORKER_WAKE_EVENT.set()
+    with _PUSH_WORKER_LOCK:
+        t = _PUSH_WORKER_THREAD
+    if t is None:
+        return True
+    eff_timeout = float(timeout) if timeout is not None else float(_get_push_worker_config()["shutdown_join_seconds"])
+    eff_timeout = max(0.0, eff_timeout)
+    if t is not threading.current_thread() and t.is_alive():
+        t.join(timeout=eff_timeout)
+    joined = not t.is_alive()
+    if joined:
+        with _PUSH_WORKER_LOCK:
+            if _PUSH_WORKER_THREAD is t:
+                _PUSH_WORKER_THREAD = None
+        _push_worker_log("stopped", joined=True)
+    else:
+        _push_worker_log("stop_timeout", joined=False)
+    return joined
+
+
+def _register_server_shutdown_signals(server, stop_event=None, wake_event=None, shutdown_fn=None):
+    """Register SIGTERM/SIGINT handlers from the main thread using a self-pipe coordinator.
+
+    Uses only non-blocking os.write() and a plain boolean inside the signal handler (no
+    threading.Event/Lock acquisition) to prevent re-entrant lock deadlocks across signals
+    or teardown.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    stop_ev = stop_event if stop_event is not None else _PUSH_WORKER_STOP_EVENT
+    wake_ev = wake_event if wake_event is not None else _PUSH_WORKER_WAKE_EVENT
+    r_fd, w_fd = os.pipe()
+    os.set_blocking(r_fd, False)
+    os.set_blocking(w_fd, False)
+    coord_done = False
+    shutdown_state = {"requested": False}
+    do_shutdown = shutdown_fn if callable(shutdown_fn) else server.shutdown
+
+    def _coordinator():
+        try:
+            while not coord_done:
+                try:
+                    ready, _, _ = select.select([r_fd], [], [], 0.5)
+                except (InterruptedError, OSError, ValueError):
+                    if coord_done:
+                        return
+                    continue
+                if not ready:
+                    continue
+                try:
+                    data = os.read(r_fd, 64)
+                except BlockingIOError:
+                    continue
+                except (InterruptedError, OSError):
+                    return
+                if not data or coord_done:
+                    return
+                if b"T" in data or b"I" in data:
+                    reason = "sigterm" if b"T" in data else "sigint"
+                    stop_ev.set()
+                    wake_ev.set()
+                    _push_worker_log("shutdown_signal", reason=reason)
+                    try:
+                        do_shutdown()
+                    except Exception:
+                        pass
+                    return
+                if b"X" in data:
+                    return
+        finally:
+            try:
+                _release_checked_out_pooled_connections()
+            except Exception:
+                pass
+
+    coord = threading.Thread(target=_coordinator, name="server-shutdown-coordinator", daemon=True)
+    coord.start()
+
+    def _handler(signum, _frame):
+        shutdown_state["requested"] = True
+        sig_byte = b"T" if signum == signal.SIGTERM else (b"I" if signum == signal.SIGINT else b"S")
+        try:
+            os.write(w_fd, sig_byte)
+        except OSError:
+            pass
+
+    previous_handlers = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        previous_handlers[sig] = signal.getsignal(sig)
+        signal.signal(sig, _handler)
+
+    def _cleanup():
+        nonlocal coord_done
+        for sig, prev in previous_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except Exception:
+                pass
+        coord_done = True
+        try:
+            os.write(w_fd, b"X")
+        except OSError:
+            pass
+        if coord is not threading.current_thread() and coord.is_alive():
+            coord.join(timeout=1.5)
+        if not coord.is_alive():
+            for fd in (r_fd, w_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    return {
+        "coordinator": coord,
+        "cleanup": _cleanup,
+        "trigger": _handler,
+        "is_requested": lambda: shutdown_state["requested"],
+    }
 
 
 def _check_moment_view_access(cursor, post, user_id):
@@ -5614,6 +6241,7 @@ def validate_environment():
             print(f"✅ [PRODUCTION EMAIL] Brevo Email Active (From: {masked_from})")
     else:
         print("🛠️  [DEV MODE] Using local SQLite database & local media storage.")
+    print(f"[PUSH] enabled={'true' if _push_enabled() else 'false'}, vapid_configured={'true' if _push_vapid_configured() else 'false'}")
     print(f"=======================================================\n")
 
 def _normalize_cloudinary_data_uri(data_str):
@@ -30492,12 +31120,37 @@ if __name__ == "__main__":
             pass
     t = threading.Thread(target=_chat_expiration_worker, name="chat-expiration-worker", daemon=True)
     t.start()
-    
+
     server = KandidThreadingServer(("0.0.0.0", PORT), KandidHandler)
+    _PUSH_WORKER_STOP_EVENT.clear()
+    shutdown_ctl = _register_server_shutdown_signals(server)
+    _start_push_worker(
+        abort_if_stopped=True,
+        shutdown_requested_fn=(shutdown_ctl["is_requested"] if shutdown_ctl is not None else None),
+    )
     log_operational_event("server_startup", category="lifecycle", properties={"port": PORT, "environment": ENVIRONMENT, "db_engine": "postgresql" if DATABASE_URL else "sqlite"})
     print(f"🚀 Kindid production server running at http://localhost:{PORT}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopping Kindid server.")
-        server.server_close()
+    finally:
+        _stop_push_worker()
+        if shutdown_ctl is not None:
+            try:
+                shutdown_ctl["cleanup"]()
+            except Exception:
+                pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        try:
+            _release_checked_out_pooled_connections()
+        except Exception:
+            pass
+        if _PG_POOL is not None:
+            try:
+                _PG_POOL.close_all()
+            except Exception:
+                pass
